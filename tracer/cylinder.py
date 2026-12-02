@@ -17,43 +17,27 @@ class InfiniteCylinder(QuadricGM):
 		self._R = diameter/2.
 		QuadricGM.__init__(self)
 
-	def _normals(self, verts, dirs):
-		# Move to local coordinates
-		hit = N.dot(N.linalg.inv(self._working_frame), N.vstack((verts.T, N.ones(verts.shape[0]))))
-		dir_loc = N.dot(self._working_frame[:3,:3].T, dirs.T)
-		
-		# The local external normal is made from the X,Y components of the vertex:
-		local_norm = N.vstack((hit[:2], N.zeros(hit.shape[1])))
-		local_norm /= self._R
-
-		# Choose whether the normal is inside or outside:
-		local_norm[:, N.sum(local_norm[:2] * dir_loc[:2], axis=0) > 0.] *= -1.
-		
-		# Back to global coordinates:
-		return N.dot(self._working_frame[:3,:3], local_norm)
+	def _normals_local(self, hits, d):
+		"""The normal is radial: made from the local X,Y components of the hit."""
+		normals = hits.copy()
+		normals[2] = 0.
+		return normals
 	
-	def get_ABC(self, bundle):
+	def get_ABC(self, v, d):
 		"""
 		Finds the coefficients of the quadratic equation for the intersection
-		of a ray and the cylinder. See [1]_.
-		
+		of the local rays and the cylinder (axis along local Z). See [1]_.
+
 		Arguments:
-		bundle - a RayBundle instance with rays for which to get the
-			coefficients.
-		
+		v, d - 3 by n local vertices and directions of the rays.
+
 		Returns:
 		A, B, C - satisfying A*t**2 + B*t + C = 0 such that the intersection
 			points are at distance t from each ray's vertex.
 		"""
-		# Transform the the direction and position of the rays temporarily into the
-		# frame of the paraboloid for calculations
-		d = N.dot(self._working_frame[:3,:3].T, bundle.get_directions())
-		v = N.dot(N.linalg.inv(self._working_frame), N.vstack((bundle.get_vertices(), N.ones(d.shape[1]))))[:3]
-		
-		A = N.sum(d[:2]**2, axis=0)
-		B = 2.*N.sum(d[:2]*v[:2], axis=0)
-		C = N.sum(v[:2]**2, axis=0) - self._R**2
-		
+		A = d[0]**2 + d[1]**2
+		B = 2.*(d[0]*v[0] + d[1]*v[1])
+		C = v[0]**2 + v[1]**2 - self._R**2
 		return A, B, C
 
 class FiniteCylinder(InfiniteCylinder):
@@ -67,47 +51,17 @@ class FiniteCylinder(InfiniteCylinder):
 		self._ang_range = ang_range
 		InfiniteCylinder.__init__(self, diameter)
 	
-	def _select_coords(self, coords, prm):
+	def _inside_local(self, coords):
 		"""
-		Choose between two intersection points on a quadric surface.
-		This implementation extends QuadricGM's behaviour by not choosing
-		intersections higher or lower than half the cylinder height.
-
-		Arguments:
-		coords - a 2 by 3 by n array whose each column is the global coordinates
-			of one intersection point of a ray with the cylinder.
-		prm - the corresponding parametric location on the ray where the
-			intersection occurs.
-
-		Returns:
-		The index of the selected intersection, or None if neither will do.
+		Only intersections within half the cylinder height of the local XY plane,
+		and within the angular range.
 		"""
-		select = N.empty(prm.shape[1])
-		select.fill(N.nan)
-
-		proj = N.linalg.inv(self._working_frame)
-		coords = N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1)
-
-		local = []
-		for i in range(coords.shape[0]):
-			local.append(N.dot(proj[:-1,:], coords[i]))
-		#height= N.sum(proj[None,2,:,None] * N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1), axis=1)
-		local = N.array(local)
-
-		height = local[:,2]
-		angs = N.arctan2(local[:,1],local[:,0])
-		angs[angs<0] = 2*N.pi+angs[angs<0]
-		inside_height = (abs(height) <= self._half_h)
-		inside_ang_range = N.logical_and(angs>=self._ang_range[0], angs<=self._ang_range[1])
-
-		inside = N.logical_and(inside_height, inside_ang_range)
-		positive = prm > 1e-6
-		hitting = inside & positive
-		select[N.logical_and(*hitting)] = 1
-		one_hitting = N.logical_xor(*hitting)
-		select[one_hitting] = N.nonzero(hitting.T[one_hitting,:])[1]
-
-		return select
+		inside = N.abs(coords[:,2]) <= self._half_h
+		if self._ang_range[0] > 0. or self._ang_range[1] < 2.*N.pi:
+			angs = N.arctan2(coords[:,1], coords[:,0])
+			angs[angs < 0] += 2.*N.pi
+			inside &= (angs >= self._ang_range[0]) & (angs <= self._ang_range[1])
+		return inside
 	
 	def mesh(self, resolution = None):
 		"""
@@ -167,36 +121,10 @@ class RectCutCylinder(FiniteCylinder):
 			logging.error('Bad rectangular cut cylindershape, width and height too small')
 			stop
 
-	def _select_coords(self, coords, prm):
-		select = N.empty(prm.shape[1])
-		select.fill(N.nan)
-
-		# Projects the hit coordinates in a local frame on the z axis.
-		proj = N.linalg.inv(self._working_frame)
-		coords = N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1)
-		local = []
-		for i in range(coords.shape[0]):
-			local.append(N.dot(proj[:-1,:], coords[i]))
-		local = N.array(local)
-		x, y, height = local[:,0], local[:,1], local[:,2]
-		
-		# Checks if the local_z-projected hit coords are in the actual height of the furstum
-		# and if the parameter is positive so that the ray goes ahead.
-		inside_height = (-self._half_h <= height) & (height <= self._half_h)
-		absx, absy = N.abs(x), N.abs(y)
-		inside_w = absx <= self.half_dims[0]
-		inside_h = absy <= self.half_dims[1]
-   
-		inside = inside_height & inside_w & inside_h
-		positive = prm > 1e-6
-		hitting = inside & positive
-
-		# Choses between the two intersections offered by the surface.
-		select[N.logical_and(*hitting)] = True
-		one_hitting = N.logical_xor(*hitting)
-		select[one_hitting] = N.nonzero(hitting.T[one_hitting,:])[1]
-
-		return select
+	def _inside_local(self, coords):
+		"""Only intersections within the cylinder height and the w by h rectangle."""
+		return (N.abs(coords[:,2]) <= self._half_h) & (N.abs(coords[:,0]) <= self.half_dims[0]) \
+			& (N.abs(coords[:,1]) <= self.half_dims[1])
 
 	def mesh(self, resolution=40):
 		"""

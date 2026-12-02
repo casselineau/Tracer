@@ -25,50 +25,28 @@ class InfiniteCone(QuadricGM):
 		self.c = float(c)
 		self.a = float(a)
 
-	def _normals(self, hits, directs):
+	# Normals are only flipped when clearly facing the same way as the ray.
+	_normal_flip_tol = 1e-9
+
+	def _normals_local(self, hits, d):
 		"""
-		Finds the normal to the cone in a bunch of intersection points, by
-		taking the derivative and rotating it. Used internally by quadric.
-		
-		Arguments:
-		hits - the coordinates of intersections, as an n by 3 array.
-		directs - directions of the corresponding rays, n by 3 array.
+		Normal to the cone at the local hit points, from the partial derivatives
+		of the cone equation. At the apex, where it is undefined, the local -Z
+		axis is used (then oriented against the ray as any other normal).
 		"""
-		# Transform the position and directions of the hits temporarily in the frame of 
-		# the geometry for calculations
-		hit = N.dot(N.linalg.inv(self._working_frame), N.vstack((hits.T, N.ones(hits.shape[0]))))
-		dir_loc = N.dot(self._working_frame[:3,:3].T, directs.T)
-		# Partial derivation of the 'hit' equations <=> normal directions	   
-		partial_x = 2.*hit[0]
-		partial_y = 2.*hit[1]
-		partial_z = -2.*(hit[2] - self.a)*self.c**2.
-		# Build local unit normal vector
-		local_normal = N.vstack((partial_x, partial_y, partial_z))
-		local_unit = local_normal/N.sqrt(N.sum(local_normal**2., axis=0))
-		# Identify the orientation of the normal considering the incident orientation of the 
-		# ray. Treat the specific case of the apex setting the normal to be
-		# -1*dir_loc at that point.
-		down = N.sum(dir_loc * local_unit, axis=0) > 1e-9
-		apex = (hit[2] == self.a)
-		local_unit[:,down] *= -1.
-		local_unit[:,apex] = N.vstack((0.,0.,-1.))
-		normals = N.dot(self._working_frame[:3,:3], local_unit)
-		
-		return normals  
+		normals = N.vstack((2.*hits[0], 2.*hits[1], -2.*(hits[2] - self.a)*self.c**2))
+		apex = hits[2] == self.a
+		normals[:,apex] = N.c_[[0., 0., -1.]]
+		return normals
 	
-	def get_ABC(self, ray_bundle):
+	def get_ABC(self, v, d):
 		"""
-		Determines the variables forming the relevant quadric equation, [1]
+		Determines the variables forming the relevant quadric equation, [1],
+		for the local rays.
 		"""
-		# Transform the the direction and position of the rays temporarily into the
-		# frame of the paraboloid for calculations
-		d = N.dot(self._working_frame[:3,:3].T, ray_bundle.get_directions())
-		v = N.dot(N.linalg.inv(self._working_frame), N.vstack((ray_bundle.get_vertices(), N.ones(d.shape[1]))))[:3]
-
-		A = d[0]**2. + d[1]**2. - (self.c*d[2])**2.
-		B = 2.*(v[0]*d[0] + v[1]*d[1] - self.c**2.*(v[2] - self.a)*d[2])
-		C = v[0]**2. + v[1]**2. - (self.c*(v[2] - self.a))**2.
-
+		A = d[0]**2 + d[1]**2 - (self.c*d[2])**2
+		B = 2.*(v[0]*d[0] + v[1]*d[1] - self.c**2*(v[2] - self.a)*d[2])
+		C = v[0]**2 + v[1]**2 - (self.c*(v[2] - self.a))**2
 		return A, B, C
 
 class FiniteCone(InfiniteCone):
@@ -86,38 +64,11 @@ class FiniteCone(InfiniteCone):
 		c = self.r/self.h		
 		InfiniteCone.__init__(self, c=c)
 	
-	def _select_coords(self, coords, prm):
-		"""
-		Refinement of QuadricGM._select_coords; we want to choose the correct
-		intersection point for a set of rays and our *truncated* quadric cone
-		surface.
+	_prm_tol = 1e-9 # to account for floating point precision issues.
 
-		Arguments:
-		coords - a 2 by 3 by n array whose each column is the global coordinates
-			of one intersection point of a ray with the surface geometry.
-		prm - a 2 by n array giving the parametric location on the
-			ray where the intersection occurs.
-
-		Returns:
-		The index of the selected intersection, or None if neither will do.
-		"""
-		select = N.empty(prm.shape[1])
-		select.fill(N.nan)
-
-		# Project the hit coordinates on the cone generatrix:
-		height = N.sum(N.linalg.inv(self._working_frame)[None,2,:,None] * N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1), axis=1)
-		
-		# Check the valid hitting points:
-		inside = (height >= 0) & (height <= self.h)
-		positive = prm > 1e-9 # to account for flating point precision issues.
-
-		# Choses between the two intersections offered by the surface.
-		hitting = inside & positive
-		select[N.logical_and(*hitting)] = 1
-		one_hitting = N.logical_xor(*hitting)
-		select[one_hitting] = N.nonzero(hitting.T[one_hitting,:])[1]
-
-		return select
+	def _inside_local(self, coords):
+		"""Only intersections between the apex plane and the cone height."""
+		return (coords[:,2] >= 0) & (coords[:,2] <= self.h)
 	
 	def mesh(self, resolution=None):
 		"""
@@ -158,35 +109,12 @@ class RectCutCone(FiniteCone):
 		FiniteCone.__init__(self, r, h)
 		self.half_dims = N.array([wf/2., hf/2.])
 		
-	def select_coords(self, coords):
-		select = N.empty(prm.shape[1])
-		select.fill(N.nan)
+	_prm_tol = 1e-8 # to account for floating point precision issues.
 
-		# local coordinates:
-		proj = N.linalg.inv(self._working_frame)
-		coords = N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1)
-		local = []
-		for i in range(coords.shape[0]):
-			local.append(N.dot(proj[:-1,:], coords[i]))
-		local = N.array(local)
-		x, y, height = local[:,0], local[:,1], local[:,2]
-
-		# Check the valid hitting points:
-		inside_height = (height >= 0) & (height <= self.h)
-		absx, absy = N.abs(x), N.abs(y)
-		inside_w = absx <= self.half_dims[0]
-		inside_h = absy <= self.half_dims[1]
-   
-		inside = inside_height & inside_w & inside_h
-		positive = prm > 1e-8 # to account for floating point precision issues.
-
-		# Choses between the two intersections offered by the surface.
-		hitting = inside & positive
-		select[N.logical_and(*hitting)] = 1
-		one_hitting = N.logical_xor(*hitting)
-		select[one_hitting] = N.nonzero(hitting.T[one_hitting,:])[1]
-
-		return select
+	def _inside_local(self, coords):
+		"""Only intersections within the cone height and the wf by hf rectangle."""
+		return FiniteCone._inside_local(self, coords) & (N.abs(coords[:,0]) <= self.half_dims[0]) \
+			& (N.abs(coords[:,1]) <= self.half_dims[1])
 		
 	def mesh(self, resolution=40):
 		"""
@@ -285,39 +213,9 @@ class ConicalFrustum(InfiniteCone):
 		self.z2 = float(z2)
 		self.zmin, self.zmax = N.sort([z1, z2])
 	
-	def _select_coords(self, coords, prm):
-		"""
-		Refinement of QuadricGM._select_coords; we want to choose the correct
-		intersection point for a set of rays and our *sliced* quadric cone
-		surface.
-
-		Arguments:
-		coords - a 2 by 3 by n array whose each column is the global coordinates
-			of one intersection point of a ray with the surface.
-		prm - a 2 by n array giving the parametric location on the
-			ray where the intersection occurs.
-
-		Returns:
-		The index of the selected intersection, or None if neither will do.
-		"""
-		select = N.empty(prm.shape[1])
-		select.fill(N.nan)
-
-		# Projects the hit coordinates in a local frame on the z axis.
-		height = N.sum(N.linalg.inv(self._working_frame)[None,2,:,None] * N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1), axis=1)
-
-		# Checks if the local_z-projected hit coords are in the actual height of the furstum
-		# and if the parameter is positive so that the ray goes ahead.
-		inside = (self.zmin <= height) & (height <= self.zmax)
-		positive = prm > 1e-6
-		hitting = inside & positive
-
-		# Choses between the two intersections offered by the surface.
-		select[N.logical_and(*hitting)] = True
-		one_hitting = N.logical_xor(*hitting)
-		select[one_hitting] = N.nonzero(hitting.T[one_hitting,:])[1]
-
-		return select
+	def _inside_local(self, coords):
+		"""Only intersections between the two slicing planes."""
+		return (coords[:,2] >= self.zmin) & (coords[:,2] <= self.zmax)
 
 	def mesh(self, resolution=None):
 		"""
@@ -363,36 +261,10 @@ class RectCutConicalFrustum(ConicalFrustum):
 			logging.error('Bad rectangular cut frustum shape, width and height too small')
 			stop
 
-	def _select_coords(self, coords, prm):
-		select = N.empty(prm.shape[1])
-		select.fill(N.nan)
-
-		# Projects the hit coordinates in a local frame on the z axis.
-		proj = N.linalg.inv(self._working_frame)
-		coords = N.concatenate((coords, N.ones((2,1,coords.shape[-1]))), axis=1)
-		local = []
-		for i in range(coords.shape[0]):
-			local.append(N.dot(proj[:-1,:], coords[i]))
-		local = N.array(local)
-		x, y, height = local[:,0], local[:,1], local[:,2]
-
-		# Checks if the local_z-projected hit coords are in the actual height of the furstum
-		# and if the parameter is positive so that the ray goes ahead.
-		inside_height = (self.zmin <= height) & (height <= self.zmax)
-		absx, absy = N.abs(x), N.abs(y)
-		inside_w = absx <= self.half_dims[0]
-		inside_h = absy <= self.half_dims[1]
-   
-		inside = inside_height & inside_w & inside_h
-		positive = prm > 1e-6
-		hitting = inside & positive
-
-		# Choses between the two intersections offered by the surface.
-		select[N.logical_and(*hitting)] = True
-		one_hitting = N.logical_xor(*hitting)
-		select[one_hitting] = N.nonzero(hitting.T[one_hitting,:])[1]
-
-		return select
+	def _inside_local(self, coords):
+		"""Only intersections between the slicing planes and inside the w by h rectangle."""
+		return ConicalFrustum._inside_local(self, coords) & (N.abs(coords[:,0]) <= self.half_dims[0]) \
+			& (N.abs(coords[:,1]) <= self.half_dims[1])
 
 	def mesh(self, resolution=40):
 		"""

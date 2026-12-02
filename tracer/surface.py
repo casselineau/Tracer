@@ -69,7 +69,7 @@ class Surface(HasFrame):
 		self._current_bundle = ray_bundle
 		return self._geom.find_intersections(self._temp_frame, ray_bundle)
 	
-	def select_rays(self, idxs):
+	def select_rays(self, idxs, prm=None):
 		"""
 		Informs the geometry manager that only the specified rays are to be
 		used henceforth.
@@ -77,9 +77,11 @@ class Surface(HasFrame):
 		Arguments:
 		idxs - an array with indices into the last registered ray bundle,
 			marking rays that will be used.
+		prm - optional, the parametric hit distances of these rays as returned
+			by register_incoming(), so that the geometry does not compute them again.
 		"""
 		self._selected = idxs
-		self._geom.select_rays(idxs)
+		self._geom.select_rays(idxs, prm)
 	
 	def get_outgoing(self):
 		"""
@@ -93,14 +95,6 @@ class Surface(HasFrame):
 		"""
 		return self._opt(self._geom, self._current_bundle, self._selected)
 		
-	def update_current_bundle(self, bundle):
-		'''
-		When ray-tracing is performed sequentially to cull potential intersection
-		tests, the surface registers the full bundle in sequences. To include the 
-		consolidated ray bundle, the current bundle is rebased with this function.
-		'''
-		self._current_bundle = bundle
-	
 	def done(self):
 		"""
 		When this is called, the surface will no longer be queried on the

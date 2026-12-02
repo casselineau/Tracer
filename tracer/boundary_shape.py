@@ -63,6 +63,7 @@ class BoundaryBox(BoundaryShape):
 		BoundaryShape.__init__(self, location, rotation)
 		self._aabb = N.array(aabb) # local box
 		self._AABB = N.array(aabb) # global box
+		self.update_AABB() # usable before any transform is applied
 		
 	def update_AABB(self):
 		minx, miny, minz = self._aabb[0]
@@ -79,8 +80,11 @@ class BoundaryBox(BoundaryShape):
 		self._AABB = N.array([self._minpoint, self._maxpoint])
 
 	def in_bounds(self, bund_vertices):
-		# test intersection of vertices with AABB in global coordinates
-		return N.logical_and(bund_vertices>self._minpoint, bund_vertices<self._maxpoint).all(axis=0)
+		'''
+		Test (n,3) points, in global coordinates, against the global axis-aligned box.
+		Points on the box faces are inside, as for the other boundary shapes.
+		'''
+		return N.logical_and(bund_vertices>=self._minpoint, bund_vertices<=self._maxpoint).all(axis=1)
 
 	def transform_frame(self, transform):
 		BoundaryShape.transform_frame(self, transform)
@@ -100,6 +104,14 @@ class BoundarySphere(BoundaryShape):
 		BoundaryShape.__init__(self, location, None)
 		self._temp_loc = self._loc
 		self._radius = radius
+
+	def transform_frame(self, transform):
+		"""
+		Moves the centre of the sphere into global coordinates when the object or
+		assembly containing the surface is transformed.
+		"""
+		BoundaryShape.transform_frame(self, transform)
+		self._temp_loc = self._temp_frame[:3,3]
 			
 	def in_bounds(self, bund_vertices):
 		"""
@@ -122,8 +134,9 @@ class BoundarySphere(BoundaryShape):
 		Returns:
 		xmin, xmax, ynin, ymax - of the rect, in the xy plane of the frame,
 		"""
-		cent_proj = N.dot(N.linalg.inv(transform), N.append(self._temp_loc, 1))
-		Reff = N.sqrt(self._radius**2 - (self._temp_loc[2] - cent_proj[2])**2)
+		cent_proj = N.dot(N.linalg.inv(transform), N.append(self._temp_loc[:3], 1))
+		# cent_proj[2] is the distance from the sphere centre to the plane
+		Reff = N.sqrt(self._radius**2 - cent_proj[2]**2)
 		return cent_proj[0] - Reff, cent_proj[0] + Reff, \
 			cent_proj[1] - Reff, cent_proj[1] + Reff
 
@@ -134,7 +147,7 @@ class BoundaryCylinder(BoundaryShape):
 		intersection points are valid.
 		"""
 		self._R = diameter/2.
-		BoundaryShape.__init__(self, location, None)
+		BoundaryShape.__init__(self, location, rotation)
 	
 	def in_bounds(self, vertices):
 		"""
@@ -144,8 +157,8 @@ class BoundaryCylinder(BoundaryShape):
 		Arguments: 
 		vertices - an array of the points to check for inclusion, (n,3)
 		"""
-		local_xy = N.dot(self._temp_frame[:2], 
-			N.vstack((vertices.T, N.ones(vertices.shape[1]))))
+		local_xy = N.dot(N.linalg.inv(self._temp_frame)[:2],
+			N.vstack((vertices.T, N.ones(vertices.shape[0]))))
 		return N.sum(local_xy**2, axis=0) <= self._R**2
 
 class BoundaryPlane(BoundaryShape):

@@ -3,6 +3,7 @@ import time
 from tracer.object import AssembledObject
 from ray_trace_utils.vector_manipulations import AABB
 import logging
+from array import array
 
 class Kdtodo(object):
 	'''
@@ -36,7 +37,7 @@ class KdTree(object):
 			self.objects = assembly.get_objects()
 
 		self.n_surfs = len(assembly.get_surfaces())
-		self.debug = False
+		self.debug = debug
 		self.build_tree()
 
 	def build_tree(self):
@@ -50,32 +51,38 @@ class KdTree(object):
 
 		surf_per_object = N.array([len(o.get_surfaces()) for o in self.objects]) # number of surfaces per object
 		idx_surfs_per_object = [N.arange(N.sum(surf_per_object[:i]), N.sum(surf_per_object[:i+1])) for i, spo in enumerate(surf_per_object)] # Ordered index of the surfaces in each object.
-		surfs_idx = [N.repeat(ispo, bounds_per_object[i]) for i, ispo in enumerate(idx_surfs_per_object) if bounds_per_object[i]>0]   # indices of surfaces relevant to each boundary
+		bound_surfs = [] # bound_surfs[i]: indices of the surfaces enclosed by boundary i
 
 		minpoints = N.empty((3,total_bounds))
 		maxpoints = N.empty((3,total_bounds))
 		bounds = N.empty((3,2*total_bounds))
 		
-		self.always_relevant = [] # This handles situations in which we have no declared boundaries. This attribute gets used by the traversal algorithm to always make the listed objects relevant in the ray-trace.
+		always_relevant = [] # This handles situations in which we have no declared boundaries. This attribute gets used by the traversal algorithm to always make the listed objects relevant in the ray-trace.
 		i = 0
 		# load all the data
 
 		for index, bounds_o in enumerate(boundaries):
-			if bounds_o == []:
-				self.always_relevant.append(idx_surfs_per_object[index])
+			if len(bounds_o) == 0:
+				always_relevant.append(idx_surfs_per_object[index])
 			else:
 				for b in bounds_o:
+					bound_surfs.append(idx_surfs_per_object[index])
 					minpoints[:,i] = b._minpoint
 					maxpoints[:,i] = b._maxpoint
 					bounds[:,2*i] = b._minpoint
 					bounds[:,2*i+1] = b._maxpoint
 					i+=1
-		self.always_relevant = N.hstack(self.always_relevant)
+		if len(always_relevant):
+			self.always_relevant = N.hstack(always_relevant).astype(int)
+		else:
+			self.always_relevant = N.array([], dtype=int)
 
 		# find the largest bounding box
 		self.minpoint, self.maxpoint = AABB(bounds)
 		# Initialise the root node info used to build the tree.
 		root_info = NodeInfo(minpoint=self.minpoint[:,None], maxpoint=self.maxpoint[:,None], level=0)
+		root_info.bound_idx = N.arange(total_bounds)
+		root_info.bad_refines = 0
 		nodes_info = self.add_node(1, [root_info])
 		n_nodes = len(self.nodes) # Number of nodes actively added to the tree
 		node_idx = 0 # index of the currently allocated node.
@@ -87,15 +94,18 @@ class KdTree(object):
 			
 		building = True
 		while building:
-			if n_nodes >= len(self.nodes):
-				nodes_info = self.add_node(n_nodes*2, nodes_info)
+			if n_nodes + 2 > len(self.nodes): # room for two children, capacity doubles
+				nodes_info = self.add_node(len(self.nodes), nodes_info)
 
 			# Identify current node
 			minpoint, maxpoint = nodes_info[node_idx].get_bounds()
 				
-			# find surfaces in this node
-			in_node = N.logical_and((maxpoints>=minpoint).all(axis=0), (minpoints<=maxpoint).all(axis=0))
-			in_node_count = N.count_nonzero(in_node)
+			# find boundaries in this node, among those of the parent node only
+			parent_idx = nodes_info[node_idx].bound_idx
+			in_node = N.logical_and((maxpoints[:,parent_idx]>=minpoint).all(axis=0), (minpoints[:,parent_idx]<=maxpoint).all(axis=0))
+			node_bounds = parent_idx[in_node]
+			in_node_count = len(node_bounds)
+			nodes_info[node_idx].bound_idx = None # release memory, not needed anymore
 
 			# Set the current level:
 			node_level = nodes_info[node_idx].get_level()
@@ -103,15 +113,23 @@ class KdTree(object):
 			if (in_node_count<=self.min_leaf) or (node_level>=self.max_depth):
 				# make node a leaf:
 				self.nodes[node_idx].flag = 3
-				self.nodes[node_idx].surfaces_idxs = [s for i, s in enumerate(surfs_idx) if in_node[i]]
+				self.nodes[node_idx].surfaces_idxs = self._leaf_surfaces(bound_surfs, node_bounds)
 			else:
 				# find/determine split
-				bounds_in_node = bounds[:, N.tile(in_node,2)]
-				split = self.determine_split(minpoint, maxpoint, minpoints[:,in_node], maxpoints[:,in_node], bounds_in_node, n_bounds=n_bounds, t_trav=self.t_trav, t_isec=self.t_isec, empty_bonus=self.empty_bonus)
+				bounds_in_node = N.hstack((minpoints[:,node_bounds], maxpoints[:,node_bounds])) # order irrelevant, candidates are sorted
+				split = self.determine_split(minpoint, maxpoint, minpoints[:,node_bounds], maxpoints[:,node_bounds], bounds_in_node, n_bounds=n_bounds, t_trav=self.t_trav, t_isec=self.t_isec, empty_bonus=self.empty_bonus)
+				bad_refines = nodes_info[node_idx].bad_refines
+				if split[0] != 3:
+					# PBRT termination criteria: tolerate a few splits that are worse than not splitting.
+					leaf_cost = self.t_isec*in_node_count
+					if split[2] > leaf_cost:
+						bad_refines += 1
+					if (split[2] > 4.*leaf_cost and in_node_count < 16) or bad_refines >= 3:
+						split = (3, in_node_count)
 				if split[0] == 3:
 					# make parent node a leaf:
 					self.nodes[node_idx].flag = 3
-					self.nodes[node_idx].surfaces_idxs = [s for i, s in enumerate(surfs_idx) if in_node[i]]
+					self.nodes[node_idx].surfaces_idxs = self._leaf_surfaces(bound_surfs, node_bounds)
 				else:
 					self.nodes[node_idx].flag = int(split[0])
 					self.nodes[node_idx].split = split[1]
@@ -122,12 +140,16 @@ class KdTree(object):
 					maxpoint_split[split[0]] = split[1]
 					nodes_info[n_nodes].set_bounds(minpoint, maxpoint_split)
 					nodes_info[n_nodes].set_level(node_level+1)
+					nodes_info[n_nodes].bound_idx = node_bounds
+					nodes_info[n_nodes].bad_refines = bad_refines
 
 					# create child 2:
 					minpoint_split = N.copy(minpoint)
 					minpoint_split[split[0]] = split[1]
 					nodes_info[n_nodes+1].set_bounds(minpoint_split, maxpoint)
 					nodes_info[n_nodes+1].set_level(node_level+1)
+					nodes_info[n_nodes+1].bound_idx = node_bounds
+					nodes_info[n_nodes+1].bad_refines = bad_refines
 
 					n_nodes += 2
 
@@ -138,6 +160,8 @@ class KdTree(object):
 		self.nodes = self.nodes[:node_idx]
 		if self.debug:
 			self.nodes_info = nodes_info[:node_idx]
+		del nodes_info
+		self._flatten()
 
 		t1 = time.time()-t0
 		logging.log(self.loglevel, f'build_time: {t1}s')
@@ -146,62 +170,89 @@ class KdTree(object):
 		logging.log(self.loglevel, 'Kd-Tree built')
 
 
+	def _flatten(self):
+		'''
+		Flat array copy of the tree used by the traversal: per-node flag, split and child
+		arrays, and the leaf surfaces in CSR form (leaf_surfs[leaf_ptr[n]:leaf_ptr[n+1]]).
+		'''
+		nn = len(self.nodes)
+		self.node_flag = N.array([nd.flag for nd in self.nodes], dtype=N.int8)
+		self.node_split = N.array([nd.split if nd.flag != 3 else 0. for nd in self.nodes], dtype=float)
+		self.node_child = N.array([nd.child if nd.flag != 3 else -1 for nd in self.nodes], dtype=N.int64)
+		counts = N.array([len(nd.surfaces_idxs) if nd.flag == 3 else 0 for nd in self.nodes], dtype=N.int64)
+		self.leaf_ptr = N.zeros(nn+1, dtype=N.int64)
+		N.cumsum(counts, out=self.leaf_ptr[1:])
+		leaf_arrays = [nd.surfaces_idxs for nd in self.nodes if nd.flag == 3]
+		self.leaf_surfs = N.concatenate(leaf_arrays).astype(N.int64) if len(leaf_arrays) else N.zeros(0, dtype=N.int64)
+
+	def _leaf_pairs_to_keys(self, hit_leaves, hit_rays, nrays):
+		'''
+		Expand (leaf, ray) pairs into unique (surface, ray) pairs, encoded as
+		surface*nrays + ray (sorted by surface, then ray).
+		'''
+		if len(hit_leaves) == 0:
+			return N.zeros(0, dtype=N.int64)
+		leaves = N.frombuffer(hit_leaves, dtype=N.int64)
+		rays = N.frombuffer(hit_rays, dtype=N.int64)
+		starts = self.leaf_ptr[leaves]
+		counts = self.leaf_ptr[leaves+1] - starts
+		total = counts.sum()
+		if total == 0:
+			return N.zeros(0, dtype=N.int64)
+		ends = N.cumsum(counts)
+		offs = N.arange(total) - N.repeat(ends-counts, counts)
+		surfs = self.leaf_surfs[N.repeat(starts, counts)+offs]
+		return N.unique(surfs*nrays + N.repeat(rays, counts))
+
+	@staticmethod
+	def _leaf_surfaces(bound_surfs, idx):
+		'''Unique surface indices (int array) enclosed by the boundaries listed in idx.'''
+		if len(idx) == 0:
+			return N.array([], dtype=int)
+		return N.unique(N.concatenate([bound_surfs[i] for i in idx])).astype(int)
+
 	def determine_split(self, minpoint_parent, maxpoint_parent, minpoints, maxpoints, bounds, n_bounds=None, t_trav=1., t_isec=1000., empty_bonus=0.2):
 		'''
-		Based on:
+		Surface Area Heuristic split selection, based on:
 		https://pbr-book.org/3ed-2018/Primitives_and_Intersection_Acceleration/Kd-Tree_Accelerator
 
+		All candidate planes (boundary min/max coordinates strictly inside the node) of all three
+		axes are evaluated at once and the cheapest is kept.
+
 		returns:
-		- axis, split value, N_A, N_B: when the split is successful
-		- 3, [list of surfaces indices], if the node is a leaf
-		- n_bounds is to try to fix a number of tested splits
+		- (axis, split value, cost) when a split candidate exists
+		- (3, Ns) if there is no candidate: the node must be a leaf
+		- n_bounds is to try to fix a number of tested splits per axis
 		'''
-
 		Ns = minpoints.shape[1]
-		diag = maxpoint_parent-minpoint_parent
-		sorted_axes = N.argsort(diag, axis=0)[::-1]
+		diag = (maxpoint_parent-minpoint_parent).ravel()
 		S_inv = 1./(diag[0]*diag[1]+diag[1]*diag[2]+diag[2]*diag[0])
-		basecost = t_trav+Ns*t_isec
 
-		for a in sorted_axes:
-			bounds_axis = bounds[a]
-			minpoint_parent_axis = minpoint_parent[a]
-			maxpoint_parent_axis = maxpoint_parent[a]
-			above_min = bounds_axis>minpoint_parent_axis
-			below_max = bounds_axis<maxpoint_parent_axis
-			bounds_axis = bounds_axis[N.logical_and(above_min, below_max)]
+		best = None
+		for a in N.argsort(diag)[::-1]: # largest axis first, wins ties
+			lo, hi = minpoint_parent[a].item(), maxpoint_parent[a].item()
+			cands = N.unique(bounds[a])
+			cands = cands[(cands > lo) & (cands < hi)]
+			if len(cands) == 0:
+				continue
+			if n_bounds is not None and n_bounds < len(cands):
+				cands = cands[N.round(N.linspace(0, len(cands) - 1, n_bounds)).astype(int)]
 
-			if len(bounds_axis)>0:
-				minpoints_axis = minpoints[a]
-				maxpoints_axis = maxpoints[a]
-				bounds_axis = N.unique(bounds_axis)
-				otheraxis0, otheraxis1 = (a+1)%3, (a+2)%3
-				diag0, diag1 = diag[otheraxis0], diag[otheraxis1]
-				diag0tdiag1 = diag0*diag1
-				diag0pdiag1 = diag0+diag1
-				if n_bounds is not None:
-					if n_bounds<len(bounds_axis):
-						idx = N.round(N.linspace(0, len(bounds_axis) - 1, n_bounds)).astype(int)
-						bounds_axis = bounds_axis[idx]
+			N_A = Ns - N.searchsorted(N.sort(maxpoints[a]), cands, side='left') # maxpoint >= b: above
+			N_B = N.searchsorted(N.sort(minpoints[a]), cands, side='right') # minpoint <= b: below
+			d0, d1 = diag[(a+1)%3], diag[(a+2)%3]
+			p_A = S_inv*(d0*d1 + (hi-cands)*(d0+d1))
+			p_B = S_inv*(d0*d1 + (cands-lo)*(d0+d1))
+			b_e = N.where((N_A == 0) | (N_B == 0), empty_bonus, 0.)
+			cost = t_trav + t_isec*(1.-b_e)*(p_A*N_A + p_B*N_B)
 
-				cost, SAH_res = N.inf, None
-				i = 0
-				for b in bounds_axis:
-					N_A = N.count_nonzero(maxpoints_axis >= b) # Above
-					N_B = N.count_nonzero(minpoints_axis <= b) # Below
-					p_A = S_inv*(diag0tdiag1 +(maxpoint_parent_axis-b)*diag0pdiag1)
-					p_B = S_inv*(diag0tdiag1 +(b-minpoint_parent_axis)*diag0pdiag1)
-					b_e = ((N_A == 0) or (N_B == 0))*empty_bonus
-					newcost = basecost + t_isec*(1.-b_e)*(p_A*N_A+p_B*N_B)
+			i = N.argmin(cost)
+			if best is None or cost[i] < best[2]:
+				best = (int(a), cands[i], cost[i])
 
-					if newcost<cost:
-						cost = newcost
-						SAH_res = i
-					i+=1
-
-				if SAH_res is not None:
-					return int(a), bounds_axis[SAH_res]
-		return 3, Ns
+		if best is None:
+			return 3, Ns
+		return best
 
 	def add_node(self, n, nodes_info):
 		for i in range(n):
@@ -210,10 +261,14 @@ class KdTree(object):
 		return nodes_info			
 
 
-	def traversal(self, bundle, lightweight=False):
+	def traversal(self, bundle):
 		'''
-		Close to pure PBRT but the ray bundles have to test all potential surfaces in the relevant trea leaves simulatneously (ie. it is not checking the closest box first. this is due to the Tracer way of doing ray-tracing and is not modified yet.
-		'Lighweight; is an attempt to replace the binary stack that determines the intersection-tested surfaces with a data structure based on lists of integers that indicate for each surface which bunch of rays to test first and see if any intersection is obtained before scheduling the next bundle. It does not seem to provide much benefits so far...
+		Close to pure PBRT but the ray bundles have to test all potential surfaces in the relevant tree leaves simultaneously (ie. it is not checking the closest box first). This is due to the Tracer way of doing ray-tracing, surface by surface for whole bundles.
+
+		Returns:
+		any_inter - False if no ray can intersect any surface.
+		surfaces_relevancy - list of n_surfs elements: None if surface s must be tested for all rays
+			(surfaces without boundary), otherwise a sorted int array of the rays to test.
 		'''
 		t0 = time.time()
 
@@ -224,88 +279,79 @@ class KdTree(object):
 		bounds = N.array([self.minpoint, self.maxpoint])
 		inters, t_mins, t_maxs = self.intersect_bounds(poss, dirs, inv_dirs, bounds)
 		any_inter = False
-		if lightweight:
-			#surfaces_relevancy = [[self.always_relevant] for _ in range(nrays)]
-			surfaces_relevancy = [[[]] for _ in range(self.n_surfs)]
-			ray_orders = N.zeros(nrays, dtype=int)
-			for s in self.always_relevant:
-				surfaces_relevancy[s] += [r for r in range(nrays)]
-		else:
-			surfaces_relevancy = N.zeros((self.n_surfs, nrays), dtype=bool)
-			surfaces_relevancy[self.always_relevant] = True
+		key_chunks = [] # unique surface*nrays + ray keys, per batch of rays
 
-		if inters.any() or self.always_relevant.any():
-			n_inters = len(inters)
-			# for rays that do intersect, go down the tree (or up?):
-			for r in range(n_inters):
-				if inters[r] == False:
-					continue
-				t_min, t_max = t_mins[r], t_maxs[r]
-				todopos = 0
-				to_do = [[0, t_min, t_max] for _ in range(16)]
-				node = self.nodes[to_do[todopos][0]]
+		if inters.any() or self.always_relevant.size > 0:
+			# Python lists: scalar access is ~10x faster than numpy element indexing.
+			P, D, ID = poss.tolist(), dirs.tolist(), inv_dirs.tolist()
+			tmins, tmaxs = t_mins.tolist(), t_maxs.tolist()
+			flags, splits, childs = self.node_flag.tolist(), self.node_split.tolist(), self.node_child.tolist()
+			hit_leaves, hit_rays = array('q'), array('q') # (leaf, ray) pairs, applied in batches
+			flush_size = 1<<20
+			stack = []
+			# for rays that do intersect, go down the tree:
+			for r in N.flatnonzero(inters).tolist():
+				t_min, t_max = tmins[r], tmaxs[r]
+				t_exit = t_max
+				node = 0
 
 				while True:
-					if (t_maxs[r] < t_min):
+					if t_exit < t_min:
 						break
-					# Is node a leaf?
-					if node.flag != 3: #interior
-						# is ray intersecting split? 
-						split_axis, split_pos = node.flag, node.split
-						t_plane = (split_pos-poss[split_axis,r]) * inv_dirs[split_axis,r]
+					flag = flags[node]
+					if flag != 3: # interior
+						# is ray intersecting split?
+						split_pos = splits[node]
+						pos = P[flag][r]
+						t_plane = (split_pos-pos) * ID[flag][r]
 
 						# Get node children and sort them:
-						c1, c2 = node.child, node.child + 1
-						belowfirst = (poss[split_axis,r] < split_pos) or (poss[split_axis,r] == split_pos and dirs[split_axis,r]<=0.)
-
-						if not belowfirst:
+						c1 = childs[node]
+						c2 = c1 + 1
+						if not ((pos < split_pos) or (pos == split_pos and D[flag][r] <= 0.)):
 							c1, c2 = c2, c1
 
 						if (t_plane>t_max) or (t_plane<=0.):
-							node = self.nodes[c1]
+							node = c1
 						elif (t_plane<t_min):
-							node = self.nodes[c2]
+							node = c2
 						else:
-							to_do[todopos][0] = c2
-							to_do[todopos][1] = t_plane
-							to_do[todopos][2] = t_max
-							todopos += 1
-							node = self.nodes[c1]
+							stack.append((c2, t_plane, t_max))
+							node = c1
 							t_max = t_plane
-							
-							if todopos >= len(to_do):
-								to_do += [[0, t_min, t_max] for _ in range(len(to_do))]
-								logging.log(self.loglevel, f"Expanding todo list to {len(to_do)} elements")
 					else: # leaf
-						if lightweight:
-							for s in node.surfaces_idxs.tolist():
-								while len(surfaces_relevancy[s])<=ray_orders[r]:
-									surfaces_relevancy[s].append([])
-								if r not in surfaces_relevancy[s][ray_orders[r]]: # here we remove double accounting that can be caused by the inclusion of both the minimum and maximum of the boundaries for safety.
-									surfaces_relevancy[s][ray_orders[r]] += [r]
-							ray_orders[r] += 1
-						else:
-							surfaces_relevancy[node.surfaces_idxs,r] = True
-
+						hit_leaves.append(node)
+						hit_rays.append(r)
 						any_inter = True
 
-						if todopos>0:
-							todopos -= 1
-							node = self.nodes[to_do[todopos][0]]
-							t_min = to_do[todopos][1]
-							t_max = to_do[todopos][2]
+						if stack:
+							node, t_min, t_max = stack.pop()
 						else:
 							break
-					
-			
-			# Remove rays that are on later batches for each surface if they are tested earlier on that surface.
-			if lightweight:
-				for s in surfaces_relevancy:
-					for i,o in enumerate(s[::-1]):
-						previously_tested_rays = [r for o in s[:-(i+1)] for r in o]
-						s[-(i+1)] = [r for r in o if r not in previously_tested_rays]
+
+				if len(hit_leaves) > flush_size:
+					key_chunks.append(self._leaf_pairs_to_keys(hit_leaves, hit_rays, nrays))
+					hit_leaves, hit_rays = array('q'), array('q')
+
+			key_chunks.append(self._leaf_pairs_to_keys(hit_leaves, hit_rays, nrays))
+			del hit_leaves, hit_rays
 
 			any_inter = True
+
+		# Sparse relevancy: per surface, the sorted indices of the rays to test.
+		if len(key_chunks) > 1:
+			keys = N.unique(N.concatenate(key_chunks))
+		elif len(key_chunks) == 1:
+			keys = key_chunks[0]
+		else:
+			keys = N.zeros(0, dtype=N.int64)
+		del key_chunks
+		surfs = keys // max(nrays, 1)
+		rays = keys - surfs*nrays
+		bounds = N.searchsorted(surfs, N.arange(self.n_surfs+1))
+		surfaces_relevancy = [rays[bounds[k]:bounds[k+1]] for k in range(self.n_surfs)]
+		for k in self.always_relevant.tolist():
+			surfaces_relevancy[k] = None # no boundary: tested against every ray
 
 		t1 = time.time()-t0
 		logging.log(self.loglevel, f'traversal_time: {t1}s')
@@ -340,10 +386,12 @@ class Node(object):
 	If it is a leaf, it gets self.surfaces_idxs list with reference to surfaces indices in the assembly get_surfaces() output
 	If it is an interior node, it gets a child.
 	'''
-	pass
+	__slots__ = ('flag', 'split', 'child', 'surfaces_idxs')
 
 
 class NodeInfo(object):
+	__slots__ = ('minpoint', 'maxpoint', 'level', 'bound_idx', 'bad_refines')
+
 	def __init__(self, minpoint=None, maxpoint=None, level=None):
 		"""
 		NodeInfo instances are used to keep track of the information when building the tree.

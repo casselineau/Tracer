@@ -4,7 +4,6 @@
 # Reference:
 # [1]http://www.siggraph.org/education/materials/HyperGraph/raytrace/rayplane_intersection.htm
 
-from numpy import linalg as LA
 import numpy as N
 from tracer.geometry_manager import GeometryManager
 
@@ -13,170 +12,49 @@ class FlatGeometryManager(GeometryManager):
 	Implements the geometry of an infinite flat surface, an the XY plane of its
 	local coordinates (so the local Z is the surface normal).
 	"""
-	def find_intersections(self, frame, ray_bundle):
+	def _intersect_local(self, v, d):
 		"""
-		Register the working frame and ray bundle, calculate intersections
-		and save the parametric locations of intersection on the surface.
-		Algorithm taken from [1].
-		
-		Arguments:
-		frame - the current frame, represented as a homogenous transformation
-			matrix stored in a 4x4 array.
-		ray_bundle - a RayBundle object with the incoming rays' data.
-		
-		Returns:
-		A 1D array with the parametric position of intersection along each of
-			the rays. Rays that missed the surface return +infinity.
+		Parametric location of the intersections of local rays with the local XY
+		plane, algorithm taken from [1]. Parallel rays and intersections behind
+		the ray vertex (or at it) return +infinity.
 		"""
-		GeometryManager.find_intersections(self, frame, ray_bundle)
-		
-		d = ray_bundle.get_directions()
-		v = ray_bundle.get_vertices() - frame[:3,3][:,None]
-		n = ray_bundle.get_num_rays()
-		
-		# Vet out parallel rays:
-		dt = N.dot(d.T, frame[:3,2])
-		unparallel = N.abs(dt) > 1e-7
-		
-		# `params` holds the parametric location of intersections along the ray 
-		params = N.empty(n)
-		params.fill(N.inf)
-		
-		vt = N.dot(frame[:3,2], v[:,unparallel])
-		params[unparallel] = -vt/dt[unparallel]
-		
-		# Takes into account a negative depth
-		# Note that only the 3rd row of params is relevant here!
-		negative = params < 1e-7
-		params[negative] = N.inf
-		
-		if hasattr(self, '_params'):
-			self._params = N.hstack([self._params, params])
-		else:
-			self._params = params
-		if hasattr(self, '_backside'):
-			self._backside = N.hstack([self._backside, dt > 0.])
-		else:
-			self._backside = dt > 0.
+		params = N.full(v.shape[1], N.inf)
+		unparallel = N.abs(d[2]) > 1e-7
+		params[unparallel] = -v[2,unparallel]/d[2,unparallel]
+		params[params < 1e-7] = N.inf
+		return params
 
-		return self._params
-		
-	def select_rays(self, idxs):
-		"""
-		Inform the geometry manager that only the given rays are to be used,
-		so that internal data size is kept small.
-		
-		Arguments: 
-		idxs - an index array stating which rays of the working bundle
-			are active.
-		"""
-		self._idxs = idxs # For slicing ray bundles etc.
-		self._backside = N.nonzero(self._backside[idxs])[0]
-		
-		v = self._working_bundle.get_vertices()[:,idxs]
-		d = self._working_bundle.get_directions()[:,idxs]
-		p = self._params[idxs]
-		del self._params
-		
-		# Global coordinates on the surface:
-		self._global = v + p[None,:]*d
-	
 	def get_normals(self):
 		"""
 		Report the normal to the surface at the hit point of selected rays in
-		the working bundle.
+		the working bundle, facing the incoming rays.
 		"""
-		norms = N.tile(self._working_frame[:3,2].copy()[:,None], (1, len(self._idxs)))
-		norms[:,self._backside] *= -1
+		z = self._working_frame[:3,2]
+		backside = N.dot(z, self._working_bundle.get_directions()[:,self._idxs]) > 0.
+		norms = N.repeat(z[:,None], len(backside), axis=1)
+		norms[:,backside] *= -1
 		return norms
-	
-	def get_intersection_points_global(self):
-		"""
-		Get the ray/surface intersection points in the global coordinates.
-		
-		Returns:
-		A 3-by-n array for 3 spatial coordinates and n rays selected.
-		"""
-		return self._global
-	
-	def done(self):
-		"""
-		Discard internal data structures. This should be called after all
-		information on the latest bundle's results have been extracted already.
-		"""
-		GeometryManager.done(self)
-		if hasattr(self, '_global'):
-			del self._global
-		if hasattr(self, '_idxs'):
-			del self._idxs
-		if hasattr(self, '_backside'):
-			del self._backside
 
 class FiniteFlatGM(FlatGeometryManager):
 	"""
-	Calculates intersection points before select_rays(), so that those outside
-	the aperture can be dropped, and on select_rays trims it.
+	A flat surface clipped by an aperture in its local XY plane. Subclasses
+	implement _in_aperture(x, y), which receives the local coordinates of the
+	hits on the infinite plane and returns a boolean array marking the hits
+	that are on the surface.
 	"""
-	def __init__(self):
-		FlatGeometryManager.__init__(self)
-	
-	def find_intersections(self, frame, ray_bundle):
-		"""
-		Register the working frame and ray bundle, calculate intersections
-		and save the parametric locations of intersection on the surface.
-		Algorithm taken from [1].
-		
-		In this class, global- and local-coordinates of intersection points
-		are calculated and kept. _global is handled in select_rays(), but
-		_local must be taken care off by subclasses.
-		
-		Arguments:
-		frame - the current frame, represented as a homogenous transformation
-			matrix stored in a 4x4 array.
-		ray_bundle - a RayBundle object with the incoming rays' data.
-		
-		Returns:
-		A 1D array with the parametric position of intersection along each of
-			the rays. Rays that missed the surface return +infinity.
-		"""
-		ray_prms = FlatGeometryManager.find_intersections(self, frame, ray_bundle)
-		v = self._working_bundle.get_vertices() 
-		d = self._working_bundle.get_directions()
-		p = self._params
+	def _intersect_local(self, v, d):
+		params = FlatGeometryManager._intersect_local(self, v, d)
+		# Clip only the rays that hit the infinite plane:
+		idx = N.flatnonzero(params != N.inf)
+		if len(idx):
+			t = params[idx]
+			x = v[0,idx] + t*d[0,idx]
+			y = v[1,idx] + t*d[1,idx]
+			params[idx[~self._in_aperture(x, y)]] = N.inf
+		return params
 
-		del self._params
-		
-		# Global coordinates on the surface:
-		glob = v + p[None,:]*d
-		if hasattr(self, '_global'):
-			self._global = N.concatenate([self._global, glob], axis=-1)
-		else:
-			self._global = glob
-
-		# above we ignore invalid values. Those rays can't be selected anyway.
-		# Local should be deleted by children in their find_intersections.
-		
-		if hasattr(self, '_local'):
-			self._local = N.concatenate([self._local, N.dot(N.linalg.inv(self._working_frame),
-			N.vstack((glob, N.ones(glob.shape[1]))))], axis=-1)
-		else:	
-			self._local = N.dot(N.linalg.inv(self._working_frame),
-			N.vstack((glob, N.ones(glob.shape[1]))))
-
-		return ray_prms
-	
-	def select_rays(self, idxs):
-		"""
-		Inform the geometry manager that only the given rays are to be used,
-		so that internal data size is kept small.
-		
-		Arguments: 
-		idxs - an index array stating which rays of the working bundle
-			are active.
-		"""
-		self._idxs = idxs
-		self._backside = N.nonzero(self._backside[idxs])[0]
-		self._global = self._global[:,idxs].copy()
+	def _in_aperture(self, x, y):
+		return N.ones(x.shape, dtype=bool)
 
 class RectPlateGM(FiniteFlatGM):
 	"""
@@ -200,15 +78,9 @@ class RectPlateGM(FiniteFlatGM):
 
 		FiniteFlatGM.__init__(self)
 
-	def find_intersections(self, frame, ray_bundle):
-		"""
-		Extends the parent flat geometry manager by discarding in advance
-		impact points outside a centered rectangle.
-		"""
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		ray_prms[N.any(N.abs(self._local[:2]) > self._half_dims, axis=0)] = N.inf
-		del self._local
-		return ray_prms
+	def _in_aperture(self, x, y):
+		"""Hits inside the centered rectangle."""
+		return (N.abs(x) <= self._half_dims[0,0]) & (N.abs(y) <= self._half_dims[1,0])
 	
 	def mesh(self, resolution):
 		"""
@@ -262,16 +134,12 @@ class ExtrudedRectPlateGM(RectPlateGM):
 
 		assert(((extr_center+self.extr_half_dims)<self._half_dims).all()) 
 
-	def find_intersections(self, frame, ray_bundle):
-		"""
-		Extends the parent flat geometry manager by discarding in advance
-		impact points inside the extrusion and outside the extent of teh plate.
-		"""
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		ray_prms[N.any(N.abs(self._local[:2]) > self._half_dims, axis=0)] = N.inf
-		ray_prms[N.all(N.abs(self._local[:2]-self.extr_center) < self.extr_half_dims, axis=0)] = N.inf
-		del self._local
-		return ray_prms
+	def _in_aperture(self, x, y):
+		"""Hits inside the plate and outside the rectangular extrusion."""
+		inside = RectPlateGM._in_aperture(self, x, y)
+		cx, cy = N.ravel(self.extr_center)[:2]
+		in_extr = (N.abs(x - cx) < self.extr_half_dims[0,0]) & (N.abs(y - cy) < self.extr_half_dims[1,0])
+		return inside & ~in_extr
 
 	def mesh(self, resolution):
 		"""
@@ -368,13 +236,12 @@ class PerforatedRectPlateGM(RectPlateGM):
 		#if not ( ((self.extr_centers-self.extr_radii[:,None])>(-self._half_dims)).all() and ((self.extr_centers+self.extr_radii[:,None])<self._half_dims).all()):
 		#	raise 'Hole is across teh side of the plate'
 
-	def find_intersections(self, frame, ray_bundle):
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		ray_prms[N.any(N.abs(self._local[:2]) > self._half_dims, axis=0)] = N.inf
-		dist_to_centers = N.sqrt(N.sum((self._local[:2,:,None]-self.extr_centers.T[:2,None,:])**2, axis=0))# distance to center of perforations
-		ray_prms[N.any(dist_to_centers < self.extr_radii, axis=1)] = N.inf # hit si within the radius of the relevant perforation
-		del self._local
-		return ray_prms
+	def _in_aperture(self, x, y):
+		"""Hits inside the plate and outside all circular perforations."""
+		inside = RectPlateGM._in_aperture(self, x, y)
+		for (cx, cy), r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)):
+			inside &= (x - cx)**2 + (y - cy)**2 >= r**2
+		return inside
 
 	def mesh(self, resolution):
 		"""
@@ -479,17 +346,13 @@ class RoundPlateGM(FiniteFlatGM):
 		self._Re = Re
 		FiniteFlatGM.__init__(self)
 
-	def find_intersections(self, frame, ray_bundle):
-		"""
-		Extends the parent flat geometry manager by discarding in advance
-		impact points outside a centered circle.
-		"""
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		ray_prms[N.sum(self._local[:2]**2., axis=0) > self._Re**2.] = N.inf
-		if self._Ri != None:
-			ray_prms[N.sum(self._local[:2]**2., axis=0) < self._Ri**2.] = N.inf
-		del self._local
-		return ray_prms
+	def _in_aperture(self, x, y):
+		"""Hits inside the external radius and outside the internal one."""
+		r2 = x**2 + y**2
+		inside = r2 <= self._Re**2
+		if self._Ri is not None:
+			inside &= r2 >= self._Ri**2
+		return inside
 	
 	def mesh(self, resolution=None):
 		"""
@@ -550,14 +413,12 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 		RoundPlateGM.__init__(self, Re)
 		self.x_cut = x_cut
 
-	def find_intersections(self, frame, ray_bundle):
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		ray_prms[N.sum(self._local[:2]**2., axis=0) > self._Re**2.] = N.inf
-		if self._Ri != None:
-			ray_prms[N.sum(self._local[:2]**2., axis=0) < self._Ri**2.] = N.inf
-		ray_prms[self._local[0]>self.x_cut] = N.inf
-		del self._local
-		return ray_prms
+	def _in_aperture(self, x, y):
+		"""Round plate hits on the negative side of the straight cut."""
+		inside = RoundPlateGM._in_aperture(self, x, y)
+		if self.x_cut is not None:
+			inside &= x <= self.x_cut
+		return inside
 
 	def mesh(self, resolution):
 		if resolution == None:
@@ -596,7 +457,7 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 			x = N.zeros((resolution+1,resolution+1))
 			y = N.zeros_like(x)
 			z = N.zeros_like(x)
-			for i in xrange(x.shape[0]):
+			for i in range(x.shape[0]):
 				rs = N.linspace(self.x_cut/N.cos(angs[i]), self._Re, resolution+1)
 				x[i] = rs*N.cos(angs[i])
 				y[i] = rs*N.sin(angs[i])
@@ -658,7 +519,7 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 			areas = N.abs(dxs*dys)
 			fluxcut2 = N.hstack(enerscut2/areas.T)
 
-			for i in xrange(len(flux)/3):
+			for i in range(len(flux)//3):
 				idx = resolution/3
 				flux[resolution*i:resolution*i+idx] = fluxcut1[idx*i:idx*(i+1)]
 				flux[resolution*i+idx:resolution*i+2*idx] = fluxdisk[idx*i:idx*(i+1)]
@@ -692,7 +553,7 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 			areas[:,-1] += (angs[1:]-angs[:-1])/2.*self._Re**2-b[:,-1]/2.*self._Re*N.cos(N.arcsin(b[:,-1]/(2.*self._Re)))
 
 			# Binning:
-			for i in xrange(int(resolution)):
+			for i in range(int(resolution)):
 				# Separations lines equation coefficients:
 				a_seps = N.tile((y[i+1]-y[i])/(x[i+1]-x[i]), (local_coords.shape[1],1))
 				b_seps = y[i]-a_seps*x[i]

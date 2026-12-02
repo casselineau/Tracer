@@ -10,178 +10,81 @@ from tracer.geometry_manager import GeometryManager
 class QuadricGM(GeometryManager):
     """
     A base class for quadric surfaces, to be derived for creation of specific
-    quadric geometries. Each subclass should define the following methods:
-    
-    get_ABC(ray_bundle) - Given a RayBundle instance, return A, B, C, the
-        coefficients of a quadratic equation of t, the parametric position
-        on each ray where it hits the surface (each of A, B, C is as long as
-        the number of rays in ray_bundle).
-    
-    _normals(verts, dirs)
-        Arguments:
-        verts - an n by 3 array whose rows are points on the surace in global
-            coordinates
-        dirs - an n by 3 array whose columns are the respective incidence directions
-        
-        Returns:
-        A 3 by n array with the rewpective normals to the surface at each of `verts`
-    
-    Additionally, overriding _select_coords(self, coords, prm) may be required.
+    quadric geometries. All methods work in the local frame of the surface
+    (see GeometryManager). Each subclass should define:
+
+    get_ABC(v, d) - Given the local vertices and directions of the rays
+        (3 by n each), return A, B, C, the coefficients of the quadratic
+        equation A*t**2 + B*t + C = 0 of t, the parametric position on each
+        ray where it hits the surface.
+
+    _normals_local(hits, d) - Given the local hit points and ray directions
+        (3 by k each), return the (not necessarily unit) normals to the
+        surface at the hit points, see GeometryManager.
+
+    and may define, to clip the surface:
+
+    _inside_local(coords) - coords is a 2 by 3 by k array with the local
+        coordinates of the two candidate intersections of each ray. Returns a
+        2 by k boolean array marking the candidates that are on the surface.
+
+    _prm_tol - candidate intersections closer than this to the ray vertex
+        are discarded.
     """
+    _prm_tol = 1e-6
+    _inside_local = None # no clipping
 
-    def find_intersections(self, frame, ray_bundle):
+    def _intersect_local(self, v, d):
         """
-        Register the working frame and ray bundle, calculate intersections
-        and save the parametric locations of intersection on the surface.
-
-        Arguments:
-        frame - the current frame, represented as a homogenous transformation
-            matrix stored in a 4x4 array.
-        ray_bundle - a RayBundle object with the incoming rays' data.
+        Solve the quadric equation for the local rays and select, for each ray,
+        the closest valid intersection: in front of the ray vertex (beyond
+        _prm_tol) and, if the surface is clipped, on the surface.
 
         Returns:
         A 1D array with the parametric position of intersection along each of
             the rays. Rays that missed the surface return +infinity.
         """
-        GeometryManager.find_intersections(self, frame, ray_bundle)
-        
-        d = ray_bundle.get_directions()
-        v = ray_bundle.get_vertices()
-        n = ray_bundle.get_num_rays()
-        c = self._working_frame[:3,3]
-  
-         # Gets the relevant A, B, C from whichever quadric surface, see [1]
-        A, B, C = self.get_ABC(ray_bundle)
+        params = N.full(v.shape[1], N.inf)
 
-        # Identify quadric intersections        
-        delta = B**2. - 4.*A*C
-        any_inters = delta >= 1e-6
-        num_inters = any_inters.sum()
-        
-        params = N.empty(n)
-        params.fill(N.inf)
-        vertices = N.empty((3,n))
+        # Gets the relevant A, B, C from whichever quadric surface, see [1]
+        A, B, C = self.get_ABC(v, d)
+        delta = B**2 - 4.*A*C
+        inters = N.flatnonzero(delta >= 1e-6)
+        if len(inters) == 0:
+            return params
+        A = A[inters]
+        B = B[inters]
+        C = C[inters]
+        sqrt_delta = N.sqrt(delta[inters])
 
-        if num_inters != 0:
-        
-            A = A[any_inters]
-            B = B[any_inters]
-            C = C[any_inters]        
-            
-            delta = N.sqrt(B**2. - 4.*A*C)
+        hits = N.full((2, len(inters)), N.nan)
+        is_linear = A == 0
+        is_Bnull = B == 0
+        # Linear equations (both candidates identical):
+        lin = is_linear & ~is_Bnull
+        hits[:,lin] = -C[lin]/B[lin]
+        # B = 0 cases (N.sign(0) would give bad information):
+        quad_B0 = ~is_linear & is_Bnull
+        root = N.sqrt(-C[quad_B0]/A[quad_B0])
+        hits[0,quad_B0] = -root
+        hits[1,quad_B0] = root
+        # Regular quadratic equations, numerically stable form; hits[1] is the
+        # closest of two intersections in front of the ray:
+        quad = ~is_linear & ~is_Bnull
+        q = -0.5*(B[quad] + N.sign(B[quad])*sqrt_delta[quad])
+        hits[0,quad] = q/A[quad]
+        hits[1,quad] = C[quad]/q
 
-            hits = N.empty((2,num_inters))
-            hits.fill(N.nan)
+        valid = hits > self._prm_tol
+        if self._inside_local is not None:
+            # Local coordinates of both candidates, 2 by 3 by k
+            coords = v[:,inters] + d[:,inters]*hits[:,None,:]
+            valid &= self._inside_local(coords)
 
-            # Identify linear equations
-            is_linear = A == 0
-            # Identify B = 0 cases
-            is_Bnull = B == 0
-
-            # Solve linear intersections        
-            hits[:,is_linear & ~is_Bnull] = N.tile(-C[is_linear & ~is_Bnull]/B[is_linear & ~is_Bnull], (2,1))     
-            # Solve B = 0 cases (give bad information on N.sign(0))
-            hits[0,~is_linear & is_Bnull] = -N.sqrt(-C[~is_linear & is_Bnull]/A[~is_linear & is_Bnull])
-            hits[1,~is_linear & is_Bnull] = N.sqrt(-C[~is_linear & is_Bnull]/A[~is_linear & is_Bnull])
-            # Solve quadric regular intersections
-            q = -0.5*(B+N.sign(B)*delta)
-            hits[0,~is_linear & ~is_Bnull] = q[~is_linear & ~is_Bnull]/A[~is_linear & ~is_Bnull]
-            hits[1,~is_linear & ~is_Bnull] = C[~is_linear & ~is_Bnull]/q[~is_linear & ~is_Bnull]
-           
-            # Get intersection coordinates using rays parameters
-            inters_coords = v[:,any_inters] + d[:,any_inters]*hits.reshape(2,1,-1)     
-
-            # Quadrics can have two intersections. Here we allow child classes
-            # to choose based on own method:
-            select = self._select_coords(inters_coords, hits)
-            not_missed = ~N.isnan(select)
-            any_inters[any_inters] = not_missed
-            select = N.array(select[not_missed], dtype=N.int_)
-            params[any_inters] = N.choose(select, hits[:,not_missed])
-            vertices[:,any_inters] = N.choose(select, inters_coords[...,not_missed])
-        
-        # Storage for later reference:
-        if hasattr(self, '_global'):
-            self._global = N.concatenate([self._global, vertices], axis=-1)
-        else:
-            self._global = vertices
-        if hasattr(self, '_params'):
-            self._params = N.hstack([self._params, params])
-        else:
-            self._params = params
-  
+        # Use the second candidate if valid, otherwise the first one if valid.
+        hit = valid[0] | valid[1]
+        second = valid[1][hit]
+        params[inters[hit]] = N.where(second, hits[1,hit], hits[0,hit])
         return params
-    
-    def _select_coords(self, coords, prm):
-        """
-        Choose between two intersection points on a quadric surface.
-        This is a default implementation that takes the first positive-
-        parameter intersection point.
-        
-        The default behaviour is to take the first intersection not behind the
-        ray's vertex (positive prm).
-        
-        Arguments:
-        coords - a 2x3 array whose each row is the global coordinates of one
-            intersection point of a ray with the sphere.
-        prm - the corresponding parametric location on the ray where the 
-            intersection occurs.
-        
-        Returns:
-        The index of the selected intersection, or None if neither will do.
-        """
-        is_positive = prm >= 1e-6
-        select = N.empty(prm.shape[1])
-        select.fill(N.nan)
-
-        # If both are positive, use the smaller one
-        select[N.logical_and(*is_positive)] = 1
-
-        # If either one is negative, use the positive one
-        one_pos = N.logical_xor(*is_positive)
-        select[one_pos] = N.nonzero(is_positive.T[one_pos,:])[1]
-        
-        return select
-        
-    def select_rays(self, idxs):
-        """
-        With this method, the ray tracer informs the surface that of the
-        registered rays, only those with the given indexes will be used next.
-        This is used here to trim the internal data structures and save memory.
-        
-        Arguments:
-        idx - an array of indexes referring to the rays registered in
-            register_incoming()
-        """
-        self._idxs = idxs
-        self._global = self._global[:,self._idxs]
-    
-    def get_normals(self):
-        """
-        Report the normal to the surface at the hit point of selected rays in
-        the working bundle.
-        """
-        norm = self._normals(self._global.T, self._working_bundle.get_directions()[:,self._idxs].T)
-        return norm
-    
-    def get_intersection_points_global(self):
-        """
-        Get the ray/surface intersection points in the global coordinates.
-
-        Returns:
-        A 3-by-n array for 3 spatial coordinates and n rays selected.
-        """
-        return self._global
-    
-    def done(self):
-        """
-        Discard internal data structures. This should be called after all
-        information on the latest bundle's results have been extracted already.
-        """
-        if hasattr(self, '_global'):
-            del self._global
-        if hasattr(self, '_idxs'):
-            del self._idxs
-        GeometryManager.done(self)
 
 # vim: et:ts=4

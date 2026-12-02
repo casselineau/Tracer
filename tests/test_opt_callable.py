@@ -42,7 +42,7 @@ class TestReflective(unittest.TestCase):
     
     def test_receiver(self):
         """A receiver memorizes all lifetime hits"""
-        receiver = optics_callables.ReflectiveReceiver() # Perfect absorber
+        receiver = optics_callables.ReflectiveReceiver(1.) # Perfect absorber
         self.gm.select_rays(N.arange(4))
         
         # Round one:
@@ -69,7 +69,7 @@ class TestRefractiveHomogenous(unittest.TestCase):
         
         gm = FlatGeometryManager()
         prm = gm.find_intersections(N.eye(4), bund)
-        refractive = optics_callables.RefractiveHomogenous(1,1.5)
+        refractive = optics_callables.RefractiveHomogenous(1, 1.5, single_ray=False)
         selector = N.array([0, 1, 3])
         gm.select_rays(selector)
         outg = refractive(gm, bund, selector)
@@ -97,12 +97,12 @@ class TestRefractiveHomogenous(unittest.TestCase):
         
         gm = FlatGeometryManager()
         prm = gm.find_intersections(N.eye(4), bund)
-        refractive = optics_callables.RefractiveHomogenous(1.,1.5)
+        refractive = optics_callables.RefractiveHomogenous(1., 1.5, single_ray=False)
         selector = N.r_[0]
         gm.select_rays(selector)
         outg = refractive(gm, bund, selector)
         
-        self.failUnlessEqual(outg.get_vertices().shape, (3,1))
+        self.assertEqual(outg.get_vertices().shape, (3,1))
         N.testing.assert_array_equal(outg.get_directions(), 
             N.c_[[0, N.cos(N.pi/180), N.sin(N.pi/180)]])
         N.testing.assert_array_equal(outg.get_energy(), N.r_[100])
@@ -127,7 +127,7 @@ class TestAbsorberReflector(unittest.TestCase):
         
         gm = FlatGeometryManager()
         prm = gm.find_intersections(N.eye(4), bund)
-        absref = optics_callables.AbsorberReflector(0.)
+        absref = optics_callables.OneSidedReflective(0.)
         selector = N.arange(8)
         gm.select_rays(selector)
         outg = absref(gm, bund, selector)
@@ -149,7 +149,7 @@ class TestLambertian(unittest.TestCase):
     
     def test_with_absorptivity(self):
         """A correct bundle from Lambertian, with energy reduced correctly"""
-        lamb = optics_callables.LambertianReflector(0.1)
+        lamb = optics_callables.Lambertian(0.1)
         self.gm.select_rays(N.arange(4))
         outg = lamb(self.gm, self._bund, N.arange(4))
         
@@ -170,7 +170,7 @@ class TestLambertian(unittest.TestCase):
     
     def test_receiver(self):
         """A receiver memorizes all lifetime hits"""
-        receiver = optics_callables.LambertianReceiver() # Perfect absorber
+        receiver = optics_callables.LambertianReceiver(1.) # Perfect absorber
         self.gm.select_rays(N.arange(4))
         
         # Round one:

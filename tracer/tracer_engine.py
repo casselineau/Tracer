@@ -4,7 +4,6 @@ import numpy as N
 from tracer.ray_bundle import RayBundle, concatenate_rays
 from tracer.trace_tree import RayTree
 from tracer.accel_tree import KdTree
-import gc
 import time
 import logging
 
@@ -24,6 +23,18 @@ class TracerEngine():
 		self._asm = parent_assembly
 		self.loglevel = loglevel
 
+	@staticmethod
+	def sparse_relevancy(surf_relevancy, nrays):
+		"""
+		Normalise a surface relevancy description to the sparse form used by the engine:
+		a list with one element per surface, either None (all rays are relevant) or a
+		sorted 1D integer array of the indices of the relevant rays.
+		A dense boolean (nsurf, nrays) array is accepted for backward compatibility.
+		"""
+		if isinstance(surf_relevancy, N.ndarray) and surf_relevancy.ndim == 2:
+			return [None if row.all() else N.flatnonzero(row) for row in surf_relevancy]
+		return surf_relevancy
+
 	def intersect_ray(self, bundle, surfaces, surf_relevancy):
 		"""
 		Finds the first surface intersected by each ray.
@@ -31,95 +42,49 @@ class TracerEngine():
 		Arguments:
 		bundle - the RayBundle instance holding incoming rays.
 		surfaces - the list of surfaces in the main assembly
-		surf_relevancy - a binarry array of (nsurf, nrays) shape that states whether surface s needs to test intersection with ray r.
+		surf_relevancy - which rays each surface must test: a list of nsurf elements, each
+			None (all rays) or an integer array of ray indices (see sparse_relevancy).
+			A dense boolean (nsurf, nrays) array is also accepted.
 		
 		Returns:
-		earliest_surf - a nray length list with the indices of teh first surface intersected.
-		surf_relevancy - a binary array of (nsurf, nrays) shape that states whether surface s needs to test intersection with ray r.
+		earliest_surf - a nray length array with the index of the first surface intersected (-1: none).
+		surf_relevancy - the relevancy used, in sparse form.
+		"""
+		earliest_surf, surf_relevancy, _ = self._intersect_ray(bundle, surfaces, surf_relevancy)
+		return earliest_surf, surf_relevancy
+
+	def _intersect_ray(self, bundle, surfaces, surf_relevancy):
+		"""
+		intersect_ray(), also returning rays_mins: the parametric distance along each
+		ray to its first hit (inf: none), used to build the hit points of selected rays.
 		"""
 		nrays = bundle.get_num_rays()
-		rays_mins = N.ones(nrays)*N.inf
-		earliest_surf = -1*N.ones(nrays, dtype=int)
+		surf_relevancy = self.sparse_relevancy(surf_relevancy, nrays)
+		rays_mins = N.full(nrays, N.inf)
+		earliest_surf = N.full(nrays, -1, dtype=int)
+		if nrays == 0:
+			return earliest_surf, surf_relevancy, rays_mins
 
 		# Bounce rays off each object
 		for surf_num, surf in enumerate(surfaces):
-			rays_rel = N.copy(surf_relevancy[surf_num])
-			if rays_rel.any():
-				# If all rays are relevant all the bundle goes into in_rays
-				if rays_rel.all():
-					in_rays = bundle
-				else: # ...Otherwise, the bundle inherits the relevant only
-					in_rays = bundle.inherit(rays_rel)
-			else: # if not a relevant surface for intersection, next surface:
+			rel = surf_relevancy[surf_num]
+			if rel is None: # all rays are relevant: the whole bundle is tested
+				in_rays = bundle
+			elif len(rel) == 0: # not a relevant surface for intersection, next surface
 				continue
-				
+			else: # ...otherwise the bundle inherits the relevant rays only
+				in_rays = bundle.inherit(rel)
+
 			# Fills the stack assigning rays to surfaces hit.
 			surf_stack = surf.register_incoming(in_rays) # find intersections using surface geometry manager
 			surf_stack[surf_stack==0.] = N.inf # if intersection distance is 0, set this as not an intersection
-			earlier_hit = surf_stack < rays_mins[rays_rel] # compare intersection distance with this surface with rays_mins relevant for this surface to find if the currently detected hit is the earliest.
+			# compare intersection distance with this surface with rays_mins relevant for this surface to find if the currently detected hit is the earliest.
+			earlier_hit = surf_stack < (rays_mins if rel is None else rays_mins[rel])
 			if earlier_hit.any():
-				rays_rel[rays_rel] = earlier_hit
-				rays_mins[rays_rel] = surf_stack[earlier_hit]
-				earliest_surf[rays_rel] = surf_num
-		return earliest_surf, surf_relevancy
-
-	def intersect_ray_accel_seq(self, bundle, surfaces, surf_relevancy):
-		"""
-		Finds the first surface intersected by each ray.
-		
-		Arguments:
-		bundle - the RayBundle instance holding incoming rays.
-		surfaces - the list of surfaces in the main assembly
-		surf_relevancy - a list of nsurf elements. In each s element of this main list, a list of nseqs elements describing sequential ray intersection tests. In each seq element of that list, the indices of the rays that should be intersected.
-		
-		Returns:
-		earliest_surf - a nray length list with the indices of teh first surface intersected.
-		owned_rays - a list of nsurf elements witth, in each element, the list fo indiced of the rays that went to be registered for intersection in the surface.		
-		
-		Esplaination:
-		We check, in order of intersections, all the rays that are relevant to each surface, as given in surfs-relevancy, thanks to the progressive traversal of the acceleration tree.
-		First we loop through all surfaces for first order intersection, then second order etc until no surface has rays left to simulate. After each order, ray mins are compared to find the first surface hit.
-		If there is a hit, we prevent this ray from being registered for intersection in following iterations (this is where we should gain intersection time).
-		"""
-		nrays = bundle.get_num_rays()
-		rays_mins = N.ones(nrays)*N.inf
-		earliest_surf = -1*N.ones(nrays, dtype=int)
-		rays_not_done = N.ones(nrays, dtype=bool)
-		hits = N.zeros(nrays, dtype=bool)
-		owned_rays = [[] for _ in range(len(surfaces))]
-		# length of intersection sequences per surface:
-		seqs = [len(s) for s in surf_relevancy]
-
-		# Maximum length
-		seqmax = N.amax(seqs)		
-		# Loop through sequence.
-		for seq in range(seqmax):
-			# Loop through surfaces
-			for surf_num, surf in enumerate(surfaces):
-				if seq<seqs[surf_num]:
-					rays_in_seq = [r for r in surf_relevancy[surf_num][seq] if rays_not_done[r]]
-					
-					if len(rays_in_seq)==0:
-						continue
-					else:
-						# the bundle inherits the relevant only
-						in_rays = bundle.inherit(rays_in_seq)
-						owned_rays[surf_num].extend(rays_in_seq)
-						
-						# Bounce rays off each object
-						# Fills the stack assigning rays to surfaces hit.
-						surf_stack = surf.register_incoming(in_rays) # find intersections using surface geometry manager
-						surf_stack[surf_stack==0.] = N.inf # if intersection distance is 0, set this as not an intersection
-						earlier_hit = surf_stack < rays_mins[rays_in_seq] # compare intersection distance with this surface with rays_mins relevant for this surface to find if the currently detected hit is the earliest.
-						if earlier_hit.any():
-							hit_idx = [r for i,r in enumerate(rays_in_seq) if earlier_hit[i]]
-							rays_mins[hit_idx] = surf_stack[earlier_hit]
-							earliest_surf[hit_idx] = surf_num
-							hits[hit_idx] = True
-			# With all surfaces done for this sequence, update the list of rays that are done.
-			rays_not_done[hits] = False
-			hits[:] = False
-		return earliest_surf, owned_rays
+				hit_idx = N.flatnonzero(earlier_hit) if rel is None else rel[earlier_hit]
+				rays_mins[hit_idx] = surf_stack[earlier_hit]
+				earliest_surf[hit_idx] = surf_num
+		return earliest_surf, surf_relevancy, rays_mins
 
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, **kwargs):
 		"""
@@ -142,7 +107,8 @@ class TracerEngine():
 			Otherwise, the index of each ray points to the ray in the previous
 			branch.tree. If True, register each bundle in self.tree, otherwise only
 			register the last bundle.
-		accel - Enables Kd_Tree acceleration if True.
+		accel - False (default), True to enable Kd_Tree acceleration, or 'fast' for a
+			Kd_Tree built with a reduced number of candidate split planes.
 		Kd_Tree - pre-determined acceleration structure given to avoid the tree buidling.
 		
 		Returns: 
@@ -154,6 +120,8 @@ class TracerEngine():
 		by the ray tree
 		"""
 
+		if accel not in (False, True, 'fast'):
+			raise ValueError(f"accel must be False, True or 'fast', got {accel!r}")
 		self.reps = reps
 		self.minener = min_energy
 		self.tree = RayTree()
@@ -188,92 +156,97 @@ class TracerEngine():
 			surfs_until_obj = N.hstack((N.r_[0], N.add.accumulate(surfs_per_obj)))
 			surf_ownership = N.repeat(N.arange(len(objects)), surfs_per_obj)
 			ray_ownership = -1*N.ones(num_rays)
-			surfs_relevancy = N.ones((num_surfs, num_rays), dtype=bool)
+			surfs_relevancy = [None]*num_surfs # every surface tests every ray
 
+		last_full = concatenate_rays([])
 		for i in range(reps):
 			t0 = time.time()
 			if accel:
-				if accel == 'lightweight':
-					any_inter, surfs_relevancy = self.Kd_Tree.traversal(bund, lightweight=True)
-					t0 = time.time()
-					if any_inter:
-						front_surf, owned_rays = self.intersect_ray_accel_seq(bund, surfaces, surfs_relevancy)
-				else:
-					any_inter, surfs_relevancy = self.Kd_Tree.traversal(bund)
-					t0 = time.time()
-					if any_inter:
-						front_surf, owned_rays = self.intersect_ray(bund, surfaces, surfs_relevancy)
-					else:
-						continue
-			else:
-				front_surf, owned_rays = self.intersect_ray(bund, surfaces, surfs_relevancy)#self.intersect_ray_old(bund, surfaces, objects, surf_ownership, ray_ownership, surfs_relevancy)
+				any_inter, surfs_relevancy = self.Kd_Tree.traversal(bund)
+				t0 = time.time()
+				if not any_inter:
+					# No ray can hit anything: all rays escape, same outcome as an empty outgoing bundle.
+					bund = concatenate_rays([])
+					logging.log(self.loglevel, 'Ray bundle depleted')
+					break
+			front_surf, owned_rays, rays_mins = self._intersect_ray(bund, surfaces, surfs_relevancy)
 				
-			outg = []
-			record = []
+			record = [] # outgoing bundles of each surface, before culling weak rays
 			weak_ray_pos = []
 			if not accel:
 				out_ray_own = []
-				new_surfs_relevancy = []
+				# Rays (indices in the next bundle) that objects exclude from their own surfaces.
+				# Only exclusions are stored: by default every surface tests every ray.
+				excluded = [[] for _ in range(num_surfs)]
+				offset = 0 # index of the first ray of the current surface's outgoing rays in the next bundle
 
 			for surf_idx in range(num_surfs):
 
-				intersections = front_surf[owned_rays[surf_idx]] == surf_idx # -1 are excluded automagically here
-				if not any(intersections):
+				rel = owned_rays[surf_idx]
+				intersections = (front_surf if rel is None else front_surf[rel]) == surf_idx # -1 are excluded automagically here
+				if not intersections.any():
 					surfaces[surf_idx].done()
 					continue
 					
-				if accel == 'lightweight': # as we do sequential ray-trace, we need to give the full intersected bundle back to the surface to be able to select the right rays and calculate the outgoing rays. Ideally this is done at the surface level automatically in the future...
-					surfbun = bund.inherit(selector=owned_rays[surf_idx])
-					surfaces[surf_idx].update_current_bundle(surfbun)
-				surfaces[surf_idx].select_rays(N.nonzero(intersections)[0])
+				hits = N.flatnonzero(intersections)
+				surfaces[surf_idx].select_rays(hits, rays_mins[hits if rel is None else rel[hits]])
 				new_outg = surfaces[surf_idx].get_outgoing()
 				
 				# Fix parent indexing to refer to the full original bundle:
-				if accel == 'lightweight':
-					parents = N.array(owned_rays[surf_idx])[new_outg.get_parents()]
-				else:
-					parents = N.nonzero(owned_rays[surf_idx])[0][new_outg.get_parents()]
+				parents = new_outg.get_parents() if rel is None else rel[new_outg.get_parents()]
 				new_outg.set_parents(parents)
 
 				# Add to record before culling low_energy rays
 				record.append(new_outg)
 
-				# Delete rays with negligible energies
+				# Flag rays with negligible energies, culled after concatenation
 				delete = new_outg.get_energy() <= min_energy
 				weak_ray_pos.append(delete)
-				if delete.any():
-					new_outg = new_outg.delete_rays(N.nonzero(delete)[0])
 				surfaces[surf_idx].done()
 
-				# Aggregate outgoing bundles from all the objects
-				outg.append(new_outg)
-
 				if not accel:
+					# Legacy object-driven relevancy works on the culled bundle of this surface:
+					if delete.any():
+						new_outg = new_outg.delete_rays(N.nonzero(delete)[0])
 					# Add new ray-ownership information to the total list:
 					obj_idx = surf_ownership[surf_idx]
 					surf_rel_idx = surf_idx - surfs_until_obj[obj_idx]
 					object_owns_outg = objects[obj_idx].own_rays(new_outg, surf_rel_idx)
 					out_ray_own.append(N.where(object_owns_outg, obj_idx, -1))
 
-					# Add new surface-relevancy information, saying which surfaces
-					# of the full list of surfaces must be checked next. This is
-					# somewhat memory-intensize and requires optimization.
-					surf_relev = N.ones((num_surfs, new_outg.get_num_rays()), dtype=bool)
-					surf_relev[surf_ownership == obj_idx] = \
-						objects[obj_idx].surfaces_for_next_iteration(new_outg, surf_rel_idx)
-					new_surfs_relevancy.append(surf_relev)					
+					# Surface-relevancy information: surfaces of other objects test all of
+					# these rays; the object decides for its own surfaces.
+					own_relev = objects[obj_idx].surfaces_for_next_iteration(new_outg, surf_rel_idx)
+					if not own_relev.all():
+						for k, s in enumerate(range(surfs_until_obj[obj_idx], surfs_until_obj[obj_idx+1])):
+							skipped = N.flatnonzero(~own_relev[k])
+							if len(skipped):
+								excluded[s].append(skipped + offset)
+					offset += new_outg.get_num_rays()					
 
-			bund = concatenate_rays(outg)
+			# Single concatenation of all outgoing rays, then split into the next bundle
+			# (rays above min_energy, in surface order) and the weak rays.
+			# Peak memory: per-surface bundles + one concatenated copy + the culled bundle.
+			full = concatenate_rays(record)
+			record = None # release the per-surface bundles
+			weak = N.hstack(weak_ray_pos) if len(weak_ray_pos) else N.zeros(0, dtype=bool)
+			weak_ray_pos = None
+			if weak.any():
+				bund = full.inherit(N.nonzero(~weak)[0])
+				if tree:
+					# Tree level: strong rays first (their indices match bund, so the next
+					# level's parents stay valid), then the weak rays.
+					full = bund + full.inherit(N.nonzero(weak)[0])
+			else:
+				bund = full # nothing culled: the next bundle and the tree level share the same data
 
 			if tree:
 				# stores parent branch for purposes of ray tracking
-				record = concatenate_rays(record)
-				if record.get_num_rays() != 0:
-					weak_ray_pos = N.hstack(weak_ray_pos)
-					record = bund + record.inherit(N.nonzero(weak_ray_pos)[0])
-					self.tree.append(record)
-				#gc.collect() # This was found useful to avoid memory error when using large bundles and/or broadband sources.
-				# This is not useful in Python3
+				if full.get_num_rays() != 0:
+					self.tree.append(full)
+			else:
+				last_full = full
+			full = None
 			if bund.get_num_rays() == 0:
 				# All rays escaping
 				logging.log(self.loglevel, 'Ray bundle depleted')
@@ -281,14 +254,14 @@ class TracerEngine():
 
 			t1 = time.time()-t0
 			if not accel:
-				surfs_relevancy = N.hstack(new_surfs_relevancy)
+				n_next = bund.get_num_rays()
+				surfs_relevancy = [None if len(ex) == 0 else N.delete(N.arange(n_next), N.concatenate(ex)) for ex in excluded]
 			else:
 				logging.log(self.loglevel, f'trace time {t1} s')
 
 		if not tree:
 			# Save only the last bundle. Don't bother moving weak rays to end.
-			record = concatenate_rays(record)
-			self.tree.append(record)
+			self.tree.append(last_full)
 		if bund.get_num_rays() != 0:
 			logging.warning(f'{bund.get_num_rays()} rays left at the end of the simulation')
 			logging.warning(f'Remaining energy in last bundle: {N.sum(bund.get_energy())/N.sum(bundle.get_energy())*100.}%')

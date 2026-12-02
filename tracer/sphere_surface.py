@@ -32,39 +32,18 @@ class SphericalGM(QuadricGM):
 			raise ValueError("Radius must be positive")
 		self._rad = rad
 	 
-	def _normals(self, hits, directs):
-		"""
-		Finds the normal to the sphere in a bunch of intersection points, by
-		taking the derivative and rotating it. Used internally by quadric.
-		
-		Arguments:																	  
-		hits - the coordinates of intersections, as an n by 3 array.
-		directs - corresponding directions of the hitting rays, n by 3 array.
-		"""
-		c = self._working_frame[:3,3]
-		sides = N.sum((c - hits) * directs, axis=1)
-		
-		normal = (hits - c).T
-		normal[:,sides < 0.] *= -1
-		normal = normal/N.sqrt(N.sum(normal**2, axis=0))
-		return normal
-
+	def _normals_local(self, hits, d):
+		"""Normal to the sphere at the local hit points: the radial direction."""
+		return hits
 	# Ray handling protocol:
-	def get_ABC(self, ray_bundle):
-		"""  
-		Determines the variables forming the relevant quadric equation. Used by the quadrics
-		class, [1]
-		""" 
-		d = ray_bundle.get_directions()
-		v = ray_bundle.get_vertices()
-		n = ray_bundle.get_num_rays()
-		c = self._working_frame[:3,3]
-		
-		# Solve the equations to find the intersection point:
+	def get_ABC(self, v, d):
+		"""
+		Coefficients of the quadric equation of the intersection of the local
+		rays with the sphere centered on the local origin, [1]
+		"""
 		A = (d**2).sum(axis=0)
-		B = 2.*(d*(v - c[:,None])).sum(axis=0)
-		C = ((v - c[:,None])**2).sum(axis=0) - self.get_radius()**2
-		
+		B = 2.*(d*v).sum(axis=0)
+		C = (v**2).sum(axis=0) - self.get_radius()**2
 		return A, B, C
 
 	def mesh(self, resolution):
@@ -119,24 +98,9 @@ class HemisphereGM(SphericalGM):
 	Trims the SphericalGM by only selecting intersection points in the lower
 	hemisphere (z < 0).
 	"""
-	def _select_coords(self, coords, prm):
-		"""
-		Select from dual intersections by vetting out rays in the upper
-		hemisphere, or if both are below use the default behaviour of choosing
-		the first hit.
-		"""
-		select = QuadricGM._select_coords(self, coords, prm) # defaults
-		
-		coords = N.concatenate((coords, N.ones((2,1,coords.shape[2]))), axis=1)
-		local = N.sum(N.linalg.inv(self._working_frame)[None,:,:,None] * \
-			coords[:,None,:,:], axis=2)
-		bottom_hem = (local[:,2,:] <= 0) & (prm > 1e-6)
-		
-		select[~N.logical_or(*bottom_hem)] = N.nan
-		one_hit = N.logical_xor(*bottom_hem)
-		select[one_hit] = N.nonzero(bottom_hem[:,one_hit])[0]
-		
-		return select
+	def _inside_local(self, coords):
+		"""Only intersections in the lower hemisphere (local z <= 0)."""
+		return coords[:,2] <= 0
 	
 	def mesh(self, resolution):
 		"""
@@ -185,23 +149,15 @@ class CutSphereGM(SphericalGM):
 			self._bound.transform_frame(frame)
 		return SphericalGM.find_intersections(self, frame, ray_bundle)
 	
-	def _select_coords(self, coords, prm):
+	def _inside_local(self, coords):
 		"""
-		Select from dual intersections by checking which of the  impact points
-		is contained in a volume defined at object creation time.
+		Only intersections inside the bounding volume, which is defined in
+		global coordinates.
 		"""
-		select = SphericalGM._select_coords(self, coords, prm)
 		if self._bound is None:
-			return select
-		
-		#in_bd = self._bound.in_bounds(coords) & (prm > 0)
-		in_bd = N.array([self._bound.in_bounds(coords[...,c]) for c in xrange(prm.shape[1])]).T
-		in_bd &= prm > 1e-6
-		select[~N.logical_or(*in_bd)] = N.nan
-		one_hit = N.logical_xor(*in_bd)
-		select[one_hit] = N.nonzero(in_bd[:,one_hit])[0]
-		
-		return select
+			return N.ones((2, coords.shape[2]), dtype=bool)
+		glob = self._to_global(coords) # 2 by 3 by k
+		return self._bound.in_bounds(glob.transpose(0,2,1).reshape(-1,3)).reshape(2,-1)
 
 class SphericalRectFacet(SphericalGM):
 	'''
@@ -213,19 +169,9 @@ class SphericalRectFacet(SphericalGM):
 		self.lx = lx
 		self.ly = ly
 
-	def _select_coords(self, coords, prm):
-		select = QuadricGM._select_coords(self, coords, prm) # defaults
-		
-		coords = N.concatenate((coords, N.ones((2,1,coords.shape[2]))), axis=1)
-		local = N.sum(N.linalg.inv(self._working_frame)[None,:,:,None] * coords[:,None,:,:], axis=2)
-
-		bottom_hem = (local[:,2,:] <= 0) & (prm > 1e-6)
-		in_facet = (N.abs(local[:,0,:])<=self.lx/2.) & (N.abs(local[:,1,:])<=self.ly/2.)
-		good = N.logical_and(bottom_hem,in_facet)
-		select[~N.logical_or(*good)] = N.nan
-		one_hit = N.logical_xor(*good)
-		select[one_hit] = N.nonzero(good[:,one_hit])[0]
-		return select
+	def _inside_local(self, coords):
+		"""Lower hemisphere intersections inside the lx by ly rectangle."""
+		return (coords[:,2] <= 0) & (N.abs(coords[:,0]) <= self.lx/2.) & (N.abs(coords[:,1]) <= self.ly/2.)
 
 	def mesh(self, resolution):
 		"""

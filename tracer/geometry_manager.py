@@ -6,25 +6,70 @@
 import numpy as N
 
 class GeometryManager(object):
+	"""
+	Base class of all geometry managers. It owns the coordinate handling of the
+	trace protocol so that subclasses only deal with their local frame:
+
+	find_intersections(frame, bundle) -> params
+		Moves the rays to the local frame (frames are orthonormal, so the
+		inverse transform is a transpose) and calls _intersect_local().
+		No per-ray data is stored: only the frame and a reference to the bundle.
+	select_rays(idxs, prm=None)
+		Builds the hit points of the selected rays only.
+	get_intersection_points_global(), get_normals()
+		Data of the selected rays only.
+
+	Subclasses implement:
+	_intersect_local(v, d) -> params
+		v, d - 3 by n local vertices and directions of the rays. Returns the
+		parametric distance of the hit along each ray (+inf: no hit).
+	_normals_local(hits, d) -> normals
+		3 by k (not necessarily unit) normals at the local hit points. The
+		base class normalises them and orients them against the incoming ray.
+	"""
+	# A normal is flipped to face the incoming ray when its dot product with the
+	# ray direction exceeds this value.
+	_normal_flip_tol = 0.
+
 	def find_intersections(self, frame, ray_bundle):
 		"""
 		First part of the trace protocol: tell the surface about the ray bundle
-		to check. The subclass should respond with an array of parametric
-		locations along the rays, where each rays intersects the surface.
-		
+		to check. Returns an array of parametric locations along the rays,
+		where each ray intersects the surface (+inf if it does not).
+
 		Arguments:
 		frame - a 4x4 homogenous transform (array) representing the surface's
 			frame in global coordinates.
 		ray_bundle - a RayBundle instance with the information on the incoming
 			bundle.
 		"""
-		# FIXME does find_intersections really need to include a 'frame' parameter?
-		self._working_frame = frame
-		self._working_bundle = ray_bundle
-		
-		# This must be extended to return the correct result!
 		if type(self) is GeometryManager:
 			raise TypeError("Find intersections must be extended by a base class")
+		self._working_frame = frame
+		self._working_bundle = ray_bundle
+		v, d = self._to_local(ray_bundle.get_vertices(), ray_bundle.get_directions())
+		return self._intersect_local(v, d)
+
+	def _to_local(self, v, d):
+		"""
+		Transform global vertices and directions (3 by n) to the working frame.
+		"""
+		R = self._working_frame[:3,:3]
+		v_l = N.dot(R.T, v - self._working_frame[:3,3][:,None])
+		d_l = N.dot(R.T, d)
+		return v_l, d_l
+
+	def _to_global(self, points):
+		"""
+		Transform local points (3 by n, or m by 3 by n) to global coordinates.
+		"""
+		return N.matmul(self._working_frame[:3,:3], points) + self._working_frame[:3,3][:,None]
+
+	def _intersect_local(self, v, d):
+		raise NotImplementedError("Geometry managers must implement _intersect_local()")
+
+	def _normals_local(self, hits, d):
+		raise NotImplementedError("Geometry managers must implement _normals_local()")
 
 	def up(self):
 		"""
@@ -32,35 +77,52 @@ class GeometryManager(object):
 		(the Z axis) in global coordinates.
 		"""
 		return self._working_frame[:3,2]
-	
-	def done(self):
-		"""
-		Discard internal data structures. After calling done(), the information
-		on the latest trace iteration is lost. 
-		"""
-		if hasattr(self, '_working_frame'):
-			del self._working_frame
-			del self._working_bundle
-   
-	def select_rays(self, idxs):
+
+	def select_rays(self, idxs, prm=None):
 		"""
 		Inform the surface that only the rays at indices `idxs` will be used.
+		Hit points are only computed for these rays.
+
+		Arguments:
+		idxs - indices into the bundle given to find_intersections().
+		prm - the parametric hit distances of these rays, as returned by
+			find_intersections(). Computed again for the selected rays if not given.
 		"""
-		pass
-	
-	def get_normals(self):
-		"""
-		Return a 3 by n array with the normals to the surface at each of the
-		previously selected hit points.
-		"""
-		pass
-	
+		v = self._working_bundle.get_vertices()[:,idxs]
+		d = self._working_bundle.get_directions()[:,idxs]
+		if prm is None:
+			prm = self._intersect_local(*self._to_local(v, d))
+		self._idxs = idxs
+		self._prm = prm
+		self._global = v + prm*d
+
 	def get_intersection_points_global(self):
 		"""
 		Return the intersection points of the previously selected rays, in
-		global coordinates.
+		global coordinates (3 by k).
 		"""
-		pass
+		return self._global
+
+	def get_normals(self):
+		"""
+		Return a 3 by k array with the unit normals to the surface at each of the
+		previously selected hit points, facing the incoming rays.
+		"""
+		v, d = self._to_local(self._working_bundle.get_vertices()[:,self._idxs],
+			self._working_bundle.get_directions()[:,self._idxs])
+		normals = self._normals_local(v + self._prm*d, d)
+		normals = normals/N.sqrt(N.sum(normals**2, axis=0))
+		normals[:, N.sum(normals*d, axis=0) > self._normal_flip_tol] *= -1.
+		return N.dot(self._working_frame[:3,:3], normals)
+
+	def done(self):
+		"""
+		Discard internal data structures. After calling done(), the information
+		on the latest trace iteration is lost.
+		"""
+		for attr in ('_working_frame', '_working_bundle', '_idxs', '_prm', '_global'):
+			if hasattr(self, attr):
+				delattr(self, attr)
 
 	def get_scene_graph(self, resolution=None):
 		"""

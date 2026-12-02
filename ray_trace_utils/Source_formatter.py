@@ -25,7 +25,7 @@ def get_source_vecs(filename):
 def count_rays(list_source_files):
 	pos = N.array([[],[],[]])
 	dirs = N.array([[],[],[]])
-	for s in xrange(len(list_source_files)):
+	for s in range(len(list_source_files)):
 		v,d = get_source_vecs(list_source_files[s])
 		pos = N.concatenate((pos, v), axis=1)
 		dirs = N.concatenate((dirs, d), axis=1)
@@ -37,7 +37,7 @@ def format_for_optim(list_source_files, total_power, rays_per_source, target_dir
 	'''
 	pos = N.array([[],[],[]])
 	dirs = N.array([[],[],[]])
-	for s in xrange(len(list_source_files)):
+	for s in range(len(list_source_files)):
 		v,d = get_source_vecs(list_source_files[s])
 		pos = N.concatenate((pos, v), axis=1)
 		dirs = N.concatenate((dirs, d), axis=1)
@@ -45,7 +45,7 @@ def format_for_optim(list_source_files, total_power, rays_per_source, target_dir
 	source_number = 0
 	number_of_sources = N.round(N.shape(pos)[1]/rays_per_source)
 
-	for i in xrange(number_of_sources):
+	for i in range(number_of_sources):
 
 		#print source_number,'/', number_of_sources
 		v_source = pos[:,i*rays_per_source:(i+1)*rays_per_source]
@@ -76,7 +76,7 @@ def format_Soltrace_data(source_files, total_power, rays_per_source, target_dir)
 
 	source_number = 0
 	number_of_sources = int(N.round(pos.shape[1]/rays_per_source))
-	for i in xrange(number_of_sources):
+	for i in range(number_of_sources):
 
 		#print source_number,'/', number_of_sources
 		v_source = pos[:,i*rays_per_source:(i+1)*rays_per_source]
@@ -122,7 +122,7 @@ def format_Solstice_data(results_dir, n_rays_per_source=None, target_dir=None, o
 	idx_target = N.zeros(n_rays, dtype=bool)
 	idx_occ = N.zeros(n_rays, dtype=bool)
 
-	for i in xrange(n_rays):
+	for i in range(n_rays):
 		# Avoid the occluded and error paths:
 		path_type = float(lines[6+n_verts+1+n_rays+3+i])
 		# Get the starting vertex and the direction vector;
@@ -142,7 +142,7 @@ def format_Solstice_data(results_dir, n_rays_per_source=None, target_dir=None, o
 		else:
 			idx_occ[i] = True
 
-	print 'occluded', N.sum(idx_occ), 'good', N.sum(idx_target), 'total', n_rays
+	print('occluded', N.sum(idx_occ), 'good', N.sum(idx_target), 'total', n_rays)
 	vs = vs[:,idx_target]
 	ds = ds[:,idx_target]
 	n_rays = N.sum(idx_target)#n_rays-N.sum(idx_occ)
@@ -207,7 +207,7 @@ def adjust_ener(fname, new_ener_tot):
 	pos, dirs, ener = load_source(fname)
 	enernew = new_ener_tot/len(ener)*N.ones(len(ener))
 	X = N.hstack((N.ravel(pos),N.ravel(dirs),enernew))
-	print N.sum(ener), '->', N.sum(enernew)
+	print(N.sum(ener), '->', N.sum(enernew))
 	X.tofile(file=fname)
 
 def push_back(fname, dist):

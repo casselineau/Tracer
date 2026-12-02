@@ -7,7 +7,7 @@ import shapely as S
 class FlatSimplePolygonGM(FiniteFlatGM):
 	"""
 	Finds if the intersections lie in a polygon. The polygon is defined using the sequential x and y coordinates of its vertices.
-	This approach uses the boundary crossing method: https://en.wikipedia.org/wiki/Point_in_polygon
+	The point-in-polygon test of the intersections uses shapely (contains_xy).
 	"""
 	def __init__(self, profile):
 		'''
@@ -17,15 +17,19 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		self.profile = profile
 		FiniteFlatGM.__init__(self)
 
-	def find_intersections(self, frame, ray_bundle):
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		profile = N.concatenate((self.profile, self.profile[:,0,None]), axis=1)
-		inside = self.in_poly(points=self._local[:2], profile=profile)
+	def _in_aperture(self, x, y):
+		"""Hits inside the polygon (vectorised point-in-polygon test of shapely)."""
+		return S.contains_xy(self._polygon(), x, y)
 
-		ray_prms[~inside] = N.inf
-
-		del self._local
-		return ray_prms
+	def _polygon(self):
+		"""Shapely polygon of the profile, rebuilt only if the profile changes."""
+		profile = N.asarray(self.profile, dtype=float)
+		cache = getattr(self, '_poly_cache', None)
+		if cache is None or not N.array_equal(cache[0], profile):
+			poly = S.Polygon(profile[:2].T)
+			S.prepare(poly)
+			cache = self._poly_cache = (profile.copy(), poly)
+		return cache[1]
 
 	def in_poly(self, points, profile):
 		# Trim obvious cases: 
@@ -147,19 +151,12 @@ class PerforatedPolygonGM(FlatSimplePolygonGM):
 		self.extr_radii = extr_radii
 		FlatSimplePolygonGM.__init__(self, profile)
 
-	def find_intersections(self, frame, ray_bundle):
-
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		profile = N.concatenate((self.profile, self.profile[:, 0, None]), axis=1)
-		inside = self.in_poly(points=self._local[:2], profile=profile)
-		ray_prms[~inside] = N.inf
-
-		dist_to_centers = N.sqrt(N.sum((self._local[:2, :, None] - self.extr_centers.T[:2, None, :]) ** 2,
-									   axis=0))  # distance to center of perforations
-		ray_prms[N.any(dist_to_centers < self.extr_radii,
-					   axis=1)] = N.inf  # hit si within the radius of the relevant perforation
-		del self._local
-		return ray_prms
+	def _in_aperture(self, x, y):
+		"""Hits inside the polygon and outside all circular perforations."""
+		inside = FlatSimplePolygonGM._in_aperture(self, x, y)
+		for (cx, cy), r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)):
+			inside &= (x - cx)**2 + (y - cy)**2 >= r**2
+		return inside
 
 	def mesh(self, resolution=None):
 		tri_resolution = 2

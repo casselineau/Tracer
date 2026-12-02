@@ -69,10 +69,10 @@ class TestTree2(unittest.TestCase):
         self.assembly = Assembly()
 
         surface1 = Surface(FlatGeometryManager(), 
-            opt.RefractiveHomogenous(1., 1.5),
+            opt.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.array([0,0,-1.]))
         surface2 = Surface(FlatGeometryManager(), 
-            opt.RefractiveHomogenous(1., 1.5),
+            opt.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.array([0,0,1.]))
         object1 = AssembledObject(surfs=[surface1, surface2])
 
@@ -101,7 +101,7 @@ class TestTree2(unittest.TestCase):
         """Running with tree=False only saves last bundle."""
         self.engine.ray_tracer(self._bund, 3, .05, tree=False)
         parents = self.engine.tree.ordered_parents()
-        self.failUnlessEqual(len(parents), 0)
+        self.assertEqual(len(parents), 0)
 
 class TestRayCulling(unittest.TestCase):
     def setUp(self):

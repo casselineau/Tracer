@@ -32,46 +32,21 @@ class TriangularFace(FiniteFlatGM):
 		"""
 		self._verts = verts
 	
-	def find_intersections(self, frame, ray_bundle):
+	def _in_aperture(self, x, y):
 		"""
-		Register the working frame and ray bundle, calculate intersections
-		and save the parametric locations of intersection on the surface.
-		plane intersection is done in the base class, triangle trimming done
-		here.
-		
-		In this class, global coordinates of intersection points
-		are calculated and kept. _global is handled in select_rays().
-		
-		Arguments:
-		frame - the current frame, represented as a homogenous transformation
-			matrix stored in a 4x4 array.
-		ray_bundle - a RayBundle object with the incoming rays' data.
-		
-		Returns:
-		A 1D array with the parametric position of intersection along each of
-			the rays. Rays that missed the surface return +infinity.
+		Hits inside the triangle, using barycentric coordinates [1, 2] of the
+		local hit points with respect to the two user vertices (the third
+		vertex is the origin).
 		"""
-		ray_prms = FiniteFlatGM.find_intersections(self, frame, ray_bundle)
-		
-		# Transform the characteristic vertices to the global system, then
-		# project the global intersection points to get barycentric
-		# coordinates, see [1, 2]
-		glob_verts = np.dot(frame, np.vstack(( self._verts, np.array([1,1]) )) )
-		rel_glob = glob_verts[:3].T - frame[:3,3]
-		w = self._global.T - frame[:3,3]
-		
-		uv = np.dot(self._verts[:,0], self._verts[:,1])
-		rel_dots = np.dot(w, rel_glob.T)
-		norms_sq = np.sum(self._verts**2, axis=0)
-		
-		bc = (uv*rel_dots[:,::-1] - norms_sq[::-1]*rel_dots) / \
-			(uv**2 - norms_sq[0]*norms_sq[1])
-		
-		# Use barycentric coordinates for exclusion test.
-		outside = np.any(bc <0, axis=1) | (bc.sum(axis=1) > 1.)
-		ray_prms[outside] = np.inf
-		del self._local
-		return ray_prms
+		u, w = self._verts[:2,0], self._verts[:2,1]
+		uw = np.dot(u, w)
+		uu, ww = np.dot(u, u), np.dot(w, w)
+		pu = x*u[0] + y*u[1]
+		pw = x*w[0] + y*w[1]
+		denom = uw**2 - uu*ww
+		b0 = (uw*pw - ww*pu)/denom
+		b1 = (uw*pu - uu*pw)/denom
+		return (b0 >= 0) & (b1 >= 0) & (b0 + b1 <= 1.)
 
 		
 	def mesh(self, resolution=None):

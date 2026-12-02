@@ -63,20 +63,9 @@ for i in range(3):
 	source = oblique_solar_rect_bundle(num_rays=int(1000), center=N.vstack([0,0,k+2]), source_direction=N.hstack([0,0,-1]), rays_direction=N.hstack([0,0,-1]), x=w, y=h, ang_range=4.65e-3, flux=1000.)
 	print('Source setup:', time.time()-t0,'s')
 
-	def lightweight():
-		t0 = time.time()
-		engine.ray_tracer(source, accel='lightweight')
-		surfs = engine._asm.get_surfaces()
-		ener = 0
-		for s in surfs:
-			ener += N.sum(s.get_optics_manager().get_all_hits()[0])
-		print ('ACCEL', time.time()-t0,'s', ener, 'W')
-	lightweight()
-	#cProfile.run('lightweight()', sort='time')
 	#viewer = Renderer(engine)
 	#viewer.show_rays(max_rays=100)
 
-	assembly.reset_all_optics()
 	def true():
 		t0 = time.time()
 		engine.ray_tracer(source, accel=True)

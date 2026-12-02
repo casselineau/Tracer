@@ -82,10 +82,10 @@ class TestObjectBuilding2(unittest.TestCase):
     def setUp(self):
         self.assembly = Assembly()
         surface1 = Surface(flat_surface.FlatGeometryManager(),
-            optics_callables.RefractiveHomogenous(1., 1.5),
+            optics_callables.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.array([0,0,-1.]))
         surface2 = Surface(flat_surface.FlatGeometryManager(),
-            optics_callables.RefractiveHomogenous(1.5, 1.),
+            optics_callables.RefractiveHomogenous(1.5, 1., single_ray=False),
             location=N.array([0,0,1.]))
         
         self.object = AssembledObject(surfs=[surface1, surface2])
@@ -118,10 +118,10 @@ class TestAssemblyBuilding3(unittest.TestCase):
         self.assembly = Assembly()
 
         surface1 = Surface(flat_surface.FlatGeometryManager(), 
-            optics_callables.RefractiveHomogenous(1., 1.5),
+            optics_callables.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.array([0,0,-1.]))
         surface2 = Surface(flat_surface.FlatGeometryManager(), 
-            optics_callables.RefractiveHomogenous(1., 1.5),
+            optics_callables.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.array([0,0,1.]))
         
         self.object1 = AssembledObject() 

@@ -18,7 +18,7 @@ from tracer.object import AssembledObject
 
 from tracer.surface import Surface
 from tracer.flat_surface import FlatGeometryManager
-from tracer.flat_surface import RoundPlateGM
+from tracer.flat_surface import RoundPlateGM, RectPlateGM
 import tracer.optics_callables as opt
 
 from tracer.spatial_geometry import general_axis_rotation, rotx, translate
@@ -41,15 +41,11 @@ class TestTraceProtocol1(unittest.TestCase):
         
     def test_intersect_ray1(self):
         surfaces = self.assembly.get_surfaces()
-        objects = self.assembly.get_objects()
-        surfs_per_obj = [len(obj.get_surfaces()) for obj in objects]
-        surf_ownership = N.repeat(N.arange(len(objects)), surfs_per_obj)
-        ray_ownership = -1*N.ones(self._bund.get_num_rays())
         surfs_relevancy = N.ones((len(surfaces), self._bund.get_num_rays()), dtype=bool)
         
-        params = self.engine.intersect_ray(self._bund, surfaces, objects, \
-            surf_ownership, ray_ownership, surfs_relevancy)[0]
-        self.failUnless(params.all())
+        # intersect_ray returns, per ray, the index of the first surface hit (-1: none)
+        earliest_surf = self.engine.intersect_ray(self._bund, surfaces, surfs_relevancy)[0]
+        N.testing.assert_array_equal(earliest_surf, [0, 0, 0, 0])
 
     def test_ray_tracer(self):
         """Ray tracer after one iteration returns what the surface would have"""
@@ -79,17 +75,11 @@ class TestTraceProtocol2(unittest.TestCase):
         
         engine = TracerEngine(assembly)
         surfaces = assembly.get_surfaces()
-        objects = assembly.get_objects()
-        surfs_per_obj = [len(obj.get_surfaces()) for obj in objects]
-        surf_ownership = N.repeat(N.arange(len(objects)), surfs_per_obj)
-        ray_ownership = -1*N.ones(self._bund.get_num_rays())
         surfs_relevancy = N.ones((len(surfaces), self._bund.get_num_rays()), dtype=bool)
         
-        params = engine.intersect_ray(self._bund, surfaces, objects, \
-            surf_ownership, ray_ownership, surfs_relevancy)[0]
-        correct_params = N.array([[False, True, False]])
-
-        N.testing.assert_array_almost_equal(params, correct_params)
+        earliest_surf = engine.intersect_ray(self._bund, surfaces, surfs_relevancy)[0]
+        # Only the second ray hits the (single) surface
+        N.testing.assert_array_equal(earliest_surf, [-1, 0, -1])
 
 class TestTraceProtocol3(unittest.TestCase):
     """
@@ -116,17 +106,11 @@ class TestTraceProtocol3(unittest.TestCase):
         
     def test_intersect_ray(self):
         surfaces = self.assembly.get_surfaces()
-        objects = self.assembly.get_objects()
-        surfs_per_obj = [len(obj.get_surfaces()) for obj in objects]
-        surf_ownership = N.repeat(N.arange(len(objects)), surfs_per_obj)
-        ray_ownership = -1*N.ones(self._bund.get_num_rays())
         surfs_relevancy = N.ones((len(surfaces), self._bund.get_num_rays()), dtype=bool)
         
-        params = self.engine.intersect_ray(self._bund, surfaces, objects, \
-            surf_ownership, ray_ownership, surfs_relevancy)[0]
-        correct_params = N.array([[True, True],[False, False]])
-
-        N.testing.assert_array_almost_equal(params,correct_params)    
+        earliest_surf = self.engine.intersect_ray(self._bund, surfaces, surfs_relevancy)[0]
+        # Both rays hit the first surface first
+        N.testing.assert_array_equal(earliest_surf, [0, 0])
 
     def test_ray_tracer1(self):
         params = self.engine.ray_tracer(self._bund, 1,.05)[0]
@@ -232,6 +216,74 @@ class TestTraceProtocol6(unittest.TestCase):
 
         N.testing.assert_array_almost_equal(params,correct_params)
 
+class TestRelevancyFormats(unittest.TestCase):
+    """intersect_ray accepts the sparse relevancy (None / index arrays) and the dense boolean form."""
+    def setUp(self):
+        self.assembly = Assembly()
+        for z in (0., 1.):
+            obj = AssembledObject()
+            obj.add_surface(Surface(FlatGeometryManager(), opt.perfect_mirror, location=N.r_[0., 0., z]))
+            self.assembly.add_object(obj)
+        # Rays going up from z=0.5 hit the plane z=1 (surface 1); going down hit z=0 (surface 0).
+        self._bund = RayBundle(N.tile(N.c_[[0., 0., 0.5]], (1, 4)),
+            N.c_[[0, 0, 1.], [0, 0, -1.], [0, 0, 1.], [0, 0, -1.]], energy=N.ones(4))
+        self.engine = TracerEngine(self.assembly)
+
+    def _run(self, rel):
+        surfaces = self.assembly.get_surfaces()
+        earliest = self.engine.intersect_ray(self._bund, surfaces, rel)[0]
+        for s in surfaces:
+            s.done()
+        return earliest
+
+    def test_all_rays(self):
+        N.testing.assert_array_equal(self._run([None, None]), [1, 0, 1, 0])
+
+    def test_dense_equivalent(self):
+        dense = N.array([[True, True, False, False], [True, False, True, True]])
+        sparse = [N.r_[0, 1], N.r_[0, 2, 3]]
+        N.testing.assert_array_equal(self._run(dense), [1, 0, 1, -1])
+        N.testing.assert_array_equal(self._run(sparse), [1, 0, 1, -1])
+
+    def test_empty_surface(self):
+        N.testing.assert_array_equal(self._run([N.zeros(0, dtype=int), None]), [1, -1, 1, -1])
+
+class TestObjectRelevancy(unittest.TestCase):
+    """
+    Without acceleration, objects can exclude their own surfaces for the rays they
+    emit (AssembledObject.surfaces_for_next_iteration). Two facing mirrors in one object:
+    by default a ray bounces between them; with the exclusion it stops after one hit.
+    """
+    def _trace(self, exclude):
+        obj = AssembledObject()
+        obj.add_surface(Surface(FlatGeometryManager(), opt.perfect_mirror, location=N.r_[0., 0., 0.]))
+        obj.add_surface(Surface(FlatGeometryManager(), opt.perfect_mirror, location=N.r_[0., 0., 1.]))
+        if exclude:
+            obj.surfaces_for_next_iteration = lambda rays, surface_id: \
+                N.zeros((2, rays.get_num_rays()), dtype=bool)
+        other = AssembledObject() # a second, finite, object off to the side, so that offsets into the next bundle matter
+        other.add_surface(Surface(RectPlateGM(1., 1.), opt.perfect_mirror, location=N.r_[10., 0., 5.]))
+        asm = Assembly()
+        asm.add_object(other)
+        asm.add_object(obj)
+        bund = RayBundle(N.c_[[0., 0., 0.5], [0., 0., 0.5], [10., 0., 6.]],
+            N.c_[[0, 0.1, 1.], [0, -0.1, -1.], [0, 0, -1.]]/N.sqrt([1.01, 1.01, 1.]), energy=N.ones(3))
+        engine = TracerEngine(asm)
+        engine.ray_tracer(bund, reps=6, min_energy=1e-10)
+        return engine.tree
+
+    def test_default_bounces(self):
+        tree = self._trace(False)
+        self.assertEqual(tree.num_bunds(), 7) # source + 6 bounces
+        self.assertEqual(tree[6].get_num_rays(), 2) # the two rays trapped between the facing mirrors
+
+    def test_exclusion_honoured(self):
+        tree = self._trace(True)
+        # After the first hit, rays leaving the two-mirror object may not hit it again.
+        # The third ray is reflected once by the other object's plate, goes back up and escapes.
+        self.assertEqual(tree.num_bunds(), 2)
+        self.assertEqual(tree[1].get_num_rays(), 3)
+
 from tracer.models.one_sided_mirror import rect_one_sided_mirror
 class TestNestedAssemblies(unittest.TestCase):
     def setUp(self):
@@ -247,14 +299,14 @@ class TestNestedAssemblies(unittest.TestCase):
         """
         # focal length = 1, thickness = 1/6
         R = 1./6.
-        back_surf = Surface(HemisphereGM(R), opt.RefractiveHomogenous(1., 1.5), location=N.r_[0., 0., -R/2.])
-        front_surf = Surface(HemisphereGM(R), opt.RefractiveHomogenous(1., 1.5),location=N.r_[0., 0., R/2.], rotation=rotx(N.pi/2.)[:3,:3])
+        back_surf = Surface(HemisphereGM(R), opt.RefractiveHomogenous(1., 1.5, single_ray=False), location=N.r_[0., 0., -R/2.])
+        front_surf = Surface(HemisphereGM(R), opt.RefractiveHomogenous(1., 1.5, single_ray=False),location=N.r_[0., 0., R/2.], rotation=rotx(N.pi/2.)[:3,:3])
         
         front_lens = AssembledObject(surfs=[back_surf, front_surf])
 
-        back_surf = Surface(RoundPlateGM(R), opt.RefractiveHomogenous(1., 1.5),
+        back_surf = Surface(RoundPlateGM(R), opt.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.r_[0., 0., -0.01])
-        front_surf = Surface(RoundPlateGM(R), opt.RefractiveHomogenous(1., 1.5),
+        front_surf = Surface(RoundPlateGM(R), opt.RefractiveHomogenous(1., 1.5, single_ray=False),
             location=N.r_[0., 0., 0.01])
 
         glass_screen = AssembledObject(surfs=[back_surf, front_surf],

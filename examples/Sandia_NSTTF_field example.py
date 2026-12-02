@@ -70,7 +70,7 @@ class TowerScene():
 
 			ray_list = []
 			num_surfs = self.pos.shape[0]
-			for i in xrange(num_surfs):
+			for i in range(num_surfs):
 				centre = N.c_[50 * self.sun_vec + self.pos[i]]
 				#rayb = solar_disk_bundle(num_rays/num_surfs, centre, direction, radius, 4.65e-3, flux)
 				rayb = buie_sunshape(num_rays/num_surfs, centre, direction, radius, CSR=0.01, flux=flux)	
@@ -125,11 +125,11 @@ class TowerScene():
 		# hstat_az	  -90	 -45	 0	   +90		 +-180   -135
 		hstat_az = -hstat_az - N.pi/2
 		
-		for i in xrange(len(self.pos)):
+		for i in range(len(self.pos)):
 			self.hstat_normals[i] = solar_vector(hstat_az[i], hstat_elev[i])
 		
 		self.hstat_proj_areas = [0]*len(self.pos)
-		for i in xrange(len(self.pos)):
+		for i in range(len(self.pos)):
 			self.hstat_proj_areas[i] = (6.1**2) * abs(N.dot(-self.sun_vec, self.hstat_normals[i]))
 	
 	def trace(self, num_rays=1e5, nbins_w=50., nbins_h=50.):
@@ -190,16 +190,16 @@ class TowerScene():
 		i=0
 
 		#while hits_helios < num_rays:
-		for i in xrange(iters):			
-			print ' '
-			print ' '
-			print 'ITERATION ', i+1, ' of ', iters 
+		for i in range(iters):			
+			print(' ')
+			print(' ')
+			print('ITERATION ', i+1, ' of ', iters)
 			#print hits_helios, 'hits out of ', num_rays
 			mcrt = time.clock()
 			# Perform the trace:
 			sources = []
 			self.flux = 1000.
-			for s in xrange(procs):
+			for s in range(procs):
 				sources.append(self.gen_rays(num_rays=bundlesize/float(procs), flux=self.flux/float(procs)))
 			e.multi_ray_sim(sources=sources, procs=procs)
 			self.plant = e._asm
@@ -232,7 +232,7 @@ class TowerScene():
 			
 			hz = (e.tree._bunds[1].get_vertices()[2]) < (self.field._th-self.rec_h/2.)
 			hits_helios += N.sum(hz)
-			print 'Useful rays:', hits_helios
+			print('Useful rays:', hits_helios)
 			# Get the 3rd bundle (after 2 hits):
 			bund_2 = e.tree._bunds[2].get_vertices()
 			bund_2_ener = e.tree._bunds[2].get_energy()
@@ -248,7 +248,7 @@ class TowerScene():
 			bund_1_bloc = bund_1[:, bund_1_helio_blocs]
 
 			# Screen the field to find where blocked rays originate:
-			for h in xrange(len(self.pos)):
+			for h in range(len(self.pos)):
 				# Get the information from the optics manager of the heliostat:
 				abs_hstats, hits_hstats, dirs_hstats = self.field._heliostats[h].get_optics_manager().get_all_hits()
 
@@ -258,12 +258,12 @@ class TowerScene():
 				# Check if any hits:
 				if len(hits_hstats)!=0:
 					# Screen through every hit:
-					for r in xrange(N.shape(hits_hstats)[1]):
+					for r in range(N.shape(hits_hstats)[1]):
 						# Is the hit a ray that will be blocked or a blocked ray?
 						bloc = N.nonzero(hits_hstats[0,r] == bund_1_bloc[0])[0]
 						# Next "if" is because if there are no valid hits the bloc returns an empty array or to isolate each hit in case of 2 hits matching.
 						if len(bloc)>0:
-							for b in xrange(len(bloc)):
+							for b in range(len(bloc)):
 								# If sthe first coordinate matches, do the rest of them?
 								if (hits_hstats[:,r]==N.ravel(bund_1_bloc[:,bloc[b]])).all():
 									# If so add the blocked energy to the result bin.
@@ -272,7 +272,7 @@ class TowerScene():
 						else:
 							hit_0 = N.nonzero(hits_hstats[0,r] == bund_1[0])[0]
 							if len(hit_0)>0:
-								for s in xrange(len(hit_0)):
+								for s in range(len(hit_0)):
 									if (hits_hstats[:,r]==N.ravel(bund_1[:,hit_0[s]])).all():			
 										hit_0s.append(e.tree._bunds[1].get_parents()[hit_0[s]])
 				prev_blocking[h] = blocking[h]
@@ -300,23 +300,23 @@ class TowerScene():
 				blocking_stdev = N.sqrt(blocking_Q/i)
 				shading_stdev = N.sqrt(shading_Q/i)
 
-			print 'Shading=', N.sum(shading)
-			print 'Blockage=', N.sum(blocking)
+			print('Shading=', N.sum(shading))
+			print('Blockage=', N.sum(blocking))
 
 			timer_postprocess += time.clock()-postprocess
 
-			print 'timer_mcrt: ', timer_mcrt/60., 'min'
-			print 'timer_postprocess: ', timer_postprocess/60., 'min'
+			print('timer_mcrt: ', timer_mcrt/60., 'min')
+			print('timer_postprocess: ', timer_postprocess/60., 'min')
 
-			print 'Peak flux (kW/m2):', N.amax(fluxmap)
-			print 'AVG flux (kW/m2): ', N.sum(fluxmap)/(N.shape(fluxmap)[0]*N.shape(fluxmap)[1])
-			print 'Total radiative power (kW): ', N.sum(fluxmap*(11./50.)**2)
+			print('Peak flux (kW/m2):', N.amax(fluxmap))
+			print('AVG flux (kW/m2): ', N.sum(fluxmap)/(N.shape(fluxmap)[0]*N.shape(fluxmap)[1]))
+			print('Total radiative power (kW): ', N.sum(fluxmap*(11./50.)**2))
 
 			i+=1
 		
 			#===========================================================================
 			e.tree._bunds = []
-			for clear in xrange(len(e._asm.get_surfaces())):
+			for clear in range(len(e._asm.get_surfaces())):
 				e._asm.get_surfaces()[clear].get_optics_manager().reset()
 			#===========================================================================
 			del(self.plant)
@@ -332,5 +332,5 @@ if __name__ == '__main__':
 	total_time = time.time()
 	scene.trace(num_rays=20000000.)
 	total_time = time.time()-total_time
-	print 'Simulation total time: ', total_time/60., 'min'
+	print('Simulation total time: ', total_time/60., 'min')
 

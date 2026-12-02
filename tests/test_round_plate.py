@@ -32,6 +32,6 @@ class TestRoundPlateGM(unittest.TestCase):
         x, y, z = p.mesh(5)
         
         N.testing.assert_array_equal(z, 0) # Easy
-        self.failIf(N.any(x**2 + y**2 > 25.001))
+        self.assertFalse(N.any(x**2 + y**2 > 25.001))
 
 

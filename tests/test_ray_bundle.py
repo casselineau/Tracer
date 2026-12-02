@@ -7,7 +7,7 @@ import numpy as N
 from scipy import stats
 
 import tracer.ray_bundle as RB
-from tracer.sources import solar_disk_bundle
+from tracer.sources import disk_bundle
 
 class TestInheritance(unittest.TestCase):
     def test_inherit_empty_from_empty(self):
@@ -100,6 +100,10 @@ class TestConcatenate(unittest.TestCase):
         N.testing.assert_array_equal(con.get_wavelen(), correct)
         
 class TestDistributions(unittest.TestCase):
+    def setUp(self):
+        # Statistical tests: fixed seed so results are reproducible.
+        N.random.seed(0)
+
     def assert_radius(self,  vertices,  center,  R):
         """Asserts that the vertices of a bundle are within the given radius of
         the bundle's center.
@@ -107,7 +111,7 @@ class TestDistributions(unittest.TestCase):
             center - the center used to construct the bundle.
             R - the radius of the disk containing the vertices.
         """
-        self.assert_((((vertices - center)**2).sum(axis=0) <= R**2).all())
+        self.assertTrue((((vertices - center)**2).sum(axis=0) <= R**2).all())
     
     def assert_uniform(self, sample, lb=0, ub=1, confidence=0.05):
         """Asserts that the given sample is distributed uniformly, with values
@@ -121,18 +125,18 @@ class TestDistributions(unittest.TestCase):
         """
         normed = (sample - lb)/(ub - lb)
         D, p = stats.kstest(normed, 'uniform')
-        self.assert_(p > confidence, "%g too low" % p)
+        self.assertTrue(p > confidence, "%g too low" % p)
         
     def test_location(self):
         dir = N.array([0., 0, 1])
         center = N.array([0,  0, 0]).reshape(-1, 1) 
         R = 2
         
-        rays = solar_disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
+        rays = disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
         self.assert_radius(rays.get_vertices(),  center,  R)
         
         center = N.array([7,  7,  7]).reshape(-1, 1) 
-        rays = solar_disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
+        rays = disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
         self.assert_radius(rays.get_vertices(),  center,  R)
         
     def test_rotation(self):
@@ -140,11 +144,11 @@ class TestDistributions(unittest.TestCase):
         center = N.array([0,  0, 0]).reshape(-1, 1) 
         R = 2
         
-        rays = solar_disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
+        rays = disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
         self.assert_radius(rays.get_vertices(),  center,  R)
         
         dir = 1/math.sqrt(3)*N.ones(3)
-        rays = solar_disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
+        rays = disk_bundle(1000,  center,  dir,  R,  N.pi/100.)
         self.assert_radius(rays.get_vertices(),  center,  R)
     
     def test_ray_directions(self):
@@ -156,10 +160,10 @@ class TestDistributions(unittest.TestCase):
         center = N.array([0,  0, 0]).reshape(-1, 1) 
         R = 2; theta_max = N.pi/100.
         
-        rays = solar_disk_bundle(5000, center, dir, R, theta_max)
+        rays = disk_bundle(5000, center, dir, R, theta_max)
         directs = rays.get_directions()
         dir_dots = N.dot(dir, directs)
-        self.failUnless((dir_dots >= N.cos(theta_max)).all())
+        self.assertTrue((dir_dots >= N.cos(theta_max)).all())
         
         on_disk_plane = directs - N.outer(dir, dir_dots)
         angs = N.arctan2(on_disk_plane[0], on_disk_plane[1])
@@ -171,10 +175,10 @@ class TestDistributions(unittest.TestCase):
         center = N.c_[[0,  0, 0]]
         R = 2; theta_max = N.pi/100.
         
-        rays = solar_disk_bundle(5000, center, dir, R, theta_max)
+        rays = disk_bundle(5000, center, dir, R, theta_max)
         directs = rays.get_directions()
         dir_dots = N.dot(dir, directs)
-        self.failUnless((dir_dots >= N.cos(theta_max)).all())
+        self.assertTrue((dir_dots >= N.cos(theta_max)).all())
     
     def test_energy(self):
         """When flux is given, the solar disk bundle has proper energy"""
@@ -182,7 +186,7 @@ class TestDistributions(unittest.TestCase):
         center = N.array([0,  0, 0]).reshape(-1, 1)
         R = 2; theta_max = N.pi/100.
 
-        rays = solar_disk_bundle(5000, center, dir, R, theta_max, flux=1000.)
+        rays = disk_bundle(5000, center, dir, R, theta_max, flux=1000.)
         N.testing.assert_array_equal(rays.get_energy(), N.pi*4/5.)
         
 if __name__ == '__main__':
