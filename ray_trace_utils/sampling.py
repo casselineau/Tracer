@@ -33,21 +33,20 @@ class PW_linear_distribution(object):
 		return self.CDF_def[loc] + (x-self.xs[loc])*(self.PDF(x)+self.PDF_def[loc])/2.
 		
 	def sample(self, ns):
-		x_samples = N.zeros(ns)
+		"""Samples by exact inversion of the piecewise linear CDF; weights are ones."""
 		R = N.random.uniform(size=ns)
 		a = self.a/(2.*self.tot_integ)
 		b = self.b/self.tot_integ
-		c = self.CDF_def[:-1] - a*self.xs[:-1]**2-b*self.xs[:-1]
-		slice_locs = N.logical_and((R >= N.vstack(self.CDF_def[:-1])), (R < N.vstack(self.CDF_def[1:])))
-		for i in range(len(self.CDF_def)-1):
-			if slice_locs[i].any():
-				if a[i] == 0.:
-					x_samples[slice_locs[i]] = self.xs[i] + (R[slice_locs[i]]-self.CDF_def[i]) / b[i]
-				else:
-					C = c[i]-R[slice_locs[i]]
-					D = b[i]**2.-4.*a[i]*C
-					x2 = (-b[i]+N.sqrt(D))/(2.*a[i])
-					x_samples[slice_locs[i]] = x2
+		c = self.CDF_def[:-1] - a*self.xs[:-1]**2 - b*self.xs[:-1]
+		# slice i such that CDF_def[i] <= R < CDF_def[i+1]
+		i = N.searchsorted(self.CDF_def, R, side='right') - 1
+		valid = (i >= 0) & (i < len(self.CDF_def) - 1)
+		i = N.clip(i, 0, len(self.CDF_def) - 2)
+		ai, bi, ci = a[i], b[i], c[i]
+		with N.errstate(divide='ignore', invalid='ignore'):
+			linear = self.xs[i] + (R - self.CDF_def[i])/bi
+			quadratic = (-bi + N.sqrt(bi**2. - 4.*ai*(ci - R)))/(2.*ai)
+		x_samples = N.where(valid, N.where(ai == 0., linear, quadratic), 0.)
 		weights = N.ones(len(R))
 		return x_samples, weights
 
@@ -215,61 +214,71 @@ class BDRF_distribution_noinc(object):
 		return th_samples, phi_samples, weights
 		
 class BDRF_distribution(object):
-	# make a more afficient class that can deal with having an interpolator as an input.
 	def __init__(self, interpolator):
 		'''
-		Works with any piecewise linear distribution.
-		Input: interpolator able to return the piecewise linear interpolation of the BDRF. The interpolator contains all the information needed about the definition grid.
-		This implementation returns samples that include the cosine factor: the resulting weights are applied directly to the energy of the incident rays.
+		BDRF tabulated on a regular grid (th_i, phi_i, th_r, phi_r), interpolated by interpolator
+		(e.g. a linear RegularGridInterpolator), sampled for one incident direction at a time.
+		Sampling: th_r by inversion of the piecewise linear interpolation of the marginal
+		A(th_r) cos(th_r) sin(th_r) (A: integral of the BDRF over phi_r) with an importance weight,
+		then phi_r from the conditional at the mean th_r of each interval, with an importance weight.
+		The weights have expectation 1: the reflected energy factor is DHR*weight.
+		For vectorised sampling of many rays, see tracer.brdf.BRDFTable.
 		'''
 		self.th_u, self.phi_u = interpolator.grid[2:]
 		self.interpolator = interpolator
-		
+
+	def f(self, th_i, phi_i, th, phi):
+		return self.interpolator((th_i, phi_i, th, phi))
+
+	def _A(self, th_i, phi_i):
+		"""Integral of the BDRF over phi_r at each th_r node (exact for a linear interpolation in phi)."""
+		return N.array([N.trapz(self.f(th_i, phi_i, th, self.phi_u), self.phi_u) for th in self.th_u])
+
 	def integrate(self, th_i, phi_i):
-		# Calculate f_x, the distribution along x, integrating over y.
-		f_th = N.zeros(len(self.th_u))
-		for i, th in enumerate(self.th_u):
-			f_th[i] = PW_linear_distribution(self.phi_u, self(th_i, phi_i, th, self.phi_u)).tot_integ
-		self.dist_th = PW_lincos_distribution(self.th_u, f_th/N.cos(self.th_u)) # we have to remove the cosine factor as it is added in the lincos distribution
-		self.tot_integ = self.dist_th.tot_integ
-		
+		self.A = self._A(th_i, phi_i)
+		self.dist_th = PW_lincossin_distribution(self.th_u, self.A)
+		self.tot_integ = self.dist_th.tot_integ_cossin
+
 	def theoretical_histogram(self, th_i, phi_i):
-		hist = N.zeros((len(self.th_u)-1,len(self.phi_u)-1))
+		"""Reflected fraction in each (th_r, phi_r) cell: integral of BDRF cos sin over the cell."""
 		f_th = N.zeros((len(self.th_u), len(self.phi_u)-1))
 		for i, th in enumerate(self.th_u):
-			f_th[i] = PW_linear_distribution(self.phi_u, self(th_i, phi_i, th, self.phi_u)).integ
-		for j, phi in enumerate(self.phi_u[:-1]):
-			hist[:,j] = PW_lincos_distribution(self.th_u, f_th[:,j]/N.cos(self.th_u)).integ
-		return N.cos(th_i)*hist
-		
+			ys = self.f(th_i, phi_i, th, self.phi_u)
+			f_th[i] = (self.phi_u[1:] - self.phi_u[:-1])*(ys[1:] + ys[:-1])/2.
+		hist = N.zeros((len(self.th_u)-1, len(self.phi_u)-1))
+		with N.errstate(divide='ignore', invalid='ignore'):
+			for j in range(len(self.phi_u)-1):
+				hist[:,j] = PW_lincossin_distribution(self.th_u, f_th[:,j]).integ_cossin
+		return hist
+
 	def DHR(self, th_i, phi_i):
+		"""Directional-hemispherical reflectance."""
 		return N.sum(self.theoretical_histogram(th_i, phi_i))
-		
+
 	def __call__(self, th_i, phi_i, th, phi):
-		return self.interpolator((th_i, phi_i, th, phi))*N.cos(th)
-		
+		return self.f(th_i, phi_i, th, phi)*N.cos(th)
+
 	def PDF(self, th_i, phi_i, th, phi):
-		return self(th_i, phi_i, th, phi)/self.tot_integ
-		
+		"""Density of reflected energy per unit th_r and phi_r (call integrate first)."""
+		return self.f(th_i, phi_i, th, phi)*N.cos(th)*N.sin(th)/self.tot_integ
+
 	def sample(self, th_i, phi_i, ns):
 		self.integrate(th_i, phi_i)
-		# Sample dist_th
-		th_samples, weights_th = self.dist_th.sample(ns)
-		# With samples found for x, compute the the PDF for y given the x-sampled values and sample y.
-		# It is faster here to use importance sampling over the th_u values intervals. This way we use a common sampling function for all of them and only need weighting
+		# th_r: inversion of the linear interpolation of A cos sin between nodes, importance weight
+		# to the exact marginal (no renormalisation: unbiased for any ns).
+		th_samples = PW_linear_distribution.sample(self.dist_th, ns)[0]
+		weights = self.dist_th.PDF_cossin(th_samples)/self.dist_th.PDF(th_samples)
 		phi_samples = N.zeros(ns)
-		weights = N.zeros(ns)
+		A_th = N.interp(th_samples, self.th_u, self.A) # A is linear in th_r between nodes
 		for i in range(len(self.th_u)-1):
-			loc = N.logical_and(th_samples>=self.th_u[i], th_samples<self.th_u[i+1])
+			loc = N.logical_and(th_samples >= self.th_u[i], th_samples < self.th_u[i+1])
 			if loc.any():
 				th_mid = N.average(th_samples[loc])
-				# Sampling distribution
-				dist_phi_s = PW_linear_distribution(self.phi_u, self(th_i, phi_i, th_mid*N.ones(len(self.phi_u)), self.phi_u) )
-				phi_samples[loc], weights_phi_s = dist_phi_s.sample(N.sum(loc))
-				# Conditional PDF
-				p_phigth = self.PDF(th_i, phi_i, th_samples[loc], phi_samples[loc])/self.dist_th.PDF(th_samples[loc])# This is because these weights form the ps distribution are perfect inverse of the PDF
-				# Importance sampling
-				weights[loc] = p_phigth*weights_phi_s
+				q = PW_linear_distribution(self.phi_u, self.f(th_i, phi_i, th_mid, self.phi_u))
+				phi_samples[loc] = q.sample(N.sum(loc))[0]
+				# conditional density p(phi|th) = f/A, sampled with q(phi) = f(th_mid)/A(th_mid)
+				p = self.f(th_i, phi_i, th_samples[loc], phi_samples[loc])/A_th[loc]
+				weights[loc] *= p/q.PDF(phi_samples[loc])
 		return th_samples, phi_samples, weights
 
 def pw_linear_importance_sampling(dist, ns):

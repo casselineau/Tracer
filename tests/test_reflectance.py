@@ -1,0 +1,260 @@
+# Tests of the composable reflective optics (tracer.reflectance, optics_callables.Reflector) and of the
+# BRDFs of tracer.brdf (Cook-Torrance and tabulated), for rays with one wavelength each and
+# polychromatic rays. Uses the flat-surface helpers of test_optics_callables.
+
+import unittest
+import numpy as N
+from scipy.interpolate import RegularGridInterpolator
+
+from tracer import optics_callables as oc
+from tracer import spectral
+from tracer.reflectance import Angular, Spectral, SlopeError, SpecularDiffuse, Diffuse
+from tracer.brdf import CookTorranceBRDF, BRDFTable
+from ray_trace_utils.sampling import BDRF_distribution
+from tests.test_optics_callables import incoming, hit, StubMaterial
+from tests.test_polychromatic import poly
+
+class LinearDispersion(object):
+	"""Material with a refractive index varying linearly with wavelength, absorbing beyond 700 nm."""
+	def m(self, wavelengths):
+		wavelengths = N.asarray(wavelengths, dtype=float)
+		return 1.4 + .2*(wavelengths - 400e-9)/600e-9 + .5j*(wavelengths > 700e-9)
+
+def run(opt, thetas, **props):
+	bund = incoming(thetas, **props)[0]
+	gm, sel = hit(bund)
+	return bund, opt(gm, bund, sel)
+
+def theta_r(out):
+	return N.arccos(N.clip(out.get_directions()[2], -1., 1.))
+
+class BRDFTestCase(unittest.TestCase):
+	def setUp(self):
+		N.random.seed(12)
+
+	def assert_mean(self, samples, expected, sigmas=4.):
+		"""The mean of samples is expected within sigmas standard errors (or exactly if no spread)."""
+		se = N.std(samples)/N.sqrt(len(samples))
+		self.assertLessEqual(abs(N.mean(samples) - expected), sigmas*se + 1e-12*abs(expected) + 1e-15,
+			'mean %g, expected %g (standard error %g)' % (N.mean(samples), expected, se))
+
+class TestReflector(BRDFTestCase):
+	def test_presets_are_reflectors(self):
+		"""A preset gives the same rays as the Reflector composed with the same parts."""
+		thetas = N.linspace(0., 1.4, 200)
+		pairs = [
+			(oc.Lambertian(.2, ang_var='absorptance', IAM=.16), oc.Reflector(Angular(.2, IAM=.16), Diffuse())),
+			(oc.RealReflective(.1, 2e-3), oc.Reflector(.1, normals=SlopeError(2e-3))),
+			(oc.LambertianSpecular(.1, .7), oc.Reflector(.1, SpecularDiffuse(.7))),
+			(oc.Reflective_spectral(N.r_[.1, .5], N.r_[400e-9, 1000e-9]), oc.Reflector(Spectral(N.r_[400e-9, 1000e-9], N.r_[.1, .5]))),
+		]
+		wl = N.linspace(400e-9, 1000e-9, 200)
+		for preset, composed in pairs:
+			with self.subTest(preset=type(preset).__name__):
+				outs = []
+				for opt in (preset, composed):
+					N.random.seed(3)
+					outs.append(run(opt, thetas, wavelengths=wl)[1])
+				N.testing.assert_array_equal(outs[0].get_directions(), outs[1].get_directions())
+				N.testing.assert_array_equal(outs[0].get_energy(), outs[1].get_energy())
+
+	def test_accountant_classes(self):
+		for name in ('ReflectorReceiver', 'ReflectorPolychromaticAbsorber', 'CookTorranceDetector',
+				'CookTorrancePolychromaticAbsorber', 'TabulatedBRDFReceiver', 'LambertianReceiver'):
+			self.assertTrue(hasattr(oc, name), name)
+
+	def test_one_sided(self):
+		bund_up = incoming(N.full(3, .3))[0]
+		bund_down = incoming(N.full(3, .3), from_below=True)[0]
+		for bund, expected in ((bund_up, .9), (bund_down, 0.)):
+			gm, sel = hit(bund)
+			out = oc.Reflector(.1, one_sided=True)(gm, bund, sel)
+			N.testing.assert_allclose(out.get_energy(), expected)
+
+	def test_slope_errors_do_not_modify_geometry(self):
+		bund = incoming(N.full(100, .3), ref_index=N.ones(100))[0]
+		gm, sel = hit(bund)
+		normals = gm.get_normals().copy()
+		oc.RefractiveHomogenous(1., 1.5, sigma=1e-2)(gm, bund, sel)
+		oc.RealReflective(0., 1e-2)(gm, bund, sel)
+		N.testing.assert_array_equal(gm.get_normals(), normals)
+
+	def test_wavelength_dependent_part_needs_wavelengths(self):
+		with self.assertRaises(ValueError):
+			run(oc.Reflector(Spectral(N.r_[400e-9, 1000e-9], N.r_[.1, .5])), N.zeros(2))
+
+class TestCookTorrance(BRDFTestCase):
+	n = 40000
+
+	def test_reflectance_matches_quadrature(self):
+		for G in ('separable', 'height-correlated'):
+			ct = CookTorranceBRDF(m=1.5, alpha=.3, R_lam=.05, G=G)
+			for th in (0., .6, 1.2):
+				with self.subTest(G=G, theta=th):
+					bund, out = run(oc.Reflector(distribution=ct), N.full(self.n, th))
+					self.assert_mean(out.get_energy(), ct.DHR(th))
+
+	def test_angular_distribution(self):
+		"""Reflected energy in bins of theta_r matches the quadrature of f cos over the bins."""
+		ct = CookTorranceBRDF(m=1.5+.1j, alpha=.25)
+		th_i = .7
+		bund, out = run(oc.Reflector(distribution=ct), N.full(4*self.n, th_i))
+		edges = N.linspace(0., N.pi/2., 7)
+		t = theta_r(out)
+		e = out.get_energy()
+		x, w = N.polynomial.legendre.leggauss(200)
+		ph = N.pi/2.*(x + 1.); wph = N.pi/2.*w
+		for a, b in zip(edges[:-1], edges[1:]):
+			th = (b - a)/2.*x + (a + b)/2.; wth = (b - a)/2.*w
+			expected = 2.*N.sum(ct.evaluate(th_i, th[:,None], ph[None,:])*(N.cos(th)*N.sin(th)*wth)[:,None]*wph[None,:])
+			self.assert_mean(e*((t >= a) & (t < b)), expected)
+
+	def test_reciprocity(self):
+		ct = CookTorranceBRDF(m=1.5+.2j, alpha=.2, R_lam=.01)
+		a, b, phi = N.r_[.1, .5, 1.], N.r_[.7, .2, 1.3], N.r_[.3, 2., 3.1]
+		N.testing.assert_allclose(ct.evaluate(a, b, phi), ct.evaluate(b, a, phi))
+
+	def test_alpha_function_of_incidence(self):
+		ct = CookTorranceBRDF(m=1.5, alpha=lambda th: .1 + .2*th)
+		for th in (.2, 1.):
+			bund, out = run(oc.Reflector(distribution=ct), N.full(self.n, th))
+			self.assert_mean(out.get_energy(), ct.DHR(th))
+
+	def test_wavelength_per_ray(self):
+		ct = CookTorranceBRDF(material=LinearDispersion(), alpha=.3, R_lam=.02)
+		for wl in (450e-9, 900e-9):
+			bund, out = run(oc.Reflector(distribution=ct), N.full(self.n, .5), wavelengths=N.full(self.n, wl))
+			self.assert_mean(out.get_energy(), ct.DHR(.5, wl))
+
+	def test_polychromatic(self):
+		ct = CookTorranceBRDF(material=LinearDispersion(), alpha=.3, R_lam=.02)
+		bund = poly(N.full(self.n, .5), grid=N.linspace(400e-9, 1000e-9, 7), shape=N.ones(7))[0]
+		gm, sel = hit(bund)
+		out = oc.CookTorrancePolychromaticAbsorber(material=LinearDispersion(), alpha=.3, R_lam=.02)
+		outg = out(gm, bund, sel)
+		N.testing.assert_allclose(outg.get_energy(), spectral.integrate(outg.get_spectra(), outg.spectral_grid))
+		incident = spectral.resample(bund.get_spectra(), bund.spectral_grid, outg.spectral_grid)
+		for i, wl in enumerate(outg.spectral_grid):
+			self.assert_mean(outg.get_spectra()[i]/incident[i], ct.DHR(.5, wl))
+		grid, absorbed = out.get_all_hits()[0]
+		N.testing.assert_allclose(spectral.integrate(absorbed, grid) + outg.get_energy(), bund.get_energy())
+
+class TestBRDFTable(BRDFTestCase):
+	n = 40000
+	options = [dict(interpolation=i, theta_sampling=t) for i in ('exact', 'nodes') for t in ('newton', 'linear')]
+
+	def lambertian(self, rho=.5, phis=N.linspace(0., N.pi, 13), **kw):
+		ti, tr = N.linspace(0., 1.4, 5), N.linspace(0., N.pi/2., 10)
+		return BRDFTable(ti, tr, phis, N.full((len(ti), len(tr), len(phis)), rho/N.pi), **kw)
+
+	def test_lambertian(self):
+		for opts in self.options:
+			for phis in (N.linspace(0., N.pi, 13), N.linspace(0., 2.*N.pi, 25)):
+				with self.subTest(phis=phis[-1], **opts):
+					tab = self.lambertian(phis=phis, **opts)
+					self.assertAlmostEqual(tab.DHR(.3), .5)
+					bund, out = run(oc.Reflector(distribution=tab), N.full(self.n, .3))
+					self.assert_mean(out.get_energy(), .5)
+					if opts['theta_sampling'] == 'newton':
+						N.testing.assert_allclose(out.get_energy(), .5)
+					# cosine distribution: mean cos(theta_r) = 2/3, azimuth uniform
+					cz = out.get_directions()[2]
+					self.assert_mean(cz*out.get_energy()/.5, 2./3.)
+					self.assert_mean(out.get_directions()[1]*out.get_energy(), 0.)
+
+	def test_table_of_cook_torrance(self):
+		"""The tabulated model converges to the model: DHR within the interpolation error."""
+		ct = CookTorranceBRDF(m=1.5, alpha=.4, R_lam=.05)
+		tab = BRDFTable.from_model(ct, N.linspace(0., 1.4, 15), N.linspace(0., N.pi/2., 91), N.linspace(0., N.pi, 91))
+		for th in (0., .4, 1.):
+			self.assertAlmostEqual(tab.DHR(th), ct.DHR(th), delta=2e-3*ct.DHR(th))
+
+	@staticmethod
+	def table_bin_reflectance(tab, th_i, a, b):
+		"""Integral of f cos sin over theta_r in [a, b] (on nodes) and all azimuths, by Gauss quadrature
+		per table segment (exact up to the smoothness of cos sin), with tab.evaluate."""
+		x, w = N.polynomial.legendre.leggauss(8)
+		tr, ph = tab.thetas_r, tab.phis
+		total = 0.
+		for t0, t1 in zip(tr[:-1], tr[1:]):
+			if t0 < a - 1e-12 or t1 > b + 1e-12:
+				continue
+			th = (t1 - t0)/2.*x + (t0 + t1)/2.; wth = (t1 - t0)/2.*w
+			for p0, p1 in zip(ph[:-1], ph[1:]):
+				phi = (p1 - p0)/2.*x + (p0 + p1)/2.; wph = (p1 - p0)/2.*w
+				f = tab.evaluate(th_i, th[:,None], phi[None,:])
+				total += N.sum(f*(N.cos(th)*N.sin(th)*wth)[:,None]*wph[None,:])
+		return tab.mirror*total
+
+	def test_sampled_distribution_matches_table(self):
+		"""Energy reflected in theta_r bins equals the integral of the interpolated table over the bins."""
+		ct = CookTorranceBRDF(m=1.5, alpha=.3, R_lam=.02)
+		ti, tr, ph = N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31)
+		edges = tr[::5]
+		th_i = .55 # between nodes
+		expected = [self.table_bin_reflectance(BRDFTable.from_model(ct, ti, tr, ph), th_i, a, b) for a, b in zip(edges[:-1], edges[1:])]
+		for opts in self.options:
+			with self.subTest(**opts):
+				tab = BRDFTable.from_model(ct, ti, tr, ph, **opts)
+				self.assertAlmostEqual(sum(expected), tab.DHR(th_i), delta=1e-6)
+				bund, out = run(oc.Reflector(distribution=tab), N.full(4*self.n, th_i))
+				t = theta_r(out)
+				for (a, b), e in zip(zip(edges[:-1], edges[1:]), expected):
+					self.assert_mean(out.get_energy()*((t >= a) & (t < b)), e)
+
+	def spectral_table(self, **kw):
+		ct = CookTorranceBRDF(material=LinearDispersion(), alpha=.3, R_lam=.02)
+		wl = N.linspace(400e-9, 1000e-9, 4)
+		return BRDFTable.from_model(ct, N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31), wl, **kw)
+
+	def test_wavelength_per_ray(self):
+		for interp in ('exact', 'nodes'):
+			tab = self.spectral_table(interpolation=interp)
+			for wl in (450e-9, 800e-9):
+				with self.subTest(interpolation=interp, wl=wl):
+					bund, out = run(oc.Reflector(distribution=tab), N.full(self.n, .55), wavelengths=N.full(self.n, wl))
+					self.assert_mean(out.get_energy(), tab.DHR(.55, wl))
+					if interp == 'exact':
+						N.testing.assert_allclose(out.get_energy(), tab.DHR(.55, wl))
+
+	def test_polychromatic_proxies(self):
+		grid = N.linspace(400e-9, 1000e-9, 13)
+		for proxy in ('mean', 'incident', N.r_[0., 1., 1., 0.]):
+			tab = self.spectral_table(proxy=proxy)
+			with self.subTest(proxy=str(proxy)):
+				bund = poly(N.full(self.n, .55), grid=grid, shape=N.ones(13))[0]
+				gm, sel = hit(bund)
+				out = oc.Reflector(distribution=tab)(gm, bund, sel)
+				N.testing.assert_allclose(out.get_energy(), spectral.integrate(out.get_spectra(), out.spectral_grid))
+				incident = spectral.resample(bund.get_spectra(), bund.spectral_grid, out.spectral_grid)
+				for i, wl in enumerate(out.spectral_grid):
+					self.assert_mean(out.get_spectra()[i]/incident[i], tab.DHR(.55, wl))
+
+	def test_from_columns(self):
+		tab = self.lambertian()
+		TI, TR, PH = N.meshgrid(tab.thetas_i, tab.thetas_r, tab.phis, indexing='ij')
+		order = N.random.permutation(TI.size)
+		cols = [N.degrees(X.ravel()[order]) for X in (TI, TR, PH)]
+		tab2 = BRDFTable.from_columns(*cols, tab.f[:,0].ravel()[order], degrees=True)
+		N.testing.assert_allclose(tab2.f, tab.f)
+		with self.assertRaises(ValueError):
+			BRDFTable.from_columns(*[c[1:] for c in cols], tab.f[:,0].ravel()[order][1:], degrees=True)
+
+	def test_invalid_tables(self):
+		tr, ph = N.linspace(0., N.pi/2., 5), N.linspace(0., N.pi, 5)
+		f = N.ones((2, 5, 5))
+		for args in ((N.r_[0., 1.], tr[:-1], ph, f[:,:-1]), (N.r_[0., 1.], tr, ph[:-1], f[:,:,:-1]), (N.r_[0., 1.], tr, ph, -f)):
+			with self.assertRaises(ValueError):
+				BRDFTable(*args)
+
+class TestBDRFDistribution(BRDFTestCase):
+	def test_lambertian(self):
+		th, ph = N.linspace(0., N.pi/2., 10), N.linspace(0., 2.*N.pi, 13)
+		d = BDRF_distribution(RegularGridInterpolator((th, N.r_[0., 1.], th, ph), N.full((10, 2, 10, 13), .5/N.pi)))
+		self.assertAlmostEqual(d.DHR(.3, 0.), .5)
+		t, p, w = d.sample(.3, 0., 100000)
+		self.assert_mean(w, 1.)
+		self.assert_mean(N.cos(t)*w, 2./3.)
+
+if __name__ == '__main__':
+	unittest.main()
