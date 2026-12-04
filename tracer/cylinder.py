@@ -94,6 +94,9 @@ class FiniteCylinder(InfiniteCylinder):
 		'''
 		Cylindrical mesh based fluxmap for the dish.
 		'''
+		if resolution is None:
+			resolution = 40 # as in mesh()
+		resolution = int(resolution)
 		heights = local_coords[2]
 		angs = N.arctan2(local_coords[1], local_coords[0])
 

@@ -35,6 +35,23 @@ class FlatGeometryManager(GeometryManager):
 		norms[:,backside] *= -1
 		return norms
 
+	def infinite_mesh(self, size, resolution=None):
+		"""
+		For rendering only: a square patch of the infinite plane, of side size, centred on
+		the local origin.
+
+		Arguments:
+		size - side of the square, in scene units.
+		resolution - number of mesh cells along each side (default 1: a single face).
+
+		Returns:
+		x, y, z - 2D mesh arrays in local coordinates, as returned by mesh().
+		"""
+		n = 1 if resolution is None else max(int(resolution), 1)
+		s = N.linspace(-size/2., size/2., n+1)
+		x, y = N.broadcast_arrays(s[:,None], s)
+		return [x, y, N.zeros_like(x)]
+
 class FiniteFlatGM(FlatGeometryManager):
 	"""
 	A flat surface clipped by an aperture in its local XY plane. Subclasses
@@ -110,6 +127,9 @@ class RectPlateGM(FiniteFlatGM):
 		'''
 		Cartesian mesh for flat rectangular surfaces
 		'''
+		if resolution is None:
+			resolution = 40 # as in mesh()
+		resolution = int(resolution)
 		xs = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
 		ys = N.linspace(-self._half_dims[1,0], self._half_dims[1,0], resolution+1)
 

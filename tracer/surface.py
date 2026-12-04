@@ -5,6 +5,7 @@
 # References:
 # [1] John J. Craig, Introduction to Robotics, 3rd ed., 2005. 
 
+import warnings
 import numpy as N
 from tracer.has_frame import HasFrame
 
@@ -137,88 +138,79 @@ class Surface(HasFrame):
 		glob = N.tensordot(self._temp_frame, local, axes=([1], [0]))
 		return glob[:3]
 
-	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax):
+	def _render_material(self):
+		"""Plain Coin3D material values of the surface: its fixed colour, or one by optics type."""
+		if self._fixed_color:
+			return dict(diffuseColor=tuple(self._fixed_color), specularColor=tuple(self._fixed_color),
+				transparency=self._transparency)
+		name = self.get_optics_manager().__class__.__name__
+		if name.endswith('Reflective'):
+			return dict(diffuseColor=(.5, .5, .5), specularColor=(.6, .6, .6))
+		if name == 'PeriodicBoundary':
+			return dict(diffuseColor=(0., .5, .5), transparency=.8)
+		if 'Refractive' in name:
+			return dict(diffuseColor=(.8, .8, 1.), transparency=.7) # see-through, but visible
+		return dict(diffuseColor=(.2, .2, .2), specularColor=(.2, .2, .2))
+
+	def _render_flux(self, resolution, face_counts):
 		"""
-		Any object that provides a nice QuadMesh from the previous code should be able to render in Coin3D with with the following...
+		Flux on each mesh face, from the hits recorded by the optics (get_all_hits) and the
+		geometry's get_fluxmap(). Returns a list of 1D arrays (one per mesh), or None when the
+		surface cannot be flux-mapped.
+		"""
+		o = self.get_optics_manager()
+		g = self.get_geometry_manager()
+		if self._fixed_color or not hasattr(o, 'get_all_hits') or not hasattr(g, 'get_fluxmap'):
+			return None
+		hits = o.get_all_hits()
+		xyz = next((h for h in hits if N.shape(h)[0] == 3), None)
+		if xyz is None or not len(hits[0]):
+			return None
+		flux = g.get_fluxmap(hits[0], self.global_to_local(xyz)[:3], resolution)
+		if not hasattr(flux[0], '__len__'):
+			flux = [flux]
+		flux = [N.ravel(f) for f in flux]
+		if [len(f) for f in flux] != list(face_counts):
+			warnings.warn('%s: fluxmap of %s values does not match the %s mesh faces; drawn without fluxmap.'
+				% (g.__class__.__name__, [len(f) for f in flux], list(face_counts)))
+			return None
+		return flux
+
+	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, infinite_size=None):
+		"""
+		Coin3D scene graph of the surface: its mesh, in local coordinates, under the surface
+		transform.
+
+		Arguments:
+		resolution - mesh resolution, passed to the geometry manager (None: its default).
+		fluxmap - if True, faces are coloured by the flux absorbed on them (viridis colour
+			map), for optics that record hits (get_all_hits) on geometries that implement
+			get_fluxmap(). Other surfaces are drawn with their plain material.
+		trans - False: plain or fluxmap colours. True: with a fluxmap, faces are more
+			transparent where the flux is lower. 'quarter': faces whose centre has local x >= 0
+			are hidden, to see inside closed surfaces.
+		vmin, vmax - limits of the fluxmap colour scale (None: those of this surface's flux).
+		infinite_size - side of the square patch drawn for infinite flat surfaces, centred on
+			their local origin. None: infinite surfaces are not drawn.
 		"""
 		from pivy import coin
 		import matplotlib.cm as cm
 		from matplotlib import colors
 
-		def face_centers(X, Y, Z):
-			Xc = 0.25 * (X[:-1, :-1] + X[:-1, 1:] + X[1:, :-1] + X[1:, 1:])
-			Yc = 0.25 * (Y[:-1, :-1] + Y[:-1, 1:] + Y[1:, :-1] + Y[1:, 1:])
-			Zc = 0.25 * (Z[:-1, :-1] + Z[:-1, 1:] + Z[1:, :-1] + Z[1:, 1:])
-			return Xc.flatten(), Yc.flatten(), Zc.flatten()
-
 		n0 = self.get_scene_graph_transform()
-		o = self.get_optics_manager()
 		meshes = self._geom.get_scene_graph(resolution, frame=self._temp_frame)
+		if not len(meshes) and infinite_size is not None and hasattr(self._geom, 'infinite_mesh'):
+			meshes = self._geom.infinite_mesh(infinite_size)
+		meshes = [N.asarray(a, dtype=float) for a in meshes]
+		meshes = [meshes[k:k+3] for k in range(0, len(meshes) - 2, 3)]
+		if not meshes:
+			return n0
 
-		fluxmap = None
-		base_mat_kwargs = None
+		face_counts = [(X.shape[0] - 1)*(X.shape[1] - 1) for X, Y, Z in meshes]
+		flux = self._render_flux(resolution, face_counts) if fluxmap else None
+		base = self._render_material()
 
-		if self._fixed_color:
-			base_mat_kwargs = dict(
-				diffuseColor=self._fixed_color,
-				specularColor=self._fixed_color,
-				transparency=self._transparency
-			)
-			fluxmap = False
-
-		else:
-			#fluxmap = True
-
-			if o.__class__.__name__[-10:] == 'Reflective':
-				base_mat_kwargs = dict(
-					diffuseColor=(0.5, 0.5, 0.5),
-					specularColor=(0.6, 0.6, 0.6)
-				)
-				fluxmap = False
-
-			elif o.__class__.__name__ == 'PeriodicBoundary':
-				base_mat_kwargs = dict(
-					diffuseColor=(0.0, 0.5, 0.5),
-					transparency=0.8
-				)
-				fluxmap = False
-
-			elif 'Refractive' in o.__class__.__name__:
-				base_mat_kwargs = dict(
-					diffuseColor=(.8, .8, 1.0),
-					transparency=.7 # see-through, but visible
-				)
-				fluxmap = False
-
-			if fluxmap:
-				if hasattr(o, 'get_all_hits'):
-					hitdata = o.get_all_hits()
-					xyz = None
-					for h in hitdata:
-						if h.shape[0] == 3:
-							xyz = self.global_to_local(h)[:3]
-							break
-
-					g = self.get_geometry_manager()
-					if hasattr(g, 'get_fluxmap') and xyz is not None:
-						flux = g.get_fluxmap(hitdata[0], xyz, resolution)
-						if not hasattr(flux[0], '__len__'):
-							flux = [flux]
-					else:
-						fluxmap = False
-				else:
-					fluxmap = False
-
-			if base_mat_kwargs is None and not fluxmap:
-				base_mat_kwargs = dict(
-					diffuseColor=(0.2, 0.2, 0.2),
-					specularColor=(0.2, 0.2, 0.2)
-				)
-
-		for m in range(int(len(meshes) / 3)):
-			n = coin.SoSeparator()
-
-			X, Y, Z = [N.asarray(a, dtype=float) for a in meshes[3 * m:3 * m + 3]]
+		for m, (X, Y, Z) in enumerate(meshes):
 			nr, nc = X.shape
 			# NaN mesh points mark holes: faces touching them are skipped.
 			valid = N.isfinite(X) & N.isfinite(Y) & N.isfinite(Z)
@@ -226,93 +218,56 @@ class Surface(HasFrame):
 			if not face_ok.any():
 				continue
 			X, Y, Z = N.where(valid, X, 0.), N.where(valid, Y, 0.), N.where(valid, Z, 0.)
+			nfaces = int(face_ok.sum())
 
-			pts = [(float(X.flat[k]), float(Y.flat[k]), float(Z.flat[k]))
-				   for k in range(X.size)]
-
+			n = coin.SoSeparator()
 			coor = coin.SoCoordinate3()
-			coor.point.setValues(0, len(pts), pts)
+			coor.point.setValues(0, X.size, N.c_[X.ravel(), Y.ravel(), Z.ravel()].tolist())
 			n.addChild(coor)
 
 			sh = coin.SoShapeHints()
 			sh.shapeType = coin.SoShapeHintsElement.UNKNOWN_SHAPE_TYPE
 			sh.vertexOrdering = coin.SoShapeHintsElement.COUNTERCLOCKWISE
 			sh.faceType = coin.SoShapeHintsElement.UNKNOWN_FACE_TYPE
-			sh.twoSidedLighting = True
 			n.addChild(sh)
 
-			def vid(i, j):
-				return i * nc + j
-
-			coord_index = []
-			for i in range(nr - 1):
-				for j in range(nc - 1):
-					if not face_ok[i * (nc - 1) + j]:
-						continue
-					coord_index.extend([
-						vid(i, j),
-						vid(i, j + 1),
-						vid(i + 1, j + 1),
-						vid(i + 1, j),
-						coin.SO_END_FACE_INDEX
-					])
-
-			nfaces = int(face_ok.sum())
+			# Quad faces (i, j), (i, j+1), (i+1, j+1), (i+1, j), each closed by an end index.
+			i, j = N.divmod(N.flatnonzero(face_ok), nc - 1)
+			quads = N.c_[i*nc + j, i*nc + j + 1, (i + 1)*nc + j + 1, (i + 1)*nc + j,
+				N.full(nfaces, coin.SO_END_FACE_INDEX)]
 
 			mat = coin.SoMaterial()
 			bind = coin.SoMaterialBinding()
+			for key, value in base.items():
+				setattr(mat, key, value)
+			bind.value = coin.SoMaterialBinding.OVERALL
 
-			if fluxmap:
+			per_face_rgb, per_face_alpha = None, None
+			if flux is not None:
+				face_flux = flux[m][face_ok]
 				norm = colors.Normalize(vmin=vmin, vmax=vmax)
-				M = cm.ScalarMappable(norm=norm, cmap=cm.viridis)
-				face_flux = N.asarray(flux[m]).ravel()[face_ok]
-				rgba = M.to_rgba(face_flux)
-
-				rgb = [tuple(map(float, c[:3])) for c in rgba]
-				mat.diffuseColor.setValues(0, nfaces, rgb)
-				#mat.ambientColor.setValues(0, nfaces, rgb)
-
+				per_face_rgb = cm.ScalarMappable(norm=norm, cmap=cm.viridis).to_rgba(face_flux)[:, :3]
 				if trans == True:
-					alpha = 1.0 - face_flux / N.amax(face_flux)
-					mat.transparency.setValues(0, nfaces, alpha)
-
-				bind.value = coin.SoMaterialBinding.PER_FACE
-
+					peak = N.amax(face_flux)
+					per_face_alpha = 1. - face_flux/peak if peak > 0. else N.zeros(nfaces)
 			if trans == 'quarter':
-				Xc, Yc, Zc = face_centers(X, Y, Z)
-				mask = (Xc >= 0.0)[face_ok]
+				Xc = .25*(X[:-1, :-1] + X[:-1, 1:] + X[1:, :-1] + X[1:, 1:]).ravel()[face_ok]
+				per_face_alpha = N.where(Xc >= 0., 1., base.get('transparency', 0.))
+				if per_face_rgb is None:
+					per_face_rgb = N.tile(base['diffuseColor'], (nfaces, 1))
 
-				transparency = N.where(mask, 1.0, 0.0).astype(float)
-				
-				if base_mat_kwargs and 'diffuseColor' in base_mat_kwargs:
-					base_rgb = tuple(base_mat_kwargs['diffuseColor'])
-				else:
-					base_rgb = (0.2, 0.2, 0.2)
-
-				colors_per_face = [base_rgb] * nfaces
-
-				mat.diffuseColor.setValues(0, nfaces, colors_per_face)
-				#mat.ambientColor.setValues(0, nfaces, colors_per_face)
-				#mat.specularColor.setValues(0, nfaces, black)
-				#mat.emissiveColor.setValues(0, nfaces, black)
-				mat.transparency.setValues(0, nfaces, transparency)
-
+			if per_face_rgb is not None:
+				mat.diffuseColor.setValues(0, nfaces, N.asarray(per_face_rgb, dtype=float).tolist())
+				if per_face_alpha is not None:
+					mat.transparency.setValues(0, nfaces, N.asarray(per_face_alpha, dtype=float).tolist())
 				bind.value = coin.SoMaterialBinding.PER_FACE
-
-			else:
-				if base_mat_kwargs:
-					for key, value in base_mat_kwargs.items():
-						setattr(mat, key, value)
-
-				bind.value = coin.SoMaterialBinding.OVERALL
 
 			n.addChild(mat)
 			n.addChild(bind)
-
 			ifs = coin.SoIndexedFaceSet()
-			ifs.coordIndex.setValues(0, len(coord_index), coord_index)
+			idx = quads.ravel().tolist()
+			ifs.coordIndex.setValues(0, len(idx), idx)
 			n.addChild(ifs)
-
 			n0.addChild(n)
 
 		return n0

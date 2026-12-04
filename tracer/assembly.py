@@ -150,11 +150,12 @@ class Assembly(HasFrame):
 			if hasattr(s.get_optics_manager(), 'reset'):
 				s.get_optics_manager().reset()
 
-	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, bounding_boxes):
+	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size=None):
 		"""
 		Coin3D scene graph of the assembly. With bounding_boxes, the axis-aligned
 		boxes of the BoundaryBox boundaries of every object in this assembly and its
 		sub-assemblies are drawn as black wireframes, in global coordinates.
+		Other arguments as in Surface.get_scene_graph().
 		"""
 		from pivy import coin
 		n0 = coin.SoSeparator()
@@ -163,10 +164,10 @@ class Assembly(HasFrame):
 		# Boxes are in global coordinates: drawn once, here, outside the
 		# assembly transforms, so the sub-assemblies do not draw them.
 		for asm in self._assemblies:
-			n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, False))
+			n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, False, infinite_size))
 
 		for obj in self._objects:
-			n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax))
+			n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
 		n0.addChild(n)
 
 		if bounding_boxes:

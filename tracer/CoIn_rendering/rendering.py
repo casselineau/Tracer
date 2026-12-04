@@ -1,209 +1,482 @@
-#SOGUI_BINDING="Quarter"
+"""
+Coin3D (pivy) rendering of Tracer scenes and traces.
 
-from pivy import coin
-from pivy.sogui import *
+	r = Renderer(engine)                 # engine traced with ray_tracer(..., tree=True)
+	r.show_rays(max_rays=100)            # interactive viewer: geometry and rays
 
-import numpy as N
-import sys
+	r = Renderer(engine, axes=False, background=(1., 1., 1.))
+	r.geom(infinite_size=2.)             # scene graph of the geometry
+	r.rays(color=(0., 0., 1.), fade=True)
+	r.set_camera(position=(3., -4., 2.), target=(0., 0., 0.))
+	image = r.screenshot('scene.png', size=(800, 600))
 
-class Renderer():
-	'''	__________________________________________________________________________________________________
-	Rendering:
+The GUI binding (pivy.sogui: SoQt...) is imported only when a window is needed, so scene
+graphs can be built without a display. ray_segments() needs no pivy at all.
 
-	Renders the scene. Offers the option to highlight specific rays according to the number of times they have been 	reflected. 
-	/!\ Information needs updating /!\
+Screenshots: Coin's SoOffscreenRenderer needs GLX pbuffers or pixmaps, which some systems lack
+(e.g. WSLg, where it crashes the process). The default 'window' method instead opens a viewer
+window to get an OpenGL context, renders the scene into it with a separate SoGLRenderAction,
+from a callback node, and reads the pixels back with glReadPixels.
 
 Reference:
-[1] The inventor Mentor, Josie Wernecke (https://webdocs.cs.ualberta.ca/~graphics/books/mentor.pdf)	__________________________________________________________________________________________________
+[1] The Inventor Mentor, Josie Wernecke (https://webdocs.cs.ualberta.ca/~graphics/books/mentor.pdf)
+"""
+import sys
 
+import numpy as N
+from pivy import coin
+
+__all__ = ['Renderer', 'ray_segments']
+
+def ray_segments(tree, max_rays=None, min_energy=0., escaping_len=.02):
+	"""
+	Line segments of the rays of a trace.
+
+	Each ray of each tree level gives one segment, from its vertex to the vertex of one of its
+	children (its next hit point), or of length escaping_len along its direction if it has no
+	children (it left the scene). A ray with several children (e.g. reflected and refracted
+	parts, which all start at its hit point) gives one segment. With periodic boundaries the
+	zero-energy child, which starts at the hit point, is preferred over the translated one.
+
+	Arguments:
+	tree - the RayTree of a trace (TracerEngine.tree).
+	max_rays - number of source rays drawn (random subset), with all their descendants.
+		None: all.
+	min_energy - rays with this energy or less are not drawn (their descendants may be).
+	escaping_len - length of the segments of rays that leave the scene.
+
+	Returns a dict of arrays, one entry per segment:
+	starts, ends - (n, 3) end points; energy - energy of the ray; level - tree level of the
+	ray (0: source); escaping - True for rays that leave the scene.
+	"""
+	nlev = tree.num_bunds()
+	out = dict(starts=[], ends=[], energy=[], level=[], escaping=[])
+	shown = None
+	for level in range(nlev):
+		bund = tree[level]
+		v, d, e = bund.get_vertices(), bund.get_directions(), bund.get_energy()
+		n = len(e)
+		if level == 0:
+			shown = N.zeros(n, dtype=bool)
+			if max_rays is None or max_rays >= n:
+				shown[:] = True
+			else:
+				shown[N.random.choice(n, int(max_rays), replace=False)] = True
+
+		child = N.full(n, -1)
+		if level < nlev - 1:
+			nxt = tree[level + 1]
+			par = N.asarray(nxt.get_parents(), dtype=int)
+			if len(par):
+				# Children sorted by parent, zero-energy ones first; keep the first per parent.
+				order = N.lexsort((nxt.get_energy() != 0., par))
+				uniq, first = N.unique(par[order], return_index=True)
+				child[uniq] = order[first]
+			ends = N.where(child >= 0, nxt.get_vertices()[:, N.maximum(child, 0)], v + escaping_len*d)
+			next_shown = shown[par] if len(par) else N.zeros(0, dtype=bool)
+		else:
+			ends = v + escaping_len*d
+			next_shown = None
+
+		draw = shown & (e > min_energy)
+		out['starts'].append(v[:, draw].T)
+		out['ends'].append(ends[:, draw].T)
+		out['energy'].append(e[draw])
+		out['level'].append(N.full(draw.sum(), level))
+		out['escaping'].append(child[draw] < 0)
+		shown = next_shown
+
+	if not nlev:
+		return dict(starts=N.zeros((0, 3)), ends=N.zeros((0, 3)), energy=N.zeros(0),
+			level=N.zeros(0, dtype=int), escaping=N.zeros(0, dtype=bool))
+	return {k: N.concatenate(a) for k, a in out.items()}
+
+def clip_segments(starts, ends, box):
+	"""
+	Clip segments to an axis-aligned box (Liang-Barsky).
+
+	Arguments:
+	starts, ends - (n, 3) segment end points.
+	box - ((xmin, ymin, zmin), (xmax, ymax, zmax)).
+
+	Returns the clipped starts and ends, and a boolean array of the segments kept (those
+	with a part inside the box); the clipped arrays only hold the kept segments.
+	"""
+	lo, hi = N.asarray(box, dtype=float)
+	delta = ends - starts
+	t0, t1 = N.zeros(len(starts)), N.ones(len(starts))
+	with N.errstate(divide='ignore', invalid='ignore'):
+		for k in range(3):
+			for p, q in ((-delta[:, k], starts[:, k] - lo[k]), (delta[:, k], hi[k] - starts[:, k])):
+				r = q/p
+				parallel = p == 0.
+				t0 = N.where(~parallel & (p < 0.), N.maximum(t0, r), t0)
+				t1 = N.where(~parallel & (p > 0.), N.minimum(t1, r), t1)
+				t1 = N.where(parallel & (q < 0.), -1., t1) # parallel and outside
+	keep = t0 <= t1
+	return starts[keep] + t0[keep, None]*delta[keep], starts[keep] + t1[keep, None]*delta[keep], keep
+
+def axes_node(length=1.):
+	"""x, y and z axes from the origin, in red, green and blue, with labels at their tips."""
+	sep = coin.SoSeparator()
+	lm = coin.SoLightModel()
+	lm.model = coin.SoLightModel.BASE_COLOR
+	sep.addChild(lm)
+	ds = coin.SoDrawStyle()
+	ds.lineWidth = 3
+	sep.addChild(ds)
+	for label, axis in (('x', (1., 0., 0.)), ('y', (0., 1., 0.)), ('z', (0., 0., 1.))):
+		tip = tuple(length*a for a in axis)
+		ax = coin.SoSeparator()
+		ma = coin.SoMaterial()
+		ma.diffuseColor = axis
+		ax.addChild(ma)
+		co = coin.SoCoordinate3()
+		co.point.setValues(0, 2, [(0., 0., 0.), tip])
+		ax.addChild(co)
+		ls = coin.SoLineSet()
+		ls.numVertices.setValues(0, 1, [2])
+		ax.addChild(ls)
+		tr = coin.SoTranslation()
+		tr.translation = tip
+		ax.addChild(tr)
+		txt = coin.SoText2()
+		txt.string = label
+		ax.addChild(txt)
+		sep.addChild(ax)
+	return sep
+
+# The GUI is initialised once per process.
+_gui = {}
+
+def _gui_window():
+	from pivy.sogui import SoGui
+	if 'window' not in _gui:
+		_gui['window'] = SoGui.init(sys.argv[0] if sys.argv and sys.argv[0] else 'Tracer')
+	return _gui['window']
+
+def _libgl():
+	import ctypes, ctypes.util
+	if sys.platform.startswith('win'):
+		gl = ctypes.WinDLL('opengl32')
+	elif sys.platform == 'darwin':
+		gl = ctypes.CDLL('/System/Library/Frameworks/OpenGL.framework/OpenGL')
+	else:
+		gl = ctypes.CDLL(ctypes.util.find_library('GL') or 'libGL.so.1')
+	gl.glClearColor.argtypes = [ctypes.c_float]*4
+	return gl
+
+class Renderer(object):
 	'''
-	def __init__(self, sim):
+	Renders a scene and its last trace with Coin3D, in an interactive viewer window or to
+	an image.
+
+	Arguments:
+	sim - the TracerEngine (its assembly, and its ray tree and minimum energy after a trace
+		with tree=True).
+	axes - draw the x, y, z axes at the origin.
+	axes_length - length of the axes, in scene units.
+	background - RGB background colour, components in [0, 1].
+
+	The scene graph is self.r: geom() and rays() add to it, in the order they are called.
+	'''
+	def __init__(self, sim, axes=True, axes_length=1., background=(.9, .9, .8)):
 		self.sim = sim
-
-		# Scene axis label
-		length = 1
+		self.background = tuple(background)
+		self.camera = None
 		self.r = coin.SoSeparator()
-		st = coin.SoDrawStyle()
-		st.lineWidth=3
-		self.r.addChild(st)
-		data = {'x':(1,0,0), 'y':(0,1,0), 'z':(0,0,1)}
-		tra = coin.SoTransparencyType()
+		if axes:
+			self.r.addChild(axes_node(axes_length))
 
-		#text_ref = coin.SoText2()
-		#self.r.addChild(text_ref)
-		#text_ref.string = 'Tracer rendering'
-
-		for k in data:
-
-			vx,vy,vz = data[k]
-			vec = (length*vx, length*vy, length*vz)		
-
-			s1 = coin.SoSeparator()
-			la = coin.SoLabel()
-			la.label = k
-			s1.addChild(la)
-			tr1 = coin.SoTranslation()
-			tr1.translation = vec
-			s1.addChild(tr1)
-			self.r.addChild(s1)		
-
-			s2 = coin.SoSeparator()
-			tr2 = coin.SoTransform()
-			tr2.translation.setValue(data[k])
-			s2.addChild(tr2)
-			matxt = coin.SoMaterial()
-			matxt.diffuseColor = data[k]
-			s2.addChild(matxt)
-			txaxis = coin.SoText2()	  
-			txaxis.string = k	   
-			s2.addChild(txaxis)
-			self.r.addChild(s2)
-
-			ma = coin.SoMaterial()
-			ma.diffuseColor = data[k]
-			self.r.addChild(ma)
-
-			co = coin.SoCoordinate3()
-			co.point.setValues(0,2,[(0,0,0),vec])
-			self.r.addChild(co)
-
-			ls = coin.SoLineSet()
-			ls.numVertices.setValues(0,1,[2])
-			self.r.addChild(ls)
-
-	def show(self):
-		win = SoGui.init(sys.argv[0])
-		viewer = SoGuiExaminerViewer(win)
-		bgcol = coin.SbColor(.9, .9, .8) # components in [0, 1]
-		viewer.setBackgroundColor(bgcol)
-		#viewer.quarterwidget.sorendermanager.setTransparencyType(coin.SoTransparencyType.DELAYED_BLEND)
-		viewer.setSceneGraph(self.r)
-		viewer.setTitle("Examiner Viewer")
-		viewer.show()
-		SoGui.mainLoop()
-
-	def geom(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, bounding_boxes=None, light_intensity=0.35):
+	def geom(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, bounding_boxes=None,
+			light_intensity=.35, infinite_size=None):
 		"""
-		Method to draw the geometry of the scene to a Coin3D scenegraph.
-		light_intensity - intensity of each of the six directional lights.
-		"""
+		Add the geometry of the scene to the scene graph.
 
+		Arguments:
+		resolution - mesh resolution (None: each geometry's default).
+		fluxmap - colour the receiving surfaces by the absorbed flux.
+		trans - transparency mode: False, True (fluxmap transparency) or 'quarter'.
+		vmin, vmax - fluxmap colour scale limits.
+		bounding_boxes - draw the boundary boxes of the objects.
+		light_intensity - intensity of each of the six directional lights along the axes.
+		infinite_size - side of the square patch drawn for infinite planes (None: not drawn).
+		See Surface.get_scene_graph() for details.
+		"""
+		sep = coin.SoSeparator()
 		# Six dimmed lights along the axes (plus the viewer's headlight): at full
 		# intensity they saturate every surface to white.
 		for d in ((0,0,1), (0,1,0), (1,0,0), (0,0,-1), (0,-1,0), (-1,0,0)):
 			li = coin.SoDirectionalLight()
 			li.direction = d
-			li.color = (1, 1, 1)
 			li.intensity = light_intensity
-			self.r.addChild(li)
+			sep.addChild(li)
+		sep.addChild(self.sim._asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size))
+		self.r.addChild(sep)
+		return sep
 
-		self.r.addChild(self.sim._asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, bounding_boxes))
-
-	def show_geom(self, resolution=None, fluxmap=False, trans=False, vmin=None, vmax=None, bounding_boxes=None):
-		self.geom(resolution, fluxmap, trans, vmin, vmax, bounding_boxes)
-		self.show()
-
-	def rays(self, escaping_len=.02, max_rays=None, resolution=None):
+	def rays(self, escaping_len=.02, max_rays=None, resolution=None, color='level', line_width=1., fade=False,
+			clip=None):
 		"""
-		Method to draw the rays to a Coin3D scenegraph. Needs to be called after a raytrace has been performed.
-		"""
+		Add the rays of the last trace to the scene graph. Needs a trace with tree=True.
 
+		Arguments:
+		escaping_len - length drawn for rays that leave the scene.
+		max_rays - number of source rays drawn (random subset), with their descendants.
+		resolution - unused, kept for compatibility.
+		color - 'level': red, darker at each tree level; an RGB tuple: one colour; or a
+			function f(starts, ends, energy, level) of the segments' arrays (see
+			ray_segments()) returning (n, 3) RGB colours.
+		line_width - line width in pixels.
+		fade - if True, colours fade towards the background as the ray energy drops,
+			relative to the highest source ray energy.
+		clip - None, or a box ((xmin, ymin, zmin), (xmax, ymax, zmax)) the segments are
+			clipped to.
+		"""
 		tree = self.sim.tree
-		no = coin.SoSeparator()
-		
-		# loop through the reflection sequences?
-		pos = [] # 2D level text position
+		seg = ray_segments(tree, max_rays, getattr(self.sim, 'minener', 0.), escaping_len)
+		starts, ends, energy, level = seg['starts'], seg['ends'], seg['energy'], seg['level']
+		if clip is not None:
+			starts, ends, keep = clip_segments(starts, ends, clip)
+			energy, level = energy[keep], level[keep]
+		sep = coin.SoSeparator()
+		if not len(starts):
+			self.r.addChild(sep)
+			return sep
 
-		lentree = tree.num_bunds()
+		if isinstance(color, str):
+			if color != 'level':
+				raise ValueError("color must be 'level', an RGB tuple or a function, not %r" % color)
+			nlev = max(tree.num_bunds(), 1)
+			rgb = N.c_[1. - .8*level/nlev, N.zeros(len(level)), N.zeros(len(level))]
+		elif callable(color):
+			rgb = N.asarray(color(starts, ends, energy, level), dtype=float)
+		else:
+			rgb = N.tile(N.asarray(color, dtype=float), (len(starts), 1))
+		if fade:
+			e0 = N.amax(tree[0].get_energy()) if tree.num_bunds() else 1.
+			f = (.2 + .8*N.clip(energy/e0, 0., 1.))[:, None]
+			rgb = f*rgb + (1. - f)*N.asarray(self.background)
+			# Strongest rays last, on top.
+			order = N.argsort(energy, kind='stable')
+			starts, ends, rgb = starts[order], ends[order], rgb[order]
 
-		for level in range(lentree):
-			co = [] # line segments of this level
+		lm = coin.SoLightModel()
+		lm.model = coin.SoLightModel.BASE_COLOR # lines are not lit
+		sep.addChild(lm)
+		ds = coin.SoDrawStyle()
+		ds.style = coin.SoDrawStyle.LINES
+		ds.lineWidth = line_width
+		sep.addChild(ds)
+		mat = coin.SoMaterial()
+		mat.diffuseColor.setValues(0, len(rgb), rgb.tolist())
+		sep.addChild(mat)
+		bind = coin.SoMaterialBinding()
+		bind.value = coin.SoMaterialBinding.PER_PART
+		sep.addChild(bind)
+		co = coin.SoCoordinate3()
+		pts = N.stack((starts, ends), axis=1).reshape(-1, 3)
+		co.point.setValues(0, len(pts), pts.tolist())
+		sep.addChild(co)
+		ls = coin.SoLineSet()
+		ls.numVertices.setValues(0, len(starts), [2]*len(starts))
+		sep.addChild(ls)
+		self.r.addChild(sep)
+		return sep
 
-			start_rays = tree[level]
-			sv = start_rays.get_vertices()
-			sd = start_rays.get_directions()
-			se = start_rays.get_energy()
-			if max_rays is None:
-				max_rays = len(se)
+	def set_camera(self, position, target, up=(0., 0., 1.), height_angle=None, orthographic=False, height=None):
+		"""
+		Set the camera used by show() and screenshot(). Without it, the whole scene is viewed.
+
+		Arguments:
+		position, target - camera position and the point it looks at.
+		up - direction shown upwards.
+		height_angle - vertical field of view in radians (perspective camera).
+		orthographic - use an orthographic camera.
+		height - height of the view volume in scene units (orthographic camera).
+		"""
+		cam = coin.SoOrthographicCamera() if orthographic else coin.SoPerspectiveCamera()
+		cam.position = coin.SbVec3f(*map(float, position))
+		cam.pointAt(coin.SbVec3f(*map(float, target)), coin.SbVec3f(*map(float, up)))
+		dist = float(N.linalg.norm(N.subtract(position, target)))
+		cam.nearDistance, cam.farDistance = dist/100., dist*10.
+		if orthographic and height is not None:
+			cam.height = height
+		if not orthographic and height_angle is not None:
+			cam.heightAngle = height_angle
+		self.camera = cam
+		return cam
+
+	def _view_root(self, viewport, headlight=True):
+		"""Scene graph with camera and headlight, for an action applied outside a viewer."""
+		root = coin.SoSeparator()
+		cam = self.camera
+		if cam is None:
+			cam = coin.SoPerspectiveCamera()
+			cam.viewAll(self.r, viewport)
+		root.addChild(cam)
+		if headlight:
+			li = coin.SoDirectionalLight()
+			li.direction = cam.orientation.getValue().multVec(coin.SbVec3f(0., 0., -1.))
+			root.addChild(li)
+		root.addChild(self.r)
+		return root
+
+	def show(self, title='Tracer', size=None):
+		"""Open the scene graph in an interactive examiner viewer (blocks until it is closed)."""
+		from pivy.sogui import SoGui, SoGuiExaminerViewer
+		win = _gui_window()
+		viewer = SoGuiExaminerViewer(win)
+		viewer.setBackgroundColor(coin.SbColor(*self.background))
+		root = coin.SoSeparator()
+		if self.camera is not None:
+			root.addChild(self.camera) # the viewer uses the first camera of the graph
+		root.addChild(self.r)
+		viewer.setSceneGraph(root)
+		viewer.setTitle(title)
+		if size is not None:
+			viewer.setSize(coin.SbVec2s(*map(int, size)))
+		viewer.show()
+		SoGui.show(win)
+		SoGui.mainLoop()
+
+	def screenshot(self, filename=None, size=(800, 600), supersampling=2, method='window', headlight=True,
+			timeout=20.):
+		"""
+		Render the scene graph to an image.
+
+		Arguments:
+		filename - if given, the image is saved there (format from the extension).
+		size - (width, height) of the image in pixels.
+		supersampling - the scene is rendered this many times larger in each direction and
+			averaged down, for antialiasing. Line widths are scaled accordingly.
+		method - 'window': render in a viewer window and read the pixels back (needs a
+			display, works where GLX offscreen contexts do not); 'offscreen': Coin's
+			SoOffscreenRenderer (no window, needs GLX pbuffers or pixmaps).
+		headlight - add a light shining along the view direction.
+		timeout - seconds to wait for the window to reach its size ('window' method).
+
+		Returns the image as a (height, width, 3) array of uint8.
+		"""
+		ss = max(int(supersampling), 1)
+		w, h = int(size[0])*ss, int(size[1])*ss
+		vp = coin.SbViewportRegion(w, h)
+		root = self._view_root(vp, headlight)
+
+		# Scale the line widths for supersampling, restored afterwards.
+		search = coin.SoSearchAction()
+		search.setType(coin.SoDrawStyle.getClassTypeId())
+		search.setInterest(coin.SoSearchAction.ALL)
+		search.apply(self.r)
+		styles = [search.getPaths()[k].getTail() for k in range(search.getPaths().getLength())]
+		widths = [s.lineWidth.getValue() for s in styles]
+		for s, lw in zip(styles, widths):
+			s.lineWidth = max(lw, 1.)*ss
+		try:
+			if method == 'window':
+				img = self._capture_window(root, w, h, timeout)
+			elif method == 'offscreen':
+				img = self._capture_offscreen(root, vp, w, h)
 			else:
-				max_rays = N.amin([max_rays, len(se)])
+				raise ValueError("method must be 'window' or 'offscreen', not %r" % method)
+		finally:
+			for s, lw in zip(styles, widths):
+				s.lineWidth = lw
 
-			if tree.num_bunds() == 1:
-				parents = []
-				shown = N.arange(max_rays)
-			elif level == tree.num_bunds() - 1:
-				parents = []
-				shown = N.nonzero(parents_of_shown)[0]
+		if ss > 1:
+			img = img.reshape(h//ss, ss, w//ss, ss, 3).mean(axis=(1, 3)).round().astype(N.uint8)
+		if filename is not None:
+			import matplotlib.image
+			matplotlib.image.imsave(filename, img)
+		return img
+
+	def _render_action(self, vp):
+		ra = coin.SoGLRenderAction(vp)
+		ra.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
+		ra.setSmoothing(True)
+		return ra
+
+	def _capture_offscreen(self, root, vp, w, h):
+		off = coin.SoOffscreenRenderer(self._render_action(vp))
+		off.setViewportRegion(vp)
+		off.setComponents(coin.SoOffscreenRenderer.RGB)
+		off.setBackgroundColor(coin.SbColor(*self.background))
+		if not off.render(root):
+			raise RuntimeError('SoOffscreenRenderer failed; try method="window".')
+		buf = N.frombuffer(bytes(off.getBuffer()), dtype=N.uint8)
+		return buf[:w*h*3].reshape(h, w, 3)[::-1].copy()
+
+	def _capture_window(self, root, w, h, timeout):
+		import ctypes
+		from pivy.sogui import SoGui, SoGuiExaminerViewer
+		GL_VIEWPORT, GL_SCISSOR_TEST, GL_RGB, GL_UNSIGNED_BYTE, GL_PACK_ALIGNMENT = 0x0BA2, 0x0C11, 0x1907, 0x1401, 0x0D05
+		GL_COLOR_DEPTH = 0x4000 | 0x0100
+		gl = _libgl()
+		win = _gui_window()
+		if 'viewer' not in _gui:
+			_gui['viewer'] = SoGuiExaminerViewer(win)
+			_gui['viewer'].setDecoration(False)
+		viewer = _gui['viewer']
+		state = dict(armed=False, image=None, tries=0)
+		action = self._render_action(coin.SbViewportRegion(w, h))
+
+		def draw(userdata, act):
+			# Runs while the viewer's OpenGL context is current. The viewer's own scene is
+			# only this callback: the real scene is rendered here by a separate action.
+			if not act.isOfType(coin.SoGLRenderAction.getClassTypeId()) or not state['armed'] or state['image'] is not None:
+				return
+			vpix = (ctypes.c_int*4)()
+			gl.glGetIntegerv(GL_VIEWPORT, vpix)
+			if vpix[2] < w or vpix[3] < h:
+				return # window not at its size yet
+			gl.glDisable(GL_SCISSOR_TEST)
+			gl.glClearColor(*(list(self.background) + [1.]))
+			gl.glClear(GL_COLOR_DEPTH)
+			action.apply(root)
+			buf = (ctypes.c_ubyte*(w*h*3))()
+			gl.glPixelStorei(GL_PACK_ALIGNMENT, 1)
+			gl.glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, buf)
+			state['image'] = N.frombuffer(buf, N.uint8).reshape(h, w, 3)[::-1].copy()
+
+		def poll(userdata, sensor):
+			state['armed'] = True
+			viewer.render()
+			state['tries'] += 1
+			if state['image'] is not None or state['tries']*.2 > timeout:
+				SoGui.exitMainLoop()
 			else:
-				end_rays = tree[level + 1]
-				ev = end_rays.get_vertices()
-				ee = end_rays.get_energy()
-				parents = end_rays.get_parents()
-				if level==0:
-					shown = N.random.choice(len(se), size=max_rays, replace=False)
-					parents_of_shown = N.isin(parents, shown)
-				else:
-					shown = N.nonzero(parents_of_shown)[0]
-					parents_of_shown = N.isin(parents, shown)
+				state['sensor'] = coin.SoAlarmSensor(poll, None)
+				state['sensor'].setTimeFromNow(coin.SbTime(.2))
+				state['sensor'].schedule()
 
-			# loop through individual rays in the selection
-			for ray in shown:
-				if se[ray] <= self.sim.minener:
-					# ignore rays with starting energy smaller than energy cutoff
-					continue
+		graph = coin.SoSeparator()
+		cb = coin.SoCallback()
+		cb.setCallback(draw)
+		graph.addChild(cb)
+		viewer.setSceneGraph(graph)
+		viewer.setSize(coin.SbVec2s(w, h))
+		viewer.show()
+		SoGui.show(win)
+		# Wait before the first capture: the window's buffers are resized after its first paints.
+		state['sensor'] = coin.SoAlarmSensor(poll, None)
+		state['sensor'].setTimeFromNow(coin.SbTime(.5))
+		state['sensor'].schedule()
+		SoGui.mainLoop()
+		SoGui.hide(win)
+		viewer.setSceneGraph(coin.SoSeparator())
+		if state['image'] is None:
+			raise RuntimeError('No image captured within %g s: the window may not fit %i x %i pixels on '
+				'the screen (reduce size or supersampling).' % (timeout, w, h))
+		return state['image']
 
-				if ray in parents:
-					# Has a hit on another surface
-					first_childs = N.nonzero(ray == parents)[0]
-					c1 = sv[:,ray]
-					# A ray can have several children (e.g. reflected and refracted parts),
-					# which all start at its hit point. With a periodic boundary, the
-					# child starting at the hit point is the cancelled, zero-energy one.
-					zero = first_childs[ee[first_childs] == 0.]
-					cs = zero[0] if len(zero) else first_childs[0]
-					c2 = ev[:,cs]
-					co += [(c1[0], c1[1], c1[2]), (c2[0], c2[1], c2[2])]
-
-				else:
-					l = escaping_len
-					# Escaping ray.
-					c1 = sv[:,ray]
-					c2 = sv[:,ray] + sd[:,ray]*l
-					co += [(c1[0],c1[1],c1[2]), (c2[0],c2[1],c2[2])]
-
-
-			color = (1.-0.8*float(level)/lentree, 0., 0.) # red, darker at each level ([0, 1] components)
-			
-			no1 = coin.SoSeparator()
-
-			ma1 = coin.SoMaterial()
-			ma1.diffuseColor = coin.SbColor(color)
-			no1.addChild(ma1)
-
-			ds = coin.SoDrawStyle()
-			ds.style = ds.LINES
-			ds.lineWidth = 1
-			no1.addChild(ds)
-
-			if not co:
-				continue
-			co = [tuple(map(float, c)) for c in co]
-			coor = coin.SoCoordinate3()
-			coor.point.setValues(0, len(co), co)
-			no1.addChild(coor)
-
-			ls = coin.SoLineSet()
-			ind = [2] * int(len(co)/2)
-			ls.numVertices.setValues(0, len(ind), ind)
-			no1.addChild(ls)
-
-			no.addChild(no1)
-
-		self.r.addChild(no)
-
-	def show_rays(self, escaping_len=.02, max_rays=None, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, bounding_boxes=None, only_rays=False):
-		self.rays(escaping_len, max_rays, resolution)
-		if not only_rays:
-			self.geom(resolution, fluxmap, trans, vmin, vmax, bounding_boxes)
+	def show_geom(self, resolution=None, fluxmap=False, trans=False, vmin=None, vmax=None, bounding_boxes=None,
+			infinite_size=None):
+		self.geom(resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size=infinite_size)
 		self.show()
 
+	def show_rays(self, escaping_len=.02, max_rays=None, resolution=None, fluxmap=None, trans=False, vmin=None,
+			vmax=None, bounding_boxes=None, only_rays=False, infinite_size=None):
+		self.rays(escaping_len, max_rays)
+		if not only_rays:
+			self.geom(resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size=infinite_size)
+		self.show()
