@@ -151,11 +151,10 @@ class CookTorranceBRDF(object):
 		poly = hit.polychromatic and self.spectral
 		lambdas = None if not self.spectral else (hit.grid[:,None] if poly else hit.wavelengths())
 
-		# Lobe selection: probability of the Lambertian lobe ~ R_lam/(R_lam + F(theta_i)).
+		# Lobe selection: probability of the Lambertian lobe ~ R_lam/(R_lam + F(theta_i)), F at the middle of
+		# the grid for polychromatic rays (any positive probability is unbiased, this one balances the weights).
 		if self.R_lam > 0.:
-			F_est = self.fresnel(cos_i, lambdas)
-			if N.ndim(F_est) == 2:
-				F_est = N.mean(F_est, axis=0)
+			F_est = self.fresnel(cos_i, hit.grid[len(hit.grid)//2] if poly else lambdas)
 			p_d = self.R_lam/(self.R_lam + F_est)
 		else:
 			p_d = N.zeros(nr)
