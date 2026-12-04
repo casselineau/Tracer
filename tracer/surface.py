@@ -186,7 +186,7 @@ class Surface(HasFrame):
 			elif 'Refractive' in o.__class__.__name__:
 				base_mat_kwargs = dict(
 					diffuseColor=(.8, .8, 1.0),
-					transparency=1.
+					transparency=.7 # see-through, but visible
 				)
 				fluxmap = False
 

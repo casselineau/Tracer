@@ -74,7 +74,7 @@ Reference:
 	def show(self):
 		win = SoGui.init(sys.argv[0])
 		viewer = SoGuiExaminerViewer(win)
-		bgcol = coin.SbColor(.9*255,.9*255,.8*255)
+		bgcol = coin.SbColor(.9, .9, .8) # components in [0, 1]
 		viewer.setBackgroundColor(bgcol)
 		#viewer.quarterwidget.sorendermanager.setTransparencyType(coin.SoTransparencyType.DELAYED_BLEND)
 		viewer.setSceneGraph(self.r)
@@ -82,40 +82,20 @@ Reference:
 		viewer.show()
 		SoGui.mainLoop()
 
-	def geom(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, bounding_boxes=None):
+	def geom(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, bounding_boxes=None, light_intensity=0.35):
 		"""
 		Method to draw the geometry of the scene to a Coin3D scenegraph.
+		light_intensity - intensity of each of the six directional lights.
 		"""
 
-		ls1 = coin.SoDirectionalLight()
-		self.r.addChild(ls1)
-		ls1.direction = (0,0,1)
-		ls1.color=(1,1,1)
-
-		ls2 = coin.SoDirectionalLight()
-		self.r.addChild(ls2)
-		ls2.direction = (0,1,0)
-		ls2.color=(1,1,1)
-
-		ls3 = coin.SoDirectionalLight()
-		self.r.addChild(ls3)
-		ls3.direction = (1,0,0)
-		ls3.color=(1,1,1)
-
-		ls4 = coin.SoDirectionalLight()
-		self.r.addChild(ls4)
-		ls4.direction = (0,0,-1)
-		ls4.color=(1,1,1)
-
-		ls5 = coin.SoDirectionalLight()
-		self.r.addChild(ls5)
-		ls5.direction = (0,-1,0)
-		ls5.color=(1,1,1)
-
-		ls6 = coin.SoDirectionalLight()
-		self.r.addChild(ls6)
-		ls6.direction = (-1,0,0)
-		ls6.color=(1,1,1)
+		# Six dimmed lights along the axes (plus the viewer's headlight): at full
+		# intensity they saturate every surface to white.
+		for d in ((0,0,1), (0,1,0), (1,0,0), (0,0,-1), (0,-1,0), (-1,0,0)):
+			li = coin.SoDirectionalLight()
+			li.direction = d
+			li.color = (1, 1, 1)
+			li.intensity = light_intensity
+			self.r.addChild(li)
 
 		self.r.addChild(self.sim._asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, bounding_boxes))
 
@@ -132,12 +112,12 @@ Reference:
 		no = coin.SoSeparator()
 		
 		# loop through the reflection sequences?
-		co = [] # regular lines
 		pos = [] # 2D level text position
 
 		lentree = tree.num_bunds()
 
 		for level in range(lentree):
+			co = [] # line segments of this level
 
 			start_rays = tree[level]
 			sv = start_rays.get_vertices()
@@ -176,10 +156,11 @@ Reference:
 					# Has a hit on another surface
 					first_childs = N.nonzero(ray == parents)[0]
 					c1 = sv[:,ray]
-					if len(first_childs) > 1:
-						cs = int(first_childs[ee[first_childs]==0.]) # the end of the ray is teh atsrt ofthe cancelled ray because of teh periodic BC. This ray has 0 energy.
-					else:
-						cs = first_childs[0]
+					# A ray can have several children (e.g. reflected and refracted parts),
+					# which all start at its hit point. With a periodic boundary, the
+					# child starting at the hit point is the cancelled, zero-energy one.
+					zero = first_childs[ee[first_childs] == 0.]
+					cs = zero[0] if len(zero) else first_childs[0]
 					c2 = ev[:,cs]
 					co += [(c1[0], c1[1], c1[2]), (c2[0], c2[1], c2[2])]
 
@@ -191,7 +172,7 @@ Reference:
 					co += [(c1[0],c1[1],c1[2]), (c2[0],c2[1],c2[2])]
 
 
-			color=(int((1.-float(level)/lentree)*255),0,0)
+			color = (1.-0.8*float(level)/lentree, 0., 0.) # red, darker at each level ([0, 1] components)
 			
 			no1 = coin.SoSeparator()
 
@@ -204,6 +185,9 @@ Reference:
 			ds.lineWidth = 1
 			no1.addChild(ds)
 
+			if not co:
+				continue
+			co = [tuple(map(float, c)) for c in co]
 			coor = coin.SoCoordinate3()
 			coor.point.setValues(0, len(co), co)
 			no1.addChild(coor)
