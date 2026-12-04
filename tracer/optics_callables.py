@@ -113,42 +113,118 @@ class Transparent(object):
 		return outg
 
 
-class Reflective(object):
+class AngularVariation(object):
+	"""
+	Mixin for reflectors whose absorptance or reflectance varies with the incidence
+	angle theta (angle between the incident ray and the surface normal).
+
+	Arguments (keywords of the reflectors using it):
+	absorptivity - the absorptance at normal incidence, or at all angles if ang_var is None.
+	ang_var - None (no angular variation), 'absorptance' or 'reflectance': the property that
+		varies with the incidence angle.
+	IAM - (a_r, c) or a_r alone (c=1): Martin and Ruiz incidence angle modifier
+		IAM(theta) = (1 - exp(-cos(theta)**c/a_r))/(1 - exp(-1/a_r)), applied to the property:
+		- 'absorptance': absorptance = absorptivity*IAM(theta) (Martin and Ruiz model),
+			reflected fraction 1 - absorptivity*IAM(theta).
+		- 'reflectance': reflectance = (1 - absorptivity)*IAM(theta) (tapering reflectance).
+	thetas, values - piecewise linear table of the property (values) against the incidence
+		angle (thetas, radians between 0 and pi/2, increasing), used instead of IAM. The
+		absorptivity argument is not used with a table.
+	"""
+	ang_vars = (None, 'absorptance', 'reflectance')
+
+	def _set_angular_variation(self, absorptivity, ang_var=None, IAM=None, thetas=None, values=None):
+		if ang_var not in self.ang_vars:
+			raise ValueError("ang_var must be None, 'absorptance' or 'reflectance', got %r" % (ang_var,))
+		if ang_var is None and (IAM is not None or values is not None):
+			raise ValueError("IAM or values given without ang_var: set ang_var to 'absorptance' or 'reflectance'")
+		if ang_var is not None:
+			if (IAM is None) == (values is None):
+				raise ValueError("ang_var needs either IAM=(a_r, c) or a table (thetas and values), not both")
+			if values is not None:
+				if thetas is None or N.shape(thetas) != N.shape(values):
+					raise ValueError("A table needs thetas and values of the same length")
+				if absorptivity:
+					raise ValueError("absorptivity is not used with a table: give the %s in values" % ang_var)
+		if IAM is not None:
+			IAM = tuple(N.atleast_1d(IAM))
+			if len(IAM) == 1:
+				IAM = (IAM[0], 1.)
+		self._abs = absorptivity
+		self._ang_var = ang_var
+		self._IAM = IAM
+		self._thetas = None if thetas is None else N.asarray(thetas, dtype=float)
+		self._values = None if values is None else N.asarray(values, dtype=float)
+
+	def reflected_fraction(self, directions, normals):
+		"""
+		Fraction of the incident energy reflected by each ray (a scalar if there is no
+		angular variation).
+
+		Arguments:
+		directions, normals - 3 by n incident directions and surface normals.
+		"""
+		if self._ang_var is None:
+			return 1. - self._abs
+		cos_theta = N.abs(N.sum(directions*normals, axis=0))
+		if self._IAM is not None:
+			a_r, c = self._IAM
+			modifier = (1. - N.exp(-cos_theta**c/a_r))/(1. - N.exp(-1./a_r))
+			if self._ang_var == 'absorptance':
+				return 1. - self._abs*modifier
+			return (1. - self._abs)*modifier
+		value = N.interp(N.arccos(N.clip(cos_theta, 0., 1.)), self._thetas, self._values)
+		if self._ang_var == 'absorptance':
+			return 1. - value
+		return value
+
+	def _scale_spectra(self, outg, fraction):
+		if outg.has_property('spectra'):
+			outg._spectra *= fraction
+
+class Reflective(AngularVariation):
 	"""
 	Generates a function that represents the optics of an opaque, absorptive
 	surface with specular reflections.
-	
+
 	Arguments:
 	absorptivity - the amount of energy absorbed before reflection.
-	
+	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
+		reflectance, see AngularVariation.
+
 	Returns:
 	a function with the signature required by Surface.
 	"""
-	def __init__(self, absorptivity):
-		self._abs = absorptivity
-	
+	def __init__(self, absorptivity=0., ang_var=None, IAM=None, thetas=None, values=None):
+		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
+
 	def __call__(self, geometry, rays, selector):
+		directions = rays.get_directions(selector=selector)
+		normals = geometry.get_normals()
+		fraction = self.reflected_fraction(directions, normals)
 		outg = rays.inherit(selector,
 			vertices=geometry.get_intersection_points_global(),
-			direction=optics.reflections(rays.get_directions(selector=selector), geometry.get_normals()),
-			energy=rays.get_energy(selector)*(1. - self._abs),
+			direction=optics.reflections(directions, normals),
+			energy=rays.get_energy(selector)*fraction,
 			parents=selector)
-	
-		if outg.has_property('spectra'):
-			outg._spectra *= (1.-self._abs)
-
+		self._scale_spectra(outg, fraction)
 		return outg
 
 
-class Lambertian(object):
+class Lambertian(AngularVariation):
 	"""
 	Represents the optics of an ideal diffuse (lambertian) surface, i.e. one
 	that reflects rays in a random direction (uniform distribution of
 	directions in 3D, see tracer.sources.pillbox_sunshape_directions)
-	"""
 
-	def __init__(self, absorptivity=0., ang_range=N.pi/2.):
-		self._abs = absorptivity
+	Arguments:
+	absorptivity - the amount of energy absorbed before reflection.
+	ang_range - maximum angle of the reflected rays to the normal.
+	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
+		reflectance, see AngularVariation.
+	"""
+	def __init__(self, absorptivity=0., ang_range=N.pi/2., ang_var=None, IAM=None, thetas=None, values=None):
+		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
 		self._ang_range = ang_range
 
 	def __call__(self, geometry, rays, selector):
@@ -162,17 +238,14 @@ class Lambertian(object):
 		"""
 		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=self._ang_range)
 		normals = geometry.get_normals()
+		fraction = self.reflected_fraction(rays.get_directions(selector), normals)
 		directs = N.sum(rotation_to_z(normals.T) * directs.T[:, None, :], axis=2).T
-
 		outg = rays.inherit(selector,
 							vertices=geometry.get_intersection_points_global(),
-							energy=rays.get_energy(selector) * (1. - self._abs),
+							energy=rays.get_energy(selector)*fraction,
 							direction=directs,
 							parents=selector)
-
-		if outg.has_property('spectra'):
-			outg._spectra *= (1. - self._abs)
-
+		self._scale_spectra(outg, fraction)
 		return outg
 
 class Reflective_spectral(object):
@@ -211,20 +284,23 @@ class OneSidedReflective(Reflective):
 		outg.set_energy(energy)
 		return outg
 
-class RealReflective(object):
+class RealReflective(AngularVariation):
 	'''
 	Generates a function that represents the optics of an opaque absorptive surface with specular reflections and realistic surface slope error. The surface slope error is considered equal in both x and y directions. The consequent distribution of standard deviation is described by a radial bivariate normal distribution law.
 
 	Arguments:
 	absorptivity - the amount of energy absorbed before reflection
 	sigma - Standard deviation of the reflected ray in the local x and y directions.
+	bi_var - if True, independent normal slope errors on the local x and y axes, otherwise
+		a normally distributed tilt angle in a uniformly distributed direction.
+	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
+		reflectance, evaluated on the ideal normals, see AngularVariation.
 
 	Returns:
 	Reflective - a function with the signature required by surface
 	'''
-
-	def __init__(self, absorptivity, sigma, bi_var=False):
-		self._abs = absorptivity
+	def __init__(self, absorptivity, sigma, bi_var=False, ang_var=None, IAM=None, thetas=None, values=None):
+		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
 		self._sig = sigma
 		self.bi_var = bi_var
 
@@ -233,14 +309,13 @@ class RealReflective(object):
 
 		if self._sig > 0.:
 			if self.bi_var == True:
-				# Creates projection of error_normal on the surface (sin can be avoided because of very small angles).
+				# Creates projection of error_normal on the surface (x can be horizontal or vertical)
 				tanx = N.tan(N.random.normal(scale=self._sig, size=N.shape(ideal_normals[1])))
 				tany = N.tan(N.random.normal(scale=self._sig, size=N.shape(ideal_normals[1])))
-
+				# Determine the z coordinate of the normal error
 				normal_errors_z = (1. / (1. + tanx ** 2. + tany ** 2.)) ** 0.5
 				normal_errors_x = tanx * normal_errors_z
 				normal_errors_y = tany * normal_errors_z
-
 			else:
 				th = N.random.normal(scale=self._sig, size=N.shape(ideal_normals[1]))
 				phi = N.random.uniform(low=0., high=2. * N.pi, size=N.shape(ideal_normals[1]))
@@ -255,113 +330,63 @@ class RealReflective(object):
 			real_normals = real_normals / N.sqrt(N.sum(real_normals ** 2, axis=0))
 		else:
 			real_normals = ideal_normals
-		# Call reflective optics with the new set of normals to get reflections affected by
-		# shape error.
+
+		directions = rays.get_directions(selector)
+		fraction = self.reflected_fraction(directions, ideal_normals)
+		# Creates outgoing bundle
 		outg = rays.inherit(selector,
 							vertices=geometry.get_intersection_points_global(),
-							direction=optics.reflections(rays.get_directions(selector), real_normals),
-							energy=rays.get_energy(selector) * (1 - self._abs),
+							direction=optics.reflections(directions, real_normals),
+							energy=rays.get_energy(selector)*fraction,
 							parents=selector)
-
-		if outg.has_property('spectra'):
-			outg._spectra *= (1. - self._abs)
-
+		self._scale_spectra(outg, fraction)
 		return outg
 
-class IAM(object):
-	def __init__(self, a_r, c=1):
-		self.a_r = a_r
-		self.c = c
-		
-	def reflectance(self, cos_theta_AOI):
-		return (1.-self._abs)*(1. -N.exp(-cos_theta_AOI**self.c/self.a_r))/(1.-N.exp(-1./self.a_r))
 
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions * normals, axis=0) * normals
-		cos_theta_AOI = N.sqrt(N.sum(vertical ** 2, axis=0))
-		return rays.get_energy(selector)*self.reflectance(cos_theta_AOI)
 
-class Reflective_IAM(Reflective, IAM):
+
+class Reflective_IAM(Reflective):
 	'''
-	Generates a function that performs specular reflections from an opaque absorptive surface modified by the Incidence Angle Modifier from: Martin and Ruiz: https://pvpmc.sandia.gov/modeling-steps/1-weather-design-inputs/shading-soiling-and-reflection-losses/incident-angle-reflection-losses/martin-and-ruiz-model/. 
+	Specular reflections from an opaque absorptive surface whose absorptance follows the
+	Incidence Angle Modifier from Martin and Ruiz: https://pvpmc.sandia.gov/modeling-steps/1-weather-design-inputs/shading-soiling-and-reflection-losses/incident-angle-reflection-losses/martin-and-ruiz-model/.
+	Same as Reflective(absorptivity, ang_var='absorptance', IAM=(a_r, c)).
 	'''
 	def __init__(self, absorptivity, a_r, c=1):
-		self._abs = absorptivity
-		self.a_r = a_r
-		Reflective.__init__(self, absorptivity=0.)
-		IAM.__init__(self, a_r, c)
-	
-	def __call__(self, geometry, rays, selector):
-		outg = Reflective.__call__(self, geometry, rays, selector)
-		reflected = IAM.__call__(self , geometry, rays, selector)
-		outg.set_energy(reflected)
-		'''if outg.has_property('spectra'):
-			outg._spectra *= dir_ref'''
+		Reflective.__init__(self, absorptivity, ang_var='absorptance', IAM=(a_r, c))
 
-		return outg
-
-class Lambertian_IAM(Lambertian, IAM):
+class Lambertian_IAM(Lambertian):
 	'''
-	Generates a function that performs diffuse reflections from an opaque absorptive surface modified by the Incidence Angle Modifier from: Martin and Ruiz: https://pvpmc.sandia.gov/modeling-steps/1-weather-design-inputs/shading-soiling-and-reflection-losses/incident-angle-reflection-losses/martin-and-ruiz-model/. 
+	Diffuse reflections from an opaque absorptive surface whose absorptance follows the
+	Incidence Angle Modifier from Martin and Ruiz (see Reflective_IAM).
+	Same as Lambertian(absorptivity, ang_var='absorptance', IAM=(a_r, c)).
 	'''
 	def __init__(self, absorptivity, a_r, c=1):
-		Lambertian.__init__(self, absorptivity)
-		IAM.__init__(self, a_r, c)
-	
-	def __call__(self, geometry, rays, selector):
-		outg = Lambertian.__call__(self, geometry, rays, selector)
-		reflected = IAM.__call__(self, geometry, rays, selector)
-		outg.set_energy(reflected)
+		Lambertian.__init__(self, absorptivity, ang_var='absorptance', IAM=(a_r, c))
 
-		'''if outg.has_property('spectra'):
-			outg._spectra *= (1. - self._abs*(1.-N.exp(-cos_theta_AOI/self.a_r))/(1.-N.exp(-1./self.a_r)))
-		'''
-		return outg
-
-class RealReflective_IAM(RealReflective, IAM):
+class RealReflective_IAM(RealReflective):
+	'''
+	Specular reflections with slope errors from an opaque absorptive surface whose
+	absorptance follows the Incidence Angle Modifier from Martin and Ruiz (see Reflective_IAM).
+	Same as RealReflective(absorptivity, sigma, bi_var, ang_var='absorptance', IAM=a_r).
+	'''
 	def __init__(self, absorptivity, a_r, sigma, bi_var=False):
-		RealReflective.__init__(self, absorptivity, sigma, bi_var)
-		IAM.__init__(self, a_r)
+		RealReflective.__init__(self, absorptivity, sigma, bi_var, ang_var='absorptance', IAM=a_r)
 
-	def __call__(self, geometry, rays, selector):
-		outg = RealReflective.__call__(self, geometry, rays, selector)
-		reflected = IAM.__call__(self, geometry, rays, selector)
-		outg.set_energy(reflected)
-		return outg
 
-class Lambertian_directional_axisymmetric_piecewise(object):
+
+class Lambertian_directional_axisymmetric_piecewise(Lambertian):
 	'''
-	Generates a function that performs diffuse reflections off opaque surfaces whose angular absorptance (axisymmetrical) is interpolated from discrete angular values.
+	Diffuse reflections off opaque surfaces whose angular absorptance (axisymmetrical) is
+	interpolated from discrete angular values.
+	Same as Lambertian(ang_var='absorptance', thetas=thetas, values=absorptance_th).
+
+	Arguments:
+	thetas - incidence angles to the normal, increasing, between 0 and pi/2 rad.
+	absorptance_th - absorptance at these angles.
+	specularity - not used (kept for backward compatibility).
 	'''
 	def __init__(self, thetas, absorptance_th, specularity=0.):
-		self.thetas = thetas # thetas are angle to the normal. Have to be defined between 0 and N.pi/2 rad and in increasing order. If not, the model returns teh closest values.
-		self.abs_th = absorptance_th # angular apsorptance points
-		self.specularity = specularity
-	
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
-
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-
-		ang_abss = N.interp(thetas_in, self.thetas, self.abs_th)
-
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=N.pi/2.)
-		directs = N.sum(rotation_to_z(normals.T) * directs.T[:,None,:], axis=2).T
-
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=directs,
-			energy=rays.get_energy(selector)*(1.-ang_abss),
-			parents=selector)
-
-		if outg.has_property('spectra'):
-			outg._spectra *= (1.-ang_abss)
-
-		return outg
+		Lambertian.__init__(self, ang_var='absorptance', thetas=thetas, values=absorptance_th)
 
 class Lambertian_directional_axisymmetric_piecewise_spectral(object):
 	'''
@@ -427,67 +452,7 @@ class Lambertian_directional_axisymmetric_piecewise_Polychromatic(object):
 			parents=selector)
 		return outg
 
-class LambertianSpecular_directional_axisymmetric_piecewise(object):
-	'''
-	Generates a function that performs partly specular/diffuse reflections off opaque surfaces whose angular absorptance (axisymmetrical) is interpolated from discrete angular values. Specularity is constant n the incident angles.
-	'''
-	def __init__(self, thetas, absorptance_th, specularity=0.):
-		self.thetas = thetas # thetas are angle to the normal. Have to be defined between 0 and N.pi/2 rad and in increasing order. If not, the model returns teh closest values.
-		self.abs_th = absorptance_th # angular apsorptance points
-		self.specularity = specularity
-	
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
-		directs = N.zeros(directions.shape)
 
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-		ang_abss = N.interp(thetas_in, self.thetas, self.abs_th)
-
-		specular = N.random.rand(len(selector))<self.specularity
-		directs[:,specular] = optics.reflections(directions[:,specular], normals[:,specular])
-		direct_lamb = sources.pillbox_sunshape_directions(N.sum(~specular), ang_range=N.pi/2.)
-		directs[:,~specular] = N.sum(rotation_to_z(normals[:,~specular].T) * direct_lamb.T[:,None,:], axis=2).T
-
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=directs,
-			energy=rays.get_energy(selector)*(1.-ang_abss),
-			parents=selector)
-		return outg
-
-class Lambertian_piecewise_Specular_directional_axisymmetric_piecewise(object):
-	'''
-	Generates a function that performs partly specular/diffuse reflections off opaque surfaces whose angular absorptance (axisymmetrical) is interpolated from discrete angular values. Specularity varies with the incident angles.
-	'''
-	def __init__(self, thetas, absorptance_th, specularity_th):
-		self.thetas = thetas # thetas are angle to the normal. Have to be defined between 0 and N.pi/2 rad and in increasing order. If not, the model returns teh closest values.
-		self.abs_th = absorptance_th # angular apsorptance
-		self.spec_th = specularity_th # angular specularity
-	
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
-		directs = N.zeros(directions.shape)
-
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-
-		ang_abss = N.interp(thetas_in, self.thetas, self.abs_th)
-		ang_spec = N.interp(thetas_in, self.thetas, self.spec_th)
-
-		specular = N.random.rand(len(selector))<ang_spec
-		directs[:,specular] = optics.reflections(directions[:,specular], normals[:,specular])
-		direct_lamb = sources.pillbox_sunshape_directions(N.sum(~specular), ang_range=N.pi/2.)
-		directs[:,~specular] = N.sum(rotation_to_z(normals[:,~specular].T) * direct_lamb.T[:,None,:], axis=2).T
-
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=directs,
-			energy=rays.get_energy(selector)*(1.-ang_abss),
-			parents=selector)
-		return outg
 
 perfect_mirror = Reflective(0)
 
@@ -506,13 +471,17 @@ class OneSidedRealReflective(RealReflective):
 		outg.set_energy(energy) #substitute previous step into ray energy array
 		return outg
 
-class SemiLambertian(Reflective, Lambertian):
+class SemiLambertian(Lambertian):
 	"""
-	Represents the optics of an semi-diffuse surface, i.e. one that absorbs and reflects rays in a random direction if they come in a certain angular range and fully specularly if they come from a larger angle
+	Represents the optics of an semi-diffuse surface, i.e. one that absorbs and reflects rays in a random direction if they come in a certain angular range and fully specularly if they come from a larger angle.
+
+	Arguments:
+	absorptivity - the amount of energy absorbed before reflection, for both diffuse and specular reflections.
+	angular_range - incidence angle (to the normal) up to which rays are reflected diffusely (Lambertian, over the whole hemisphere); beyond it, they are reflected specularly.
 	"""
 	def __init__(self, absorptivity=0., angular_range=N.pi/2.):
-		Reflective.__init__(self, absorptivity)
-		Lambertian.__init__(self, absorptivity, angular_range)
+		Lambertian.__init__(self, absorptivity)
+		self._inc_range = angular_range
 
 	def __call__(self, geometry, rays, selector):
 		"""
@@ -524,43 +493,49 @@ class SemiLambertian(Reflective, Lambertian):
 		selector - indices into ``rays`` of the hitting rays.
 		"""
 		normals = geometry.get_normals()
+		in_directs = rays.get_directions(selector)
+		angs = N.arccos(N.clip(-N.sum(in_directs*normals, axis=0), -1., 1.))
+		glancing = angs > self._inc_range
 
-		in_directs = rays.get_directions()[selector]
-		angs = N.arccos(N.dot(in_directs, -normals)[2])
-		glancing = angs>self._ang_range
+		directs = N.empty_like(in_directs)
+		directs[:,glancing] = optics.reflections(in_directs[:,glancing], normals[:,glancing])
+		diffuse = sources.pillbox_sunshape_directions(N.count_nonzero(~glancing), ang_range=self._ang_range)
+		directs[:,~glancing] = N.sum(rotation_to_z(normals[:,~glancing].T) * diffuse.T[:, None, :], axis=2).T
 
-		specular = Reflective.__call__(self, geometry, rays, selector[glancing])
-		diffuse = Lambertian.__call__(self, geometry, rays, selector[~glancing])
-
-		outg = specular + diffuse
-
-		'''directs[~glancing] = N.sum(rotation_to_z(normals[~glancing].T) * directs[~glancing].T[:,None,:], axis=2).T
-		directs[glancing] = optics.reflections(in_directs[glancing], normals[glancing])
-	  
-		energies = rays.get_energy(selector)
-		energies[~glancing] = energies[~glancing]*(1. - self._abs)
-		
+		fraction = self.reflected_fraction(in_directs, normals)
 		outg = rays.inherit(selector,
 			vertices=geometry.get_intersection_points_global(),
-			energy=energies,
-			direction=directs, 
+			energy=rays.get_energy(selector)*fraction,
+			direction=directs,
 			parents=selector)
-
-		if outg.has_property('spectra'):
-			outg._spectra[~glancing] *= (1.-self._abs)
-		'''
+		self._scale_spectra(outg, fraction)
 		return outg
 
-
-
-class LambertianSpecular(object):
+class LambertianSpecular(AngularVariation):
 	"""
 	Represents the optics of surface with mixed specular and diffuse characteristics. Specularity is the ratio of incident rays that are specularly reflected to the total number of rays incident on the surface.
+
+	Arguments:
+	absorptivity - the amount of energy absorbed before reflection.
+	specularity - probability of a specular reflection: a number, or an array of values at the
+		incidence angles `thetas` (piecewise linear).
+	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
+		reflectance, see AngularVariation.
 	"""
-	def __init__(self, absorptivity=0., specularity=0.5):
-		self._abs = absorptivity
+	def __init__(self, absorptivity=0., specularity=0.5, ang_var=None, IAM=None, thetas=None, values=None):
+		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
+		if N.ndim(specularity) > 0:
+			if thetas is None or N.shape(thetas) != N.shape(specularity):
+				raise ValueError("A specularity table needs thetas of the same length")
+			self._thetas = N.asarray(thetas, dtype=float)
 		self.specularity = specularity
-	
+
+	def get_specularity(self, directions, normals):
+		if N.ndim(self.specularity) == 0:
+			return self.specularity
+		cos_theta = N.abs(N.sum(directions*normals, axis=0))
+		return N.interp(N.arccos(N.clip(cos_theta, 0., 1.)), self._thetas, self.specularity)
+
 	def __call__(self, geometry, rays, selector):
 		"""
 		Arguments:
@@ -572,62 +547,47 @@ class LambertianSpecular(object):
 		"""
 		in_directs = rays.get_directions(selector)
 		normals = geometry.get_normals()
+		fraction = self.reflected_fraction(in_directs, normals)
 		directs = N.zeros(in_directs.shape)
-
-		specular = N.random.rand(len(selector))<self.specularity
-
+		specular = N.random.rand(len(selector)) < self.get_specularity(in_directs, normals)
 		directs[:,specular] = optics.reflections(in_directs[:,specular], normals[:,specular])
 		direct_lamb = sources.pillbox_sunshape_directions(N.sum(~specular), ang_range=N.pi/2.)
 		directs[:,~specular] = N.sum(rotation_to_z(normals[:,~specular].T) * direct_lamb.T[:,None,:], axis=2).T
-
 		outg = rays.inherit(selector,
 			vertices=geometry.get_intersection_points_global(),
-			energy=rays.get_energy(selector)*(1. - self._abs),
-			direction=directs, 
+			energy=rays.get_energy(selector)*fraction,
+			direction=directs,
 			parents=selector)
+		self._scale_spectra(outg, fraction)
 		return outg
         
 
-class LambertianSpecular_IAM(object):
+class LambertianSpecular_IAM(LambertianSpecular):
 	"""
-	Represents the optics of surface with mixed specular and diffuse characteristics. Specularity is the ratio of incident rays that are specularly reflected to the total number of rays incident on the surface.
+	Mixed specular and diffuse reflections from an opaque surface whose absorptance follows
+	the Incidence Angle Modifier from Martin and Ruiz (see Reflective_IAM).
+	Same as LambertianSpecular(absorptivity, specularity, ang_var='absorptance', IAM=a_r).
 	"""
 	def __init__(self, absorptivity=0., specularity=0.5, a_r=0.16):
-		self._abs = absorptivity
-		self.specularity = specularity
-		self.a_r = a_r
-	
-	def __call__(self, geometry, rays, selector):
-		"""
-		Arguments:
-		geometry - a GeometryManager which knows about surface normals, hit
-			points etc.
-		rays - the incoming ray bundle (all of it, not just rays hitting this
-			surface)
-		selector - indices into ``rays`` of the hitting rays.
-		"""
-		in_directs = rays.get_directions(selector)
-		normals = geometry.get_normals()
-		directs = N.zeros(in_directs.shape)
-		vertical = N.sum(directs*normals, axis=0)*normals
-		cos_theta_AOI = N.sqrt(N.sum(vertical**2, axis=0))
+		LambertianSpecular.__init__(self, absorptivity, specularity, ang_var='absorptance', IAM=a_r)
 
-		specular = N.random.rand(len(selector))<self.specularity
+class LambertianSpecular_directional_axisymmetric_piecewise(LambertianSpecular):
+	'''
+	Partly specular/diffuse reflections off opaque surfaces whose angular absorptance
+	(axisymmetrical) is interpolated from discrete angular values.
+	Same as LambertianSpecular(specularity=specularity, ang_var='absorptance', thetas=thetas, values=absorptance_th).
+	'''
+	def __init__(self, thetas, absorptance_th, specularity=0.):
+		LambertianSpecular.__init__(self, specularity=specularity, ang_var='absorptance', thetas=thetas, values=absorptance_th)
 
-		directs[:,specular] = optics.reflections(in_directs[:,specular], normals[:,specular])
-		direct_lamb = sources.pillbox_sunshape_directions(N.sum(~specular), ang_range=N.pi/2.)
-		directs[:,~specular] = N.sum(rotation_to_z(normals[:,~specular].T) * direct_lamb.T[:,None,:], axis=2).T
-
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			energy=rays.get_energy(selector)*(1. - self._abs*(1.-N.exp(-cos_theta_AOI/self.a_r))/(1.-N.exp(-1./self.a_r))),
-			direction=directs, 
-			parents=selector)
-            
-		if outg.has_property('spectra'):
-			outg._spectra *= (1. - self._abs*(1.-N.exp(-cos_theta_AOI/self.a_r))/(1.-N.exp(-1./self.a_r)))   
-         
-		return outg
+class Lambertian_piecewise_Specular_directional_axisymmetric_piecewise(LambertianSpecular):
+	'''
+	Partly specular/diffuse reflections off opaque surfaces whose angular absorptance and
+	specularity (axisymmetrical) are interpolated from discrete angular values.
+	Same as LambertianSpecular(specularity=specularity_th, ang_var='absorptance', thetas=thetas, values=absorptance_th).
+	'''
+	def __init__(self, thetas, absorptance_th, specularity_th):
+		LambertianSpecular.__init__(self, specularity=specularity_th, ang_var='absorptance', thetas=thetas, values=absorptance_th)
 
 """
 class BDRF_Cook_Torrance_isotropic(object):
@@ -796,8 +756,8 @@ class Refractive(object):
 			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
 			refl = N.random.uniform(size=R.shape) <= R
 			# reflected rays are TIR OR rays selected to go to reflection
-			sel_refl = N.argwhere(refl).flatten()#selector[refl]
-			sel_refr = N.argwhere(~refl).flatten()#selector[~refl]
+			sel_refl = selector[refl] # indices of the rays in the incoming bundle
+			sel_refr = selector[~refl]
 			dirs_refr = N.zeros((3, len(selector)))
 			dirs_refr[:, refr] = out_dirs
 			dirs_refr = dirs_refr[:, ~refl]
@@ -872,16 +832,34 @@ class Absorbant(object):
 		self._scaling = scaling
 		self.a_c = attenuation_coefficients
 		if self.a_c is not None:
-			self.a_c = N.array(attenuation_coefficients)
+			self.a_c = N.atleast_1d(N.array(attenuation_coefficients, dtype=float))
 
-	def attenuate(self, previous_bundle, new_bundle):
-		prev_inters = previous_bundle.get_vertices(new_bundle.get_parents())
-		inters = new_bundle.get_vertices()
+	@staticmethod
+	def _coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2):
+		'''
+		Attenuation coefficients of the two media of a refractive interface: None (use the
+		imaginary part of the refractive indices) if neither is given, otherwise both, a missing
+		one meaning a clear medium.
+		'''
+		if (attenuation_coefficient_1 is None) and (attenuation_coefficient_2 is None):
+			return None
+		return [0. if a is None else a for a in (attenuation_coefficient_1, attenuation_coefficient_2)]
+
+	def attenuate(self, previous_bundle, new_bundle, path_ends=None):
+		'''
+		Attenuate the energy of new_bundle along the path travelled from the vertex of each
+		parent ray in previous_bundle to path_ends (default: the new vertices). Stores the
+		energy lost by each new ray in self.attenuations.
+		'''
+		parents = new_bundle.get_parents()
+		prev_inters = previous_bundle.get_vertices(parents)
+		inters = new_bundle.get_vertices() if path_ends is None else path_ends
 		path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
 		if self._scaling != 1.:
 			path_lengths *= self._scaling
 		if self.a_c is None:
-			energy = optics.attenuations(path_lengths=path_lengths, k=new_bundle.get_ref_index().imag, lambda_0=new_bundle.get_wavelengths(), energy=new_bundle.get_energy())
+			# The medium travelled through is the one of the incoming (parent) ray.
+			energy = optics.attenuations(path_lengths=path_lengths, k=previous_bundle.get_ref_index(parents).imag, lambda_0=new_bundle.get_wavelengths(), energy=new_bundle.get_energy())
 		else:
 			if len(self.a_c)>1:
 				if hasattr(self, '_ref_idxs'):
@@ -893,6 +871,7 @@ class Absorbant(object):
 			else:
 				a_c = self.a_c
 			energy = new_bundle.get_energy()*N.exp(-a_c*path_lengths)
+		self.attenuations = new_bundle.get_energy() - energy
 		new_bundle.set_energy(energy)
 
 class LambertianAbsorbant(Lambertian, Absorbant):
@@ -907,9 +886,7 @@ class LambertianAbsorbant(Lambertian, Absorbant):
 	def __call__(self, geometry, rays, selector):
 		outg = Lambertian.__call__(self, geometry, rays, selector)
 		self.attenuate(rays, outg)
-		incident_ener = outg.get_energy()
-		self.attenuations = rays.get_energy(selector) - incident_ener
-		outg.set_energy(incident_ener*(1.-self._absorptivity))
+		outg.set_energy(outg.get_energy()*(1.-self._absorptivity))
 		return outg
 
 class RefractiveAbsorbant(Refractive, Absorbant):
@@ -925,11 +902,7 @@ class RefractiveAbsorbant(Refractive, Absorbant):
 		single_ray - if True, only simulate a reflected or a refracted ray.
 		"""
 		Refractive.__init__(self, material_1, material_2, single_ray, sigma)
-		if (attenuation_coefficient_1 is None) and (attenuation_coefficient_2 is None):
-			attenuation_coefficients = [attenuation_coefficient_1, attenuation_coefficient_2]
-		else:
-			attenuation_coefficients = None
-		Absorbant.__init__(self, attenuation_coefficients, scaling)
+		Absorbant.__init__(self, self._coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling)
 
 	def __call__(self, geometry, rays, selector):
 		if len(selector) == 0:
@@ -971,33 +944,30 @@ class Scattering(object):
 		Returns:
 		An array of length(n) with the media index to use for each ray.
 		"""
-		return N.array(current_s_c != self._s_cs[0], dtype=int)
+		# The imaginary part of a scattering coefficient (path length left before scattering,
+		# see ScatteringPeriodicBoundary) does not change the medium.
+		return N.array(N.real(current_s_c) != self._s_cs[0], dtype=int)
 
 	def toggle_scattering_coefficients(self, current_s_c):
-		return N.where(current_s_c == self._s_cs[0],
+		return N.where(N.real(current_s_c) == self._s_cs[0],
 					   self._s_cs[1], self._s_cs[0])
 
 	def _scatter(self, rays, selector, inters, keep_path_lengths=False):
-		# Check for scattering
+		'''
+		Determine which rays scatter before reaching inters.
+		Path lengths given to optics.scattering, and the remaining path lengths self.to_scatter
+		(kept in the imaginary part of the scattering coefficients), are in physical units,
+		i.e. scene units * self._scaling. The returned scattering path lengths are in scene units.
+		'''
 		prev_inters = rays.get_vertices(selector)
-		intersection_path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
+		intersection_path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))*self._scaling
 		s_cs = rays.get_scat_coeff(selector)
-		scaled = self.scaling != 1.
-		# Determine which ray gets scattered:
-		if scaled:
-			scat_output = optics.scattering(s_cs, intersection_path_lengths*scaling, keep_path_lengths)
-		else:
-			scat_output = optics.scattering(s_cs, intersection_path_lengths, keep_path_lengths)
-		if not keep_path_lengths:
-			scat, scattered_path_lengths = scat_output
-		else:
+		scat_output = optics.scattering(s_cs, intersection_path_lengths, keep_path_lengths)
+		if keep_path_lengths:
 			scat, scattered_path_lengths, self.to_scatter = scat_output # self.to_scatter is used to keep track of path length already used for the estimation of teh next scattering event, when periodic boundary conditions are used.
-
-		if scaled:
-			self.to_scatter /= self._scaling
-			return scat, scattered_path_lengths/self._scaling, prev_inters
 		else:
-			return scat, scattered_path_lengths, prev_inters
+			scat, scattered_path_lengths = scat_output
+		return scat, scattered_path_lengths/self._scaling, prev_inters
 
 
 	def _get_scattering_directions(self, scat, media):
@@ -1024,7 +994,8 @@ class Scattering(object):
 
 		scattered_rays = rays.inherit(selector[scat], vertices=scat_vertices,
 									  direction=scat_directions,
-									  parents=selector[scat])
+									  parents=selector[scat],
+									  scat_coeff=N.real(rays.get_scat_coeff(selector[scat]))) # remaining path length used up
 		return scattered_rays
 
 	def _make_scattering_bundle(self, rays, selector, inters, directions, keep_path_lengths=False):
@@ -1045,6 +1016,7 @@ class Scattering(object):
 class ScatteringPeriodicBoundary(PeriodicBoundary, Scattering):
 	'''
 	The ray intersections incident on the surface are translated by a given period in the direction of the surface normal, creating a perdiodic boundary condition.
+	Rays can scatter in the medium before reaching the boundary. The path length left before scattering of the translated rays is kept in the imaginary part of their scattering coefficient.
 	'''
 
 	def __init__(self, period, sc, g_HG, scaling=1.):
@@ -1057,46 +1029,60 @@ class ScatteringPeriodicBoundary(PeriodicBoundary, Scattering):
 		self.period = period
 		Scattering.__init__(self, sc, None, g_HG, None, scaling=scaling)
 
-	def __call__(self, geometry, rays, selector):
-
-		# This is done this way so that the rendering knows that there is no ray between the hit on th efirst BC and the new ray starting form the second. With this implementation, the outg rays are cancelled because their energy is 0 and only the outg2 are going forward.
-		# set original outgoing energy to 0
+	def _periodic_scattering(self, geometry, rays, selector):
+		'''
+		Returns the outgoing bundle and the end points (3 by n) of the path travelled in the
+		medium by each outgoing ray: the scattering point, or the boundary hit for the
+		translated rays.
+		'''
 		inters = geometry.get_intersection_points_global()
 		directions = rays.get_directions(selector)
 		scattered_rays, nonscat = self._make_scattering_bundle(rays, selector, inters, directions, keep_path_lengths=True)
-		# if we have nonscattered rays hitting a periodic bc, we need to alter the scattering coefficients in the next bundle to be complex and have their imaginary part the remaining path length to scattering
-		# if any ray is not scattered:
+		bundles, ends = [], []
+		if scattered_rays is not None:
+			bundles.append(scattered_rays)
+			ends.append(scattered_rays.get_vertices())
+		# if we have nonscattered rays hitting a periodic bc, the path length left before scattering is kept as the imaginary part of the scattering coefficients of the translated rays.
 		if nonscat.any():
-			# We add existing path lengths of non-scattered as a imaginary part in scattering coefficient.
-			new_s_cs = rays.get_scat_coeff(selector[nonscat]) + self.to_scatter[nonscat] * 1j
-			outg = rays.inherit(selector[nonscat],
+			# This is done this way so that the rendering knows that there is no ray between the hit on the first BC and the new ray starting from the second. The outg rays are cancelled because their energy is 0 and only the outg2 are going forward.
+			sel = selector[nonscat]
+			new_s_cs = N.real(rays.get_scat_coeff(sel)) + self.to_scatter[nonscat]*1j
+			outg = rays.inherit(sel,
 								vertices=inters[:,nonscat],
-								energy=N.zeros(len(selector[nonscat])),
+								energy=N.zeros(len(sel)),
 								direction=directions[:,nonscat],
-								parents=selector[nonscat],
+								parents=sel,
 								scat_coeff=new_s_cs)
 			# If the bundle is polychromatic, also get and cancel the spectra
 			if rays.has_property('spectra'):
-				spectra = rays.get_spectra(selector[nonscat])
-				outg._spectra = N.zeros(spectra.shape)
-
+				outg._spectra = N.zeros(rays.get_spectra(sel).shape)
 			# Create new bundle with the updated positions and all remaining properties identical:
-			outg2 = rays.inherit(selector[nonscat], vertices=inters[:,nonscat] + self.period * geometry.get_normals()[:,nonscat], parents=selector[nonscat])
+			outg2 = rays.inherit(sel, vertices=inters[:,nonscat] + self.period*geometry.get_normals()[:,nonscat],
+				parents=sel, scat_coeff=new_s_cs)
+			bundles += [outg, outg2]
+			ends += [inters[:,nonscat], inters[:,nonscat]]
+		outg = bundles[0]
+		for b in bundles[1:]:
+			outg = outg + b
+		return outg, N.hstack(ends)
 
-			# concatenate both bundles in one outgoing one
-			outg = outg + outg2
-
-			if nonscat.all():
-				return outg
-		if ~nonscat.any():
-			return scattered_rays
-		else:
-			return scattered_rays+outg
+	def __call__(self, geometry, rays, selector):
+		return self._periodic_scattering(geometry, rays, selector)[0]
 
 class AbsorbantPeriodicBoundary(PeriodicBoundary, Absorbant):
+	'''
+	PeriodicBoundary in an absorbing medium: the rays are attenuated along their path to the boundary.
+	'''
 	def __init__(self, period, attenuation_coefficient=None, scaling=1.):
-		PeriodicBoundary.__init__(self, period, scaling)
+		PeriodicBoundary.__init__(self, period)
 		Absorbant.__init__(self, attenuation_coefficient, scaling)
+
+	def __call__(self, geometry, rays, selector):
+		outg = PeriodicBoundary.__call__(self, geometry, rays, selector)
+		# Path to the boundary hit, for both the stopped and the translated copies.
+		inters = geometry.get_intersection_points_global()
+		self.attenuate(rays, outg, path_ends=N.hstack((inters, inters)))
+		return outg
 
 class ScatteringAbsorbantPeriodicBoundary(ScatteringPeriodicBoundary, Absorbant):
 	def __init__(self, period, sc, g_HG, attenuation_coefficient=None, scaling=1.):
@@ -1104,11 +1090,9 @@ class ScatteringAbsorbantPeriodicBoundary(ScatteringPeriodicBoundary, Absorbant)
 		Absorbant.__init__(self, attenuation_coefficient, scaling)
 
 	def __call__(self, geometry, rays, selector):
-		# This is done this way so that the rendering knows that there is no ray between the hit on the first BC and the new ray starting form the second. With this implementation, the outg rays are cancelled because their energy is 0 and only the outg2 are going forward.
-		# set original outgoing energy to 0
-		outg = ScatteringPeriodicBoundary.__call__(self, geometry, rays, selector)
-		# Attenuate ray energy:
-		self.attenuate(rays, outg)
+		outg, ends = self._periodic_scattering(geometry, rays, selector)
+		# Attenuate ray energy along the path travelled in the medium:
+		self.attenuate(rays, outg, path_ends=ends)
 		return outg
 
 
@@ -1137,8 +1121,6 @@ class RefractiveScattering(Refractive, Scattering):
 
 	def __init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, single_ray=True, sigma=None):
 		Refractive.__init__(self, material_1, material_2, single_ray, sigma)
-		self._s_cs = [s_c1, s_c2]  #
-		self.phase_function = Henyey_Greenstein(g_HG)  # Henyey-Greenstein phase function parameter
 		Scattering.__init__(self, s_c1, s_c2, g_HG_1, g_HG_2)
 
 	def __call__(self, geometry, rays, selector):
@@ -1159,9 +1141,11 @@ class RefractiveScattering(Refractive, Scattering):
 			output_bundle = scattered_rays
 		# if any ray is not scattered:
 		if hits:
-			reflected_rays, refracted_rays = self._make_refraction_bundle(geometry, normals[:,nonscat], inters[:,nonscat], rays.inherit(selector=selector[nonscat]), directions[:,nonscat], wavelengths[nonscat], m1[nonscat], energy[nonscat], selector[nonscat])
+			reflected_rays, refracted_rays = self._make_refraction_bundle(geometry, normals[:,nonscat], inters[:,nonscat], rays, directions[:,nonscat], wavelengths[nonscat], m1[nonscat], energy[nonscat], selector[nonscat])
 
 			if reflected_rays is not None:
+				# Back in the same medium: any remaining path length to scattering is used up.
+				reflected_rays.set_scat_coeff(N.real(reflected_rays.get_scat_coeff()))
 				if output_bundle != 0:
 					output_bundle +=  reflected_rays
 				else:
@@ -1179,11 +1163,7 @@ class RefractiveScattering(Refractive, Scattering):
 class RefractiveScatteringAbsorbant(RefractiveScattering, Absorbant):
 	def __init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, attenuation_coefficient_1=None, attenuation_coefficient_2=None, single_ray=True, sigma=None, scaling=1.):
 		RefractiveScattering.__init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, single_ray, sigma)
-		if (attenuation_coefficient_1 is None) and (attenuation_coefficient_2 is None):
-			attenuation_coefficients = [attenuation_coefficient_1, attenuation_coefficient_2]
-		else:
-			attenuation_coefficients = None
-		Absorbant.__init__(self, attenuation_coefficients, scaling)
+		Absorbant.__init__(self, self._coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling)
 
 	def __call__(self, geometry, rays, selector):
 		out_rays = super().__call__(geometry, rays, selector)
@@ -1262,8 +1242,8 @@ class RefractiveHomogenous(Refractive):
 			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
 			refl = N.random.uniform(size=R.shape) <= R
 			# reflected rays are TIR OR rays selected to go to reflection
-			sel_refl = N.argwhere(refl).flatten()#selector[refl]
-			sel_refr = N.argwhere(~refl).flatten()#selector[~refl]
+			sel_refl = selector[refl] # indices of the rays in the incoming bundle
+			sel_refr = selector[~refl]
 			dirs_refr = N.zeros((3, len(selector)))
 			dirs_refr[:, refr] = out_dirs
 			dirs_refr = dirs_refr[:, ~refl]
@@ -1319,11 +1299,7 @@ class RefractiveAbsorbantHomogenous(RefractiveHomogenous, Absorbant):
 			    two in the next bundle.
 		"""
 		RefractiveHomogenous.__init__(self, m1, m2, single_ray, sigma)
-		if (attenuation_coefficient_1 is None) and (attenuation_coefficient_2 is None):
-			attenuation_coefficients = [attenuation_coefficient_1, attenuation_coefficient_2]
-		else:
-			attenuation_coefficients = None
-		Absorbant.__init__(self, attenuation_coefficients, scaling)
+		Absorbant.__init__(self, self._coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling)
 
 	def __call__(self, geometry, rays, selector):
 		out_rays = RefractiveHomogenous.__call__(self, geometry, rays, selector)
@@ -1636,6 +1612,12 @@ class AbsorptionAccountant(Accountant):
 	"""
 	This optics manager remembers all of the absorbed energies
 	in all iterations.
+
+	The energy absorbed at each hit is the incident energy minus the outgoing energy (and minus
+	the volume attenuation, if any), ray by ray: the optics must produce exactly one outgoing ray
+	per hit, in selector order. It is therefore not combined with the refractive and periodic
+	boundary optics, which do not absorb at the surface and produce several or reordered rays
+	per hit (see _blocked_accountant_classes).
 	"""
 	def __init__(self):
 		super().__init__()
@@ -1645,11 +1627,15 @@ class AbsorptionAccountant(Accountant):
 		"""Clear the memory of hits (best done before a new trace)."""
 		self._absorbed = []
 
-	def count(self, geometry, rays, selector, new_bundle):
+	def count(self, geometry, rays, selector, new_bundle, attenuations=None):
+		"""
+		attenuations - energy lost by each ray in the medium before the hit (optics with
+			volume attenuation, see Absorbant): not counted as absorbed by the surface.
+		"""
 		ein = rays.get_energy(selector)
 		eout = new_bundle.get_energy()
-		if hasattr(self, 'attenuations'):
-			ein -= self.attenuations
+		if attenuations is not None:
+			ein = ein - attenuations
 		self._absorbed.append(ein - eout)
 
 	def get_data(self):
@@ -1884,9 +1870,29 @@ class NormalAccountant(Accountant):
 		return N.hstack([n for n in self._normals if n.shape[1]])
 '''
 
+class _GeometrySubset(object):
+	"""
+	View of a geometry manager restricted to some of its selected rays (positions idx in the
+	selection), so that an optics only sees the hit points and normals of the rays it handles.
+	Other attributes are those of the geometry manager.
+	"""
+	def __init__(self, geometry, idx):
+		self._geometry = geometry
+		self._idx = idx
+
+	def get_intersection_points_global(self):
+		return self._geometry.get_intersection_points_global()[:,self._idx]
+
+	def get_normals(self):
+		return self._geometry.get_normals()[:,self._idx]
+
+	def __getattr__(self, name):
+		return getattr(self._geometry, name)
+
 class BiFacial(object):
 	'''
 	This optical manager separates the optical response between front side (+z in general, depending on the geometry manager) and back side properties.
+	Each side's optics (and accountants) only process the rays hitting that side.
 	'''
 	def __init__(self, OpticsCallable_front, OpticsCallable_back):
 		self.OpticsCallable_front = OpticsCallable_front
@@ -1897,11 +1903,10 @@ class BiFacial(object):
 		proj = N.around(N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis=0), decimals=6)
 		back = proj > 0.
 		outg = []
-
-		if back.any():
-			outg.append(self.OpticsCallable_back.__call__(geometry, rays, selector).inherit(N.nonzero(back)[0]))
-		if ~back.all():
-			outg.append(self.OpticsCallable_front.__call__(geometry, rays, selector).inherit(N.nonzero(~back)[0]))
+		for side, optics_side in ((back, self.OpticsCallable_back), (~back, self.OpticsCallable_front)):
+			if side.any():
+				idx = N.flatnonzero(side)
+				outg.append(optics_side(_GeometrySubset(geometry, idx), rays, selector[idx]))
 
 		if len(outg)>1:
 			outg = ray_bundle.concatenate_rays(outg)
@@ -1911,27 +1916,14 @@ class BiFacial(object):
 		return outg
 
 	def get_all_hits(self):
-		
-		try:
-			front_hits = self.OpticsCallable_front.get_all_hits()
-		except:
-			front_hits = []
-		try:
-			back_hits = self.OpticsCallable_back.get_all_hits()
-		except:
-			back_hits = []
-
-		return front_hits, back_hits
+		"""Accountant data of the front and back optics ([] for a side without accountants)."""
+		return tuple(o.get_all_hits() if hasattr(o, 'get_all_hits') else []
+			for o in (self.OpticsCallable_front, self.OpticsCallable_back))
 
 	def reset(self):
-		try:
-			self.OpticsCallable_front.reset(self)
-		except:
-			pass
-		try:
-			self.OpticsCallable_back.reset(self)
-		except:
-			pass
+		for o in (self.OpticsCallable_front, self.OpticsCallable_back):
+			if hasattr(o, 'reset'):
+				o.reset()
 
 # This stuff automatically generates the classes from optical callables using the relevant Accountants.
 '''
@@ -1965,8 +1957,10 @@ def make_mixed_accountant_class(name, accountants, optics_class):
 				vars = list(a.count.__code__.co_varnames[:a.count.__code__.co_argcount])
 				vars.remove('self')
 				for v in vars:
-					if v not in kwargs:
-						kwargs.update({v:eval('self._opt.'+v)})
+					# Extra count() arguments are taken from the optics. An optional one the
+					# optics does not provide keeps its default.
+					if v not in kwargs and hasattr(self._opt, v):
+						kwargs[v] = getattr(self._opt, v)
 				a.count(**kwargs)
 			return new_bundle
 
@@ -2050,18 +2044,37 @@ def make_polychromatic_accountant_class(name, parent):
 				
 	accountant_with_name(name, PolychromaticAccountant, parent)
 	'''
+# Optics that must not be combined with an AbsorptionAccountant: they do not absorb energy at the
+# surface and produce several (split refraction, periodic copies) or reordered rays per hit, which the
+# per-hit absorption bookkeeping cannot handle. Volume absorption is counted with the Attenuator.
+no_absorption_accountant = (Refractive, PeriodicBoundary)
+_blocked_accountant_classes = {} # name of each class not generated -> name of its optics class
+
 def make_accountant_classes(optical_class):
+	block_absorption = issubclass(optical_class, no_absorption_accountant)
 	for accs in mixed_accountants:
 		names = [a().shorthand for a in accs]
 		accountant_name = ''.join(names[::-1])
 		newclass = optical_class.__name__ + accountant_name
-		make_mixed_accountant_class(newclass, accs, optical_class)
+		make = make_mixed_accountant_class
+		if block_absorption and AbsorptionAccountant in accs:
+			make = lambda name, accs, optics: _blocked_accountant_classes.__setitem__(name, optics.__name__)
+		make(newclass, accs, optical_class)
 		alias_check = [k for k in aliases.keys() if all(ak in accountant_name for ak in aliases[k])]
 		for k in alias_check:
 			for a in aliases[k]:
 				newclass = newclass.replace(a, '')
 			newclass_alias = newclass+k
-			make_mixed_accountant_class(newclass_alias, accs, optical_class)
+			make(newclass_alias, accs, optical_class)
+
+def __getattr__(name):
+	"""Explain why an accountant class of a refractive or periodic boundary optics with an absorber does not exist."""
+	if name in _blocked_accountant_classes:
+		raise AttributeError(f"{name} is not available: {_blocked_accountant_classes[name]} surfaces do not absorb energy "
+			"and produce several or reordered rays per hit, which the absorption accountant (Absorber, Receiver, Detector) "
+			"cannot handle. Use an Attenuator for the absorption in the volume, or the Location, Transmitter "
+			"(Location and Scatterer) or Directional accountants.")
+	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # Make all accountant combinations to then use in making the optics callable classes with accountant composition
 # Naming conventions: Start directional then location, then spectral and finish with energy accountants
@@ -2093,7 +2106,7 @@ for i in range(1, len(accountants)):
 		mixed_accountants.append(acc)
 
 # The following lines run the accountant making stuff upon loading the module.
-not_optics = ['Accountant', 'BiFacial'] # to exclude these classes from the factory
+not_optics = ['Accountant', 'BiFacial', 'AngularVariation'] # to exclude these classes from the factory
 # Find all classes from this module that are optics
 names = inspect.getmembers(sys.modules[__name__], lambda member: inspect.isclass(member) and member.__module__ == __name__ and not any(no in member.__name__ for no in not_optics))
 # Make all accountants combinations for each optics class
