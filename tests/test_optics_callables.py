@@ -400,6 +400,26 @@ class TestPeriodicBoundary(OpticsTestCase):
 		N.testing.assert_allclose(out.get_energy()[3:], N.exp(-.5*L))
 
 class TestRefractive(OpticsTestCase):
+	def test_single_ray_keeps_ray_properties(self):
+		"""Outgoing rays carry the properties of their own parent ray, also when the hit rays are
+		not the first rays of the bundle (single_ray=True draws reflection or refraction)."""
+		th = N.r_[0., 1.05, 1.05, .2] # ray 0 does not hit; 1, 2 totally reflected in glass; 3 refracted out
+		dirs = N.vstack((N.sin(th), N.zeros(4), -N.cos(th)))
+		b = RayBundle(N.tile(N.c_[[0., 0., 1.]], 4), dirs, energy=N.ones(4), ref_index=N.r_[1., 1.5, 1.5, 1.5],
+			wavelengths=N.r_[4e-7, 5e-7, 6e-7, 7e-7], scat_coeff=N.r_[0., 1., 2., 3.])
+		sel = N.r_[1, 2, 3]
+		for name, opt in (('RefractiveHomogenous', lambda: oc.RefractiveHomogenous(1., 1.5)),
+				('Refractive', lambda: oc.Refractive(StubMaterial(1.), StubMaterial(1.5)))):
+			with self.subTest(optics=name):
+				gm, _ = hit(b)
+				gm.select_rays(sel)
+				out = opt()(gm, b, sel)
+				order = N.argsort(out.get_parents())
+				N.testing.assert_array_equal(out.get_parents()[order], sel)
+				N.testing.assert_allclose(out.get_ref_index()[order].real, [1.5, 1.5, 1.])
+				N.testing.assert_array_equal(out.get_wavelengths()[order], b.get_wavelengths()[sel])
+				N.testing.assert_array_equal(out.get_scat_coeff()[order], b.get_scat_coeff()[sel])
+
 	"""Material-based refraction, compared with RefractiveHomogenous (constant indices)."""
 	def test_same_as_homogenous(self):
 		inc = N.r_[0., .4, .9]

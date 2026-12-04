@@ -756,8 +756,8 @@ class Refractive(object):
 			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
 			refl = N.random.uniform(size=R.shape) <= R
 			# reflected rays are TIR OR rays selected to go to reflection
-			sel_refl = N.argwhere(refl).flatten()#selector[refl]
-			sel_refr = N.argwhere(~refl).flatten()#selector[~refl]
+			sel_refl = selector[refl] # indices of the rays in the incoming bundle
+			sel_refr = selector[~refl]
 			dirs_refr = N.zeros((3, len(selector)))
 			dirs_refr[:, refr] = out_dirs
 			dirs_refr = dirs_refr[:, ~refl]
@@ -1242,8 +1242,8 @@ class RefractiveHomogenous(Refractive):
 			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
 			refl = N.random.uniform(size=R.shape) <= R
 			# reflected rays are TIR OR rays selected to go to reflection
-			sel_refl = N.argwhere(refl).flatten()#selector[refl]
-			sel_refr = N.argwhere(~refl).flatten()#selector[~refl]
+			sel_refl = selector[refl] # indices of the rays in the incoming bundle
+			sel_refr = selector[~refl]
 			dirs_refr = N.zeros((3, len(selector)))
 			dirs_refr[:, refr] = out_dirs
 			dirs_refr = dirs_refr[:, ~refl]
