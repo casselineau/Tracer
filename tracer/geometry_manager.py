@@ -124,12 +124,20 @@ class GeometryManager(object):
 			if hasattr(self, attr):
 				delattr(self, attr)
 
-	def get_scene_graph(self, resolution=None):
+	def get_scene_graph(self, resolution=None, frame=None):
 		"""
 		Any object that provides a nice QuadMesh from the previous code should be able to render in Coin3D with with the following...
 
 		Prefer to allow objects to calculate a 'suitable' resolution based on size.
+
+		Arguments:
+		resolution - passed to mesh().
+		frame - the 4x4 global frame of the surface. Unused here; geometry managers whose
+			shape depends on global data (e.g. a bounding volume) use it to trim their mesh.
+			Mesh points set to NaN mark holes: the faces touching them are not drawn.
 		"""
+		if resolution is not None:
+			resolution = int(resolution)
 		return self.mesh(resolution)
 
 

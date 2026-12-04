@@ -280,6 +280,9 @@ class RectCutConicalFrustum(ConicalFrustum):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
+		if resolution is None:
+			resolution = 40
+		resolution = int(resolution)
 
 		# frame corners:
 		top_right_corner_angle = N.round(N.arctan2(*self.half_dims[::-1]), decimals=6)

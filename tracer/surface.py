@@ -153,7 +153,7 @@ class Surface(HasFrame):
 
 		n0 = self.get_scene_graph_transform()
 		o = self.get_optics_manager()
-		meshes = self._geom.get_scene_graph(resolution)
+		meshes = self._geom.get_scene_graph(resolution, frame=self._temp_frame)
 
 		fluxmap = None
 		base_mat_kwargs = None
@@ -218,8 +218,14 @@ class Surface(HasFrame):
 		for m in range(int(len(meshes) / 3)):
 			n = coin.SoSeparator()
 
-			X, Y, Z = meshes[3 * m:3 * m + 3]
+			X, Y, Z = [N.asarray(a, dtype=float) for a in meshes[3 * m:3 * m + 3]]
 			nr, nc = X.shape
+			# NaN mesh points mark holes: faces touching them are skipped.
+			valid = N.isfinite(X) & N.isfinite(Y) & N.isfinite(Z)
+			face_ok = (valid[:-1, :-1] & valid[:-1, 1:] & valid[1:, 1:] & valid[1:, :-1]).ravel()
+			if not face_ok.any():
+				continue
+			X, Y, Z = N.where(valid, X, 0.), N.where(valid, Y, 0.), N.where(valid, Z, 0.)
 
 			pts = [(float(X.flat[k]), float(Y.flat[k]), float(Z.flat[k]))
 				   for k in range(X.size)]
@@ -241,6 +247,8 @@ class Surface(HasFrame):
 			coord_index = []
 			for i in range(nr - 1):
 				for j in range(nc - 1):
+					if not face_ok[i * (nc - 1) + j]:
+						continue
 					coord_index.extend([
 						vid(i, j),
 						vid(i, j + 1),
@@ -249,7 +257,7 @@ class Surface(HasFrame):
 						coin.SO_END_FACE_INDEX
 					])
 
-			nfaces = (nr - 1) * (nc - 1)
+			nfaces = int(face_ok.sum())
 
 			mat = coin.SoMaterial()
 			bind = coin.SoMaterialBinding()
@@ -257,21 +265,22 @@ class Surface(HasFrame):
 			if fluxmap:
 				norm = colors.Normalize(vmin=vmin, vmax=vmax)
 				M = cm.ScalarMappable(norm=norm, cmap=cm.viridis)
-				rgba = M.to_rgba(flux[m])
+				face_flux = N.asarray(flux[m]).ravel()[face_ok]
+				rgba = M.to_rgba(face_flux)
 
 				rgb = [tuple(map(float, c[:3])) for c in rgba]
 				mat.diffuseColor.setValues(0, nfaces, rgb)
 				#mat.ambientColor.setValues(0, nfaces, rgb)
 
 				if trans == True:
-					alpha = 1.0 - flux[m] / N.amax(flux[m])
+					alpha = 1.0 - face_flux / N.amax(face_flux)
 					mat.transparency.setValues(0, nfaces, alpha)
 
 				bind.value = coin.SoMaterialBinding.PER_FACE
 
 			if trans == 'quarter':
 				Xc, Yc, Zc = face_centers(X, Y, Z)
-				mask = (Xc >= 0.0)
+				mask = (Xc >= 0.0)[face_ok]
 
 				transparency = N.where(mask, 1.0, 0.0).astype(float)
 				
