@@ -60,13 +60,10 @@ class SphericalGM(QuadricGM):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
-		if resolution == None:
-			resolution=40.
-		#rng = N.pi + 1./(resolution)
-		#theta, phi = N.ogrid[
-		#	0:rng:1./(resolution),
-		#	0:2*rng:1./(resolution)]
-		
+		if resolution is None:
+			resolution = 40
+		resolution = int(resolution)
+
 		theta = N.vstack(N.linspace(0., N.pi, resolution+1))
 		phi = N.linspace(0., 2.*N.pi, resolution*2+1)
 		
@@ -132,7 +129,8 @@ class HemisphereGM(SphericalGM):
 class CutSphereGM(SphericalGM):
 	"""
 	Trims the SphericalGM by only selecting intersection points inside a
-	bounding volume. This GM still can't supply a mesh of itself.
+	bounding volume. Its mesh (get_scene_graph) is the sphere mesh trimmed to the
+	bounding volume, which needs the surface's global frame.
 	"""
 	def __init__(self, radius=1., bounding_volume=None):
 		"""
@@ -158,6 +156,69 @@ class CutSphereGM(SphericalGM):
 			return N.ones((2, coords.shape[2]), dtype=bool)
 		glob = self._to_global(coords) # 2 by 3 by k
 		return self._bound.in_bounds(glob.transpose(0,2,1).reshape(-1,3)).reshape(2,-1)
+
+	def get_scene_graph(self, resolution=None, frame=None):
+		"""
+		Sphere mesh trimmed to the bounding volume. Mesh points outside the volume are
+		set to NaN (their faces are not drawn); those next to a kept point are first
+		moved along the mesh line onto the volume's surface, so the cut edge is smooth.
+
+		Arguments:
+		resolution - as in SphericalGM.mesh()
+		frame - the 4x4 global frame of the surface. The bounding volume is defined in
+			global coordinates, so the frame is needed to place the mesh. If None, the
+			frame of the latest find_intersections() is used, or the identity.
+		"""
+		if resolution is None:
+			resolution = 40
+		resolution = int(resolution)
+		theta = N.linspace(0., N.pi, resolution+1)
+		phi = N.linspace(0., 2.*N.pi, 2*resolution+1)
+		TH, PH = N.meshgrid(theta, phi, indexing='ij')
+		if self._bound is None:
+			return self._sph_points(TH, PH)
+		if frame is None:
+			frame = getattr(self, '_working_frame', N.eye(4))
+		self._bound.transform_frame(frame)
+
+		def inside(th, ph):
+			loc = N.vstack(self._sph_points(th.ravel(), ph.ravel()))
+			glob = N.dot(frame[:3,:3], loc) + frame[:3,3][:,None]
+			return self._bound.in_bounds(glob.T).reshape(th.shape)
+
+		keep = inside(TH, PH)
+		th_out, ph_out = TH.copy(), PH.copy()
+		moved = N.zeros_like(keep)
+		# Move each dropped point next to a kept one onto the boundary, by bisection
+		# between the two (in the theta, phi parameters).
+		for axis, step in ((0, 1), (0, -1), (1, 1), (1, -1)):
+			nb = N.roll(keep, -step, axis=axis)
+			th_nb, ph_nb = N.roll(TH, -step, axis=axis), N.roll(PH, -step, axis=axis)
+			edge = ~keep & nb & ~moved
+			if axis == 0: # no wrap-around between the poles
+				if step == 1:
+					edge[-1] = False
+				else:
+					edge[0] = False
+			if not edge.any():
+				continue
+			lo_t, lo_p = th_nb[edge], ph_nb[edge] # inside
+			hi_t, hi_p = TH[edge], PH[edge] # outside
+			for _ in range(30):
+				mt, mp = (lo_t + hi_t)/2., (lo_p + hi_p)/2.
+				ins = inside(mt, mp)
+				lo_t, lo_p = N.where(ins, mt, lo_t), N.where(ins, mp, lo_p)
+				hi_t, hi_p = N.where(ins, hi_t, mt), N.where(ins, hi_p, mp)
+			th_out[edge], ph_out[edge] = lo_t, lo_p
+			moved |= edge
+		x, y, z = self._sph_points(th_out, ph_out)
+		drop = ~(keep | moved)
+		for a in (x, y, z):
+			a[drop] = N.nan
+		return x, y, z
+
+	def _sph_points(self, th, ph):
+		return (self._rad*N.sin(th)*N.cos(ph), self._rad*N.sin(th)*N.sin(ph), self._rad*N.cos(th))
 
 class SphericalRectFacet(SphericalGM):
 	'''
@@ -189,7 +250,7 @@ class SphericalRectFacet(SphericalGM):
 		"""
 
 		if resolution is None:
-			resolution = 40.
+			resolution = 40
 		if resolution<2:
 			resolution = 2
 		#x = N.r_[-self.lx/2.: self.lx/2.+self.lx/resolution: self.lx/resolution]

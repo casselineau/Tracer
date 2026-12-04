@@ -63,8 +63,8 @@ class RectFlatQuadricSurfaceGM(FlatQuadricSurfaceGM):
 			resolution = 40
 		points = N.ceil(resolution*self._half_dims.reshape(-1)*2)
 		points[points < 2] = 2 # At least the edges of the range.
-		xs = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], points[0])
-		ys = N.linspace(-self._half_dims[1,0], self._half_dims[1,0], points[1])
+		xs = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], int(points[0]))
+		ys = N.linspace(-self._half_dims[1,0], self._half_dims[1,0], int(points[1]))
 		
 		x, y = N.broadcast_arrays(xs[:,None], ys)
 		z = self.a*x**2 + self.b*y**2 + self.c*x*y + self.d*x +self.e*y + self.f

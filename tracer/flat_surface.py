@@ -35,6 +35,23 @@ class FlatGeometryManager(GeometryManager):
 		norms[:,backside] *= -1
 		return norms
 
+	def infinite_mesh(self, size, resolution=None):
+		"""
+		For rendering only: a square patch of the infinite plane, of side size, centred on
+		the local origin.
+
+		Arguments:
+		size - side of the square, in scene units.
+		resolution - number of mesh cells along each side (default 1: a single face).
+
+		Returns:
+		x, y, z - 2D mesh arrays in local coordinates, as returned by mesh().
+		"""
+		n = 1 if resolution is None else max(int(resolution), 1)
+		s = N.linspace(-size/2., size/2., n+1)
+		x, y = N.broadcast_arrays(s[:,None], s)
+		return [x, y, N.zeros_like(x)]
+
 class FiniteFlatGM(FlatGeometryManager):
 	"""
 	A flat surface clipped by an aperture in its local XY plane. Subclasses
@@ -110,6 +127,9 @@ class RectPlateGM(FiniteFlatGM):
 		'''
 		Cartesian mesh for flat rectangular surfaces
 		'''
+		if resolution is None:
+			resolution = 40 # as in mesh()
+		resolution = int(resolution)
 		xs = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
 		ys = N.linspace(-self._half_dims[1,0], self._half_dims[1,0], resolution+1)
 
@@ -154,32 +174,34 @@ class ExtrudedRectPlateGM(RectPlateGM):
 			coordinate (respectively) of point (i,j) in the mesh.
 		As the surface is picewise defined, the mesh returns a series of arrays.
 		"""
-		if resolution == None:
+		if resolution is None:
 			resolution = 40
+		resolution = int(resolution)
+		cx, cy = N.ravel(self.extr_center)[:2]
 
 		# Bottom:
 		xs_bot = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys_bot = N.linspace(-self._half_dims[1,0], self.extr_center[1]-self.extr_half_dims[1,0], resolution+1)
+		ys_bot = N.linspace(-self._half_dims[1,0], cy-self.extr_half_dims[1,0], resolution+1)
 		x_bot, y_bot = N.broadcast_arrays(xs_bot[:,None], ys_bot)
 		z_bot = N.zeros_like(x_bot)
 
 		# Middle left:
-		xs_mid_left = N.linspace(-self._half_dims[0,0], self.extr_center[0]-self.extr_half_dims[0,0], resolution+1)
-		ys_mid_left = N.linspace(self.extr_center[1]-self.extr_half_dims[1,0], self.extr_center[1]+self.extr_half_dims[1,0], resolution+1)
+		xs_mid_left = N.linspace(-self._half_dims[0,0], cx-self.extr_half_dims[0,0], resolution+1)
+		ys_mid_left = N.linspace(cy-self.extr_half_dims[1,0], cy+self.extr_half_dims[1,0], resolution+1)
 
 		x_mid_left, y_mid_left = N.broadcast_arrays(xs_mid_left[:,None], ys_mid_left)
 		z_mid_left = N.zeros_like(x_mid_left)
 
 		# Middle right:
-		xs_mid_right = N.linspace(self.extr_center[0]+self.extr_half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys_mid_right = N.linspace(self.extr_center[1]-self.extr_half_dims[1,0], self.extr_center[1]+self.extr_half_dims[1,0], resolution+1)
+		xs_mid_right = N.linspace(cx+self.extr_half_dims[0,0], self._half_dims[0,0], resolution+1)
+		ys_mid_right = N.linspace(cy-self.extr_half_dims[1,0], cy+self.extr_half_dims[1,0], resolution+1)
 
 		x_mid_right, y_mid_right = N.broadcast_arrays(xs_mid_right[:,None], ys_mid_right)
 		z_mid_right = N.zeros_like(x_mid_right)
 
 		# Top:
 		xs_top = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys_top = N.linspace(self.extr_center[1]+self.extr_half_dims[1,0], self._half_dims[1,0], resolution+1)
+		ys_top = N.linspace(cy+self.extr_half_dims[1,0], self._half_dims[1,0], resolution+1)
 
 		x_top, y_top = N.broadcast_arrays(xs_top[:,None], ys_top)
 		z_top = N.zeros_like(x_top)
@@ -187,25 +209,29 @@ class ExtrudedRectPlateGM(RectPlateGM):
 		return x_bot, y_bot, z_bot, x_mid_left, y_mid_left, z_mid_left, x_mid_right, y_mid_right, z_mid_right, x_top, y_top, z_top
 	  
 	def get_fluxmap(self,eners, local_coords, resolution):
+		if resolution is None:
+			resolution = 40
+		resolution = int(resolution)
+		cx, cy = N.ravel(self.extr_center)[:2]
 		# Bottom:
 		xs_bot = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys_bot = N.linspace(-self._half_dims[1,0], self.extr_center[1]-self.extr_half_dims[1,0], resolution+1)
+		ys_bot = N.linspace(-self._half_dims[1,0], cy-self.extr_half_dims[1,0], resolution+1)
 		eners_bot = N.histogram2d(local_coords[0], local_coords[1], bins=[xs_bot, ys_bot], weights=eners)[0]
 		dxs_bot = N.tile(N.abs(xs_bot[1:]-xs_bot[:-1]), (len(ys_bot)-1,1))
 		dys_bot = N.tile(N.abs(ys_bot[1:]-ys_bot[:-1]), (len(xs_bot)-1,1)).T
 		areas_bot = dxs_bot*dys_bot
 		flux_bot = eners_bot/areas_bot
 		# Middle left:
-		xs_mid_left = N.linspace(-self._half_dims[0,0], self.extr_center[0]-self.extr_half_dims[0,0], resolution+1)
-		ys_mid_left = N.linspace(self.extr_center[1]-self.extr_half_dims[1,0], self.extr_center[1]+self.extr_half_dims[1,0], resolution+1)
+		xs_mid_left = N.linspace(-self._half_dims[0,0], cx-self.extr_half_dims[0,0], resolution+1)
+		ys_mid_left = N.linspace(cy-self.extr_half_dims[1,0], cy+self.extr_half_dims[1,0], resolution+1)
 		eners_mid_left = N.histogram2d(local_coords[0], local_coords[1], bins=[xs_mid_left, ys_mid_left], weights=eners)[0]
 		dxs_mid_left = N.tile(N.abs(xs_mid_left[1:]-xs_mid_left[:-1]), (len(ys_mid_left)-1,1))
 		dys_mid_left = N.tile(N.abs(ys_mid_left[1:]-ys_mid_left[:-1]), (len(xs_mid_left)-1,1)).T
 		areas_mid_left = dxs_mid_left*dys_mid_left
 		flux_mid_left = eners_mid_left/areas_mid_left
 		# Middle right:
-		xs_mid_right = N.linspace(self.extr_center[0]+self.extr_half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys_mid_right = N.linspace(self.extr_center[1]-self.extr_half_dims[1,0], self.extr_center[1]+self.extr_half_dims[1,0], resolution+1)
+		xs_mid_right = N.linspace(cx+self.extr_half_dims[0,0], self._half_dims[0,0], resolution+1)
+		ys_mid_right = N.linspace(cy-self.extr_half_dims[1,0], cy+self.extr_half_dims[1,0], resolution+1)
 		eners_mid_right = N.histogram2d(local_coords[0], local_coords[1], bins=[xs_mid_right, ys_mid_right], weights=eners)[0]
 		dxs_mid_right = N.tile(N.abs(xs_mid_right[1:]-xs_mid_right[:-1]), (len(ys_mid_right)-1,1))
 		dys_mid_right = N.tile(N.abs(ys_mid_right[1:]-ys_mid_right[:-1]), (len(xs_mid_right)-1,1)).T
@@ -213,7 +239,7 @@ class ExtrudedRectPlateGM(RectPlateGM):
 		flux_mid_right = eners_mid_right/areas_mid_right
 		# Top:
 		xs_top = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys_top = N.linspace(self.extr_center[1]+self.extr_half_dims[1,0], self._half_dims[1,0], resolution+1)
+		ys_top = N.linspace(cy+self.extr_half_dims[1,0], self._half_dims[1,0], resolution+1)
 		eners_top = N.histogram2d(local_coords[0], local_coords[1], bins=[xs_top, ys_top], weights=eners)[0]
 		dxs_top = N.tile(N.abs(xs_top[1:]-xs_top[:-1]), (len(ys_top)-1,1))
 		dys_top = N.tile(N.abs(ys_top[1:]-ys_top[:-1]), (len(xs_top)-1,1)).T
@@ -226,8 +252,8 @@ class PerforatedRectPlateGM(RectPlateGM):
 
 	def __init__(self, width, height, extr_centers, extr_radii):
 		'''
-		extr_centers (2,n) is an array of n 2 component center of circular perforation locations in locall coordiantes
-		extr_radii is (1,n) array of radii, one for each center.
+		extr_centers (n,2) is an array of n 2 component centers of circular perforations, in local coordinates (one row per perforation).
+		extr_radii is (n,) array of radii, one for each center.
 		IMPORTANT: for now, perforations cannot be partly in the plate as the rendering is not ready.
 		'''
 		RectPlateGM.__init__(self, width, height)
@@ -256,16 +282,9 @@ class PerforatedRectPlateGM(RectPlateGM):
 			coordinate (respectively) of point (i,j) in the mesh.
 		As the surface is picewise defined, the mesh returns a series of arrays.
 		"""
-		if resolution == None:
+		if resolution is None:
 			resolution = 16*4+1
-
-		xs, ys = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1), N.linspace(-self._half_dims[1,0], self._half_dims[1,0], resolution+1)
-		X, Y = N.broadcast_arrays(xs[:, None], ys)
-
-		points = N.array([N.hstack(X),N.hstack(Y)])
-
-		dist_to_centers = N.sqrt(N.sum((points[:,:, None] - self.extr_centers[:, None, :]) ** 2,
-									   axis=0))  # distance to center of perforations
+		resolution = max(int(resolution), 5)
 
 		angs = N.linspace(0., 2.*N.pi, resolution)
 
@@ -420,157 +439,48 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 			inside &= x <= self.x_cut
 		return inside
 
-	def mesh(self, resolution):
-		if resolution == None:
+	def _strips(self, resolution):
+		"""
+		Mesh/fluxmap grid: rows are strips along x from -Re to the cut, spaced more densely
+		towards the round end; columns divide each strip's chord, t in [-1, 1] times the
+		half chord sqrt(Re**2 - x**2). Works for any cut position, and without a cut.
+		"""
+		if resolution is None:
 			resolution = 30
-		else:
-			resolution = int(N.ceil((resolution)/3.)*3)
+		resolution = max(int(resolution), 2)
+		x_max = self._Re if self.x_cut is None else min(self.x_cut, self._Re)
+		u = (1. - N.cos(N.linspace(0., N.pi, resolution+1)))/2.
+		xs = -self._Re + (x_max + self._Re)*u
+		ts = N.linspace(-1., 1., resolution+1)
+		return xs, ts
 
-		dangcut = N.arccos(self.x_cut/self._Re)
-		if dangcut<(N.pi/2.):
+	def _half_chord(self, x):
+		return N.sqrt(N.clip(self._Re**2 - x**2, 0., None))
 
-			angcut1 = N.arange(0., dangcut, dangcut/(resolution/3))
-			angdisk = N.arange(dangcut, 2.*N.pi-dangcut, 2.*(N.pi-dangcut)/(resolution/3))
-			angcut2 = N.linspace(2.*N.pi-dangcut, 2.*N.pi, (resolution/3)+1)
+	def mesh(self, resolution=None):
+		"""
+		Represent the surface as a mesh in local coordinates: strips along x, each
+		spanning the chord of the disk.
 
-			rs = self._Re/resolution*N.arange(0, resolution+1)
-
-			xs = N.linspace(0., self.x_cut, resolution+1)
-
-			xcut1 = N.tile(xs, (len(angcut1),1)).T
-			xcut2 = N.tile(xs, (len(angcut2),1)).T
-			ycut1 = N.vstack(xs)*N.tan(angcut1)
-			ycut2 = N.vstack(xs)*N.tan(angcut2)
-			zcut1 = N.zeros_like(xcut1)
-			zcut2 = N.zeros_like(xcut2)
-
-			xdisk = N.outer(rs, N.cos(angdisk))
-			ydisk = N.outer(rs, N.sin(angdisk))
-			zdisk = N.zeros_like(xdisk)
-		
-			x = N.concatenate((xcut1, xdisk, xcut2), axis=1)
-			y = N.concatenate((ycut1, ydisk, ycut2), axis=1)
-			z = N.concatenate((zcut1, zdisk, zcut2), axis=1)
-
-		else:
-			angs = N.linspace(dangcut, 2.*N.pi-dangcut,resolution+1)
-			x = N.zeros((resolution+1,resolution+1))
-			y = N.zeros_like(x)
-			z = N.zeros_like(x)
-			for i in range(x.shape[0]):
-				rs = N.linspace(self.x_cut/N.cos(angs[i]), self._Re, resolution+1)
-				x[i] = rs*N.cos(angs[i])
-				y[i] = rs*N.sin(angs[i])
+		Returns:
+		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
+			coordinate (respectively) of point (i,j) in the mesh.
+		"""
+		xs, ts = self._strips(resolution)
+		x = N.tile(xs[:,None], (1, len(ts)))
+		y = self._half_chord(xs)[:,None]*ts[None,:]
+		z = N.zeros_like(x)
 		return x, y, z
 
 	def get_fluxmap(self, eners, local_coords, resolution):
-
-		if resolution == None:
-			resolution = 30
-		else:
-			resolution = int(N.ceil(resolution/3.)*3)
-
-		flux = N.zeros(resolution**2)
-
-		if len(eners) == 0:
-			return flux
-
-		local_rads = N.sqrt(N.sum(local_coords[:2]**2, axis=0))
-		local_angs = N.arctan2(local_coords[1], local_coords[0])
-		local_angs[local_angs<0.] = local_angs[local_angs<0.]+2.*N.pi
-
-		dangcut = N.arccos(self.x_cut/self._Re)
-
-		if dangcut<(N.pi/2.):
-
-			angcut1 = N.arange(0., dangcut, dangcut/(resolution/3))
-			angdisk = N.arange(dangcut, 2.*N.pi-dangcut, 2.*(N.pi-dangcut)/(resolution/3))
-			angcut2 = N.linspace(2.*N.pi-dangcut, 2.*N.pi, (resolution/3)+1)
-
-			angs = N.hstack((angcut1, angdisk, angcut2))
-
-			rs = N.linspace(0., self._Re, resolution+1)
-	
-			xs = N.linspace(0., self.x_cut, resolution+1)
-
-			# Treat differently the disk region and the cut region	
-			# Disk region: bin according to radii and angle
-			disk = angs[resolution/3:2*resolution/3+1]
-			enersdisk = N.histogram2d(local_rads, local_angs, bins=[rs, disk], weights=eners)[0]
-			drs = N.tile(rs[1:]-rs[:-1], (len(disk)-1,1)).T
-			ravgs = N.tile((rs[1:]+rs[:-1])/2., (len(disk)-1,1)).T
-			dangs = N.tile(N.abs(disk[1:]-disk[:-1]), (len(rs)-1,1))
-			areas = drs*ravgs*dangs
-			fluxdisk = N.hstack(enersdisk/areas)
-		
-			# Cut region: bin according to x coord and angle
-			cut1 = angs<=dangcut
-			enerscut1 = N.histogram2d(local_coords[0], local_angs, bins=[xs, angs[cut1]], weights=eners)[0]
-			dxs = N.tile(xs[1:]-xs[:-1], (len(angs[cut1])-1,1))
-			dys = (xs[:-1]*N.vstack(N.tan(angs[cut1][:-1]))+xs[1:]*N.vstack(N.tan(angs[cut1][1:])/2.))
-			areas = N.abs(dxs*dys)
-			fluxcut1 = N.hstack(enerscut1/areas.T)
-		
-			cut2 = angs>=(2.*N.pi-dangcut)
-			enerscut2 = N.histogram2d(local_coords[0], local_angs, bins=[xs, angs[cut2]], weights=eners)[0]
-			dxs = N.tile(xs[1:]-xs[:-1], (len(angs[cut2])-1,1))
-			dys = (xs[:-1]*N.vstack(N.tan(angs[cut2][:-1]))+xs[1:]*N.vstack(N.tan(angs[cut2][1:])/2.))
-
-			areas = N.abs(dxs*dys)
-			fluxcut2 = N.hstack(enerscut2/areas.T)
-
-			for i in range(len(flux)//3):
-				idx = resolution/3
-				flux[resolution*i:resolution*i+idx] = fluxcut1[idx*i:idx*(i+1)]
-				flux[resolution*i+idx:resolution*i+2*idx] = fluxdisk[idx*i:idx*(i+1)]
-				flux[resolution*i+2*idx:resolution*i+3*idx] = fluxcut2[idx*i:idx*(i+1)]
-
-		else:
-			flux = N.zeros(resolution**2)
-			angs = N.linspace(dangcut, 2.*N.pi-dangcut, resolution+1)
-			x,y,z = self.mesh(resolution)
-
-			xA = x[:-1,:-1]
-			xB = x[:-1,1:]
-			xC = x[1:,1:]
-			xD = x[1:,:-1]
-			yA = y[:-1,:-1]
-			yB = y[:-1,1:]
-			yC = y[1:,1:]
-			yD = y[1:,:-1]
-			a = N.sqrt((xB-xA)**2+(yB-yA)**2)
-			b = N.sqrt((xC-xB)**2+(yC-yB)**2)
-			c = N.sqrt((xD-xC)**2+(yD-yC)**2)
-			d = N.sqrt((xA-xD)**2+(yA-yD)**2)
-
-			p = N.sqrt((xC-xA)**2+(yC-yA)**2)
-			q = N.sqrt((xD-xB)**2+(yD-yB)**2)
-
-			# Quadrilateral area:
-			areas = 0.25*N.sqrt(4.*p**2*q**2-(b**2+d**2-a**2-c**2)**2)
-
-			# Add the disk cap that is unaccounted for to the last element
-			areas[:,-1] += (angs[1:]-angs[:-1])/2.*self._Re**2-b[:,-1]/2.*self._Re*N.cos(N.arcsin(b[:,-1]/(2.*self._Re)))
-
-			# Binning:
-			for i in range(int(resolution)):
-				# Separations lines equation coefficients:
-				a_seps = N.tile((y[i+1]-y[i])/(x[i+1]-x[i]), (local_coords.shape[1],1))
-				b_seps = y[i]-a_seps*x[i]
-				# Equation of the line from the origin goping through the hit coordinate:
-				local_a = local_coords[1]/local_coords[0]
-				# Intersection with the "radial" separations:
-				local_inters_x = b_seps/(N.vstack(local_a)-a_seps)
-				local_inters_x[N.isnan(local_inters_x)] = self.x_cut
-				local_inters_y = N.vstack(local_a)*local_inters_x
-				inter_rads = N.vstack(N.sqrt(local_inters_x**2+local_inters_y**2))
-								
-				in_wedge = N.logical_and((local_angs>=angs[i]), (local_angs<angs[i+1]))
-
-				if in_wedge.any():
-					inter_rads[:,-1] = self._Re # to grab the hits that are beyond the last separation but before the end of the disk.
-					in_bins = N.logical_and((N.vstack(local_rads)>=inter_rads[:,:-1]),(N.vstack(local_rads)<inter_rads[:,1:]))
-
-					#flux[i*resolution:(i+1)*resolution] = N.sum(N.vstack(eners)*in_bins, axis=0)/areas[i]
-					flux[i:resolution**2:resolution] = N.sum(N.vstack(eners)*in_bins, axis=0)/areas[i]
-		return flux
+		"""Flux on the cells of mesh(resolution), in the same (row-major) order."""
+		xs, ts = self._strips(resolution)
+		x, y = local_coords[0], local_coords[1]
+		h = self._half_chord(x)
+		t = N.divide(y, h, out=N.zeros_like(y), where=h > 0.)
+		eners = N.histogram2d(x, t, bins=[xs, ts], weights=eners)[0]
+		# Exact cell areas: dt * integral of the half chord over the strip.
+		R = self._Re
+		F = (xs*self._half_chord(xs) + R**2*N.arcsin(N.clip(xs/R, -1., 1.)))/2.
+		areas = N.outer(F[1:] - F[:-1], ts[1:] - ts[:-1])
+		return N.hstack(eners/areas)

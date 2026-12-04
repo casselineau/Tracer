@@ -111,11 +111,12 @@ class AssembledObject(Assembly):
 		"""
 		return N.ones((len(self.surfaces), rays.get_num_rays()), dtype=bool)
 
-	def get_scene_graph(self,resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None):
+	def get_scene_graph(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, infinite_size=None):
+		"""Coin3D scene graph of the object's surfaces; arguments as in Surface.get_scene_graph()."""
 		n = self.get_scene_graph_transform()
 		if self.surfaces is not None:
 			for sfc in self.surfaces:
-				n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax))
+				n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
 
 		return n
 

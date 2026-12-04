@@ -150,74 +150,57 @@ class Assembly(HasFrame):
 			if hasattr(s.get_optics_manager(), 'reset'):
 				s.get_optics_manager().reset()
 
-	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, bounding_boxes):
+	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size=None):
+		"""
+		Coin3D scene graph of the assembly. With bounding_boxes, the axis-aligned
+		boxes of the BoundaryBox boundaries of every object in this assembly and its
+		sub-assemblies are drawn as black wireframes, in global coordinates.
+		Other arguments as in Surface.get_scene_graph().
+		"""
 		from pivy import coin
 		n0 = coin.SoSeparator()
 		n = self.get_scene_graph_transform()
 
+		# Boxes are in global coordinates: drawn once, here, outside the
+		# assembly transforms, so the sub-assemblies do not draw them.
 		for asm in self._assemblies:
-			n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, bounding_boxes))
+			n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, False, infinite_size))
 
-		boundaries = []
 		for obj in self._objects:
-			n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax))
-			boundaries += [obj.get_boundaries()]
+			n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
 		n0.addChild(n)
 
 		if bounding_boxes:
-			for i, bs in enumerate(boundaries):
-				coords = []
-				nedges = []
-				for b in bs:
-					minp, maxp = b._AABB - b._temp_frame[:3,3]
-					# base
-					coords.extend([(minp[0], minp[1], minp[2]), \
-								   (maxp[0], minp[1], minp[2]), \
-								   (maxp[0], maxp[1], minp[2]), \
-								   (minp[0], maxp[1], minp[2]), \
-								   (minp[0], minp[1], minp[2])])
-					nedges.append(5)
-					# columns
-					coords.extend([(minp[0], minp[1], minp[2]), \
-								   (minp[0], minp[1], maxp[2]), \
-								   (maxp[0], minp[1], minp[2]), \
-								   (maxp[0], minp[1], maxp[2]), \
-								   (maxp[0], maxp[1], minp[2]), \
-								   (maxp[0], maxp[1], maxp[2]), \
-								   (minp[0], maxp[1], minp[2]), \
-								   (minp[0], maxp[1], maxp[2])])
-					nedges.extend((2, 2, 2, 2))
-					# roof
-					coords.extend([(minp[0], minp[1], maxp[2]), \
-								   (maxp[0], minp[1], maxp[2]), \
-								   (maxp[0], maxp[1], maxp[2]), \
-								   (minp[0], maxp[1], maxp[2]), \
-								   (minp[0], minp[1], maxp[2])])
-					nedges.append(5)
-
-					coords = N.reshape(N.ravel(coords), (-1, 3))
-					nedges = N.ravel(nedges)
-
-					bb = coin.SoSeparator()
-
-					ma1 = coin.SoMaterial()
-					ma1.diffuseColor = (0., 0., 0.)
-					bb.addChild(ma1)
-
-					ds = coin.SoDrawStyle()
-					ds.style = ds.LINES
-					ds.lineWidth = 1
-					bb.addChild(ds)
-
-					co = coin.SoCoordinate3()
-					co.point.setValues(0, len(coords), coords)
-					bb.addChild(co)
-
-					ls = coin.SoLineSet()
-					ls.numVertices.setValues(0, len(nedges), nedges)
-					bb.addChild(ls)
-
-					n0.addChild(bb)
+			coords, nedges = [], []
+			for obj in self.get_objects():
+				for b in obj.get_boundaries():
+					if not hasattr(b, '_AABB'):
+						continue # only boxes have an axis-aligned box to draw
+					(x0, y0, z0), (x1, y1, z1) = N.asarray(b._AABB, dtype=float)
+					# base and roof loops, then the 4 columns
+					coords += [(x0,y0,z0), (x1,y0,z0), (x1,y1,z0), (x0,y1,z0), (x0,y0,z0)]
+					coords += [(x0,y0,z1), (x1,y0,z1), (x1,y1,z1), (x0,y1,z1), (x0,y0,z1)]
+					nedges += [5, 5]
+					for x, y in ((x0,y0), (x1,y0), (x1,y1), (x0,y1)):
+						coords += [(x,y,z0), (x,y,z1)]
+						nedges.append(2)
+			if coords:
+				coords = [tuple(map(float, c)) for c in coords]
+				bb = coin.SoSeparator()
+				ma1 = coin.SoMaterial()
+				ma1.diffuseColor = (0., 0., 0.)
+				bb.addChild(ma1)
+				ds = coin.SoDrawStyle()
+				ds.style = ds.LINES
+				ds.lineWidth = 1
+				bb.addChild(ds)
+				co = coin.SoCoordinate3()
+				co.point.setValues(0, len(coords), coords)
+				bb.addChild(co)
+				ls = coin.SoLineSet()
+				ls.numVertices.setValues(0, len(nedges), nedges)
+				bb.addChild(ls)
+				n0.addChild(bb)
 		return n0
 		
 # vim: ts=4

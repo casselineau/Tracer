@@ -77,8 +77,8 @@ class ParabolicDishGM(Paraboloid):
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
 		if resolution is None:
-			#resolution = 2*N.pi*self._R / 40
-			resolution = 40.
+			resolution = 40
+		resolution = int(resolution)
 		# Generate a circular-edge mesh using polar coordinates.
 		r_end = self._R*(1+1./resolution)
 		rs = N.r_[0:r_end:self._R/resolution]
@@ -99,6 +99,9 @@ class ParabolicDishGM(Paraboloid):
 		rads = N.sqrt(N.sum(local_coords[:2]**2., axis=0))
 		angs = N.arctan2(local_coords[1], local_coords[0])
 		angs[angs<0.] = angs[angs<0.]+2.*N.pi
+		if resolution is None:
+			resolution = 40
+		resolution = int(resolution)
 
 		# Generate a circular-edge mesh using polar coordinates.
 		r_end = self._R*(1.+1./resolution)
@@ -140,6 +143,30 @@ class HexagonalParabolicDishGM(Paraboloid):
 		abs_x = N.abs(coords[:,0])
 		abs_y = N.abs(coords[:,1])
 		return (abs_x <= N.sqrt(3)*self._R/2.) & (abs_y <= self._R - N.tan(N.pi/6.)*abs_x)
+
+	def mesh(self, resolution=None):
+		"""
+		Represent the surface as a mesh in local coordinates. Polar grid: the angles
+		divide each of the six sectors between hexagon corners (at 30 + k*60 degrees)
+		evenly, and the radius at each angle runs from the centre to the hexagon edge.
+
+		Returns:
+		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
+			coordinate (respectively) of point (i,j) in the mesh.
+		"""
+		if resolution is None:
+			resolution = 40
+		resolution = max(int(resolution), 6)
+		per_sector = max(int(N.ceil(resolution/6.)), 1)
+		angs = N.linspace(N.pi/6., N.pi/6. + 2.*N.pi, 6*per_sector + 1)
+		apothem = N.sqrt(3.)*self._R/2.
+		local = N.mod(angs + N.pi/6., N.pi/3.) - N.pi/6. # angle to the normal of the nearest side
+		r_edge = apothem/N.cos(local)
+		ts = N.linspace(0., 1., resolution + 1)
+		x = N.outer(ts, r_edge*N.cos(angs))
+		y = N.outer(ts, r_edge*N.sin(angs))
+		z = self.a*x**2 + self.b*y**2
+		return x, y, z
 
 class RectangularParabolicDishGM(Paraboloid):
 	"""
