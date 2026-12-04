@@ -162,11 +162,18 @@ class TestLambertian(unittest.TestCase):
         self.assertTrue(N.all(outg.get_directions()[2] >= 0.))
     
     def test_without_absorptivity(self):
-        """Perfect mirroring works"""
-        reflective = optics_callables.Reflective(0)
+        """A non-absorbing Lambertian keeps all the energy and reflects into the upper hemisphere"""
+        lamb = optics_callables.Lambertian(0.)
         self.gm.select_rays(N.arange(4))
-        outg = reflective(self.gm, self._bund, N.arange(4))
+        outg = lamb(self.gm, self._bund, N.arange(4))
+
+        correct_pts = N.zeros((3,4))
+        correct_pts[:2,0] = 1
+        N.testing.assert_array_equal(outg.get_vertices(), correct_pts)
         N.testing.assert_array_equal(outg.get_energy(), N.r_[100, 200, 300, 400])
+        N.testing.assert_array_equal(outg.get_parents(), N.arange(4))
+        N.testing.assert_allclose(N.linalg.norm(outg.get_directions(), axis=0), 1.)
+        self.assertTrue(N.all(outg.get_directions()[2] >= 0.))
     
     def test_receiver(self):
         """A receiver memorizes all lifetime hits"""

@@ -36,12 +36,27 @@ class TestParabolicDish(unittest.TestCase):
         N.testing.assert_array_equal(misses, N.r_[False, False, True, True])
     
     def test_mesh(self):
-        """Parabolic dish mesh looks OK"""
+        """
+        The dish mesh is a closed polar grid on the paraboloid: rows of constant radius from the
+        centre to the rim (radius 2.5 for a diameter of 5), columns of constant angle going once
+        around, no point outside the rim.
+        """
         p = ParabolicDishGM(5, 3)
-        x, y, z = p.mesh(5)
-        
-        N.testing.assert_array_almost_equal(z, p.a*(x**2 + y**2))
-        self.assertFalse(~N.any(x**2 + y**2 <= 6.25)) # Somehow thsi got over a strange floating point error...
+        R = 2.5
+        for res in (5, 7, 40):
+            with self.subTest(resolution=res):
+                x, y, z = p.mesh(res)
+                self.assertEqual(x.shape, (res + 1, res + 1))
+                N.testing.assert_allclose(z, p.a*(x**2 + y**2))
+                r = N.hypot(x, y)
+                # Rows: radii from 0 to the rim in equal steps, every point of a row on its circle.
+                N.testing.assert_allclose(r, N.tile(N.linspace(0., R, res + 1)[:,None], (1, res + 1)), atol=1e-12)
+                self.assertTrue((r <= R*(1. + 1e-12)).all())
+                # Columns: equal angular steps going once around, last column closing on the first.
+                angs = N.unwrap(N.arctan2(y[-1], x[-1]))
+                N.testing.assert_allclose(N.diff(angs), 2.*N.pi/res)
+                N.testing.assert_allclose(x[:,-1], x[:,0], atol=1e-12)
+                N.testing.assert_allclose(y[:,-1], y[:,0], atol=1e-12)
 
 class TestHexDish(unittest.TestCase):
     def runTest(self):

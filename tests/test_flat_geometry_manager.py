@@ -44,10 +44,11 @@ class TestFlatGeomManagerInterface(unittest.TestCase):
         pts = self.gm.get_intersection_points_global()
         N.testing.assert_array_equal(pts, correct_pts)
         
-    def select_rays_inters(self):
+    def test_select_rays_inters(self):
         """Correct intersections when some rays not selected"""
         correct_pts = N.zeros((3,2))
         correct_pts[:2,0] = 1
+        self.gm.select_rays(N.r_[0,2])
         pts = self.gm.get_intersection_points_global()
         N.testing.assert_array_equal(pts, correct_pts)
 
