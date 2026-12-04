@@ -812,3 +812,32 @@ def spectral_band_axisymmetrical_thermal_emission_source(positions, normals, are
 
 	return rayb
 
+
+def make_polychromatic(bundle, grid, spectra):
+	"""
+	Make a ray bundle polychromatic (see tracer.spectral): set its wavelength grid and the
+	spectrum of each ray, and set the ray energies to the integrals of the spectra.
+
+	Arguments:
+	bundle - the RayBundle to modify (in place).
+	grid - 1D increasing wavelength grid.
+	spectra - spectral power at the grid nodes: 1D (one spectrum, the same shape for every ray,
+		scaled so that each ray keeps its current energy) or 2D (len(grid), n_rays), one
+		spectrum per ray, energy then set to its integral.
+
+	Returns the bundle.
+	"""
+	from tracer import spectral
+	grid = N.asarray(grid, dtype=float)
+	spectra = N.asarray(spectra, dtype=float)
+	n = bundle.get_num_rays()
+	if spectra.ndim == 1:
+		shape = spectra/spectral.integrate(spectra, grid)
+		energy = bundle.get_energy() if bundle.has_property('energy') and bundle.get_energy() is not None else N.ones(n)
+		spectra = shape[:, None]*energy[None, :]
+	if not bundle.has_property('spectra'):
+		bundle._create_property('spectra', None)
+	bundle.spectral_grid = grid
+	bundle.set_spectra(spectra)
+	bundle.set_energy(spectral.integrate(spectra, grid))
+	return bundle

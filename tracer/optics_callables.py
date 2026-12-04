@@ -2,7 +2,7 @@
 # A collection of callables and tools for creating them, that may be used for
 # the optics-callable part of a Surface object.
 
-from tracer import optics, ray_bundle, sources
+from tracer import optics, ray_bundle, sources, spectral
 from .spatial_geometry import rotation_to_z
 import numpy as N
 from scipy.interpolate import RegularGridInterpolator
@@ -30,7 +30,8 @@ By defaults all accountants store ray positions for now as fluxmapping is the ba
 	- Absorption accountant: counts what is absorbed locally. Receiver
 	- Scattered accountant: counts what leaves the interaction. Scatterer
 	- Spectral accountant: stores ray wavelengths. Spectro
-	- Polychromatic accountant: stores ray spectra. Polychromatic
+	- Polychromatic absorption accountant: stores the absorbed spectra. PolychromaticAbsorber
+	- Polychromatic attenuation accountant: stores the spectra lost in the medium. PolychromaticAttenuator
 - Location accountant: stores the hits
 - Directions accounting:
 	- Direction accountant: incident direction stored. Directional
@@ -41,11 +42,12 @@ Option: Use the capital letters instead of teh full name?
 SpectroDirectionalReceiver (SDR): stores the hit location, absorbed energy, direction and wavelength of the rays
 BidirectionalScatterer (BS): stores the hit location, the incident and scattering direction of the rays.
 
-Polychromatic optical managers: figure-out how to declare and maintain spectra throughout the simulations without 
-storing excessive wavelength information
-Spectra could be declared in the optics and used as reference. 
-Ideally, the full simulation uses the exact same spectral description and each element has its own values for the 
-relevant properties. This would make a spectrum Class useful as a single reference.
+Polychromatic optical managers (done, see tracer.spectral): each bundle has one wavelength grid
+(spectral_grid) and each ray a piecewise linear spectrum on it (spectra); the energy is its integral.
+Optics with tabulated spectral properties refine the grid with their wavelengths (lossless), bundles
+with different grids are joined on the merged grid. Non-dispersive optics only: refractive optics
+with wavelength-dependent materials reject polychromatic rays. Not done: spectrally dependent
+scattering (mu_s(lambda), g(lambda)), e.g. with spectral weighting of a single sampled path.
 
 Optical behaviours: dictates how ras are handled
 - Incident directions: 
@@ -89,6 +91,41 @@ def copy_optical_manager(opt):
 	if hasattr(newopt, 'reset'):
 		newopt.reset()
 	return newopt
+
+def scale_spectra(outg, factor):
+	"""
+	Keep the spectra of a polychromatic bundle consistent with its energy (see tracer.spectral).
+
+	Arguments:
+	outg - outgoing bundle; nothing is done if it carries no spectra.
+	factor - fraction applied to the spectra: scalar or per ray (n_rays,) for a grey change, the
+		energy having been scaled by the same factor; or per wavelength and ray (n_wl, n_rays),
+		in which case the energy is set to the integral of the new spectra.
+	"""
+	if not outg.has_property('spectra') or outg.get_spectra() is None:
+		return
+	factor = N.asarray(factor, dtype=float)
+	spectra = outg.get_spectra()*factor # new array: never modifies the parent bundle's spectra
+	outg.set_spectra(spectra)
+	if factor.ndim == 2:
+		outg.set_energy(spectral.integrate(spectra, outg.spectral_grid))
+
+def spectra_on_refined_grid(rays, selector, wavelengths):
+	"""
+	Grid of a polychromatic bundle refined with the wavelengths an optics property is tabulated
+	on (within the bundle's range), and the spectra of the selected rays resampled on it
+	(lossless). The incoming bundle is not modified.
+
+	Returns grid, spectra (len(grid), len(selector)).
+	"""
+	grid = rays.spectral_grid
+	new = spectral.merge_grids(grid, wavelengths, within=(grid[0], grid[-1]))
+	return new, spectral.resample(rays.get_spectra(selector), grid, new)
+
+def reject_polychromatic(optics_manager, rays, reason):
+	"""Raise a ValueError if rays are polychromatic: the optics manager does not support them."""
+	if spectral.is_polychromatic(rays):
+		raise ValueError('%s does not support polychromatic rays: %s' % (type(optics_manager).__name__, reason))
 
 class Transparent(object):
 	"""
@@ -179,8 +216,7 @@ class AngularVariation(object):
 		return value
 
 	def _scale_spectra(self, outg, fraction):
-		if outg.has_property('spectra'):
-			outg._spectra *= fraction
+		scale_spectra(outg, fraction)
 
 class Reflective(AngularVariation):
 	"""
@@ -249,18 +285,40 @@ class Lambertian(AngularVariation):
 		return outg
 
 class Reflective_spectral(object):
+	"""
+	Specular reflections off an opaque surface whose absorptance depends on wavelength,
+	interpolated linearly (constant beyond the table) from tabulated values.
+
+	Rays with one wavelength each (property wavelengths) have their energy scaled by the
+	reflectance at their wavelength. Polychromatic rays (see tracer.spectral) have their grid
+	refined with the table's wavelengths and their spectra scaled node by node.
+
+	Arguments:
+	absorptances - absorptance at each of the wavelengths.
+	wavelengths - increasing wavelengths of the table.
+	"""
 	def __init__(self, absorptances, wavelengths):
-		self._wavelengths = wavelengths
-		self._absorptances = absorptances
+		self._wavelengths = N.asarray(wavelengths, dtype=float)
+		self._absorptances = N.asarray(absorptances, dtype=float)
 
 	def __call__(self, geometry, rays, selector):
+		directions = optics.reflections(rays.get_directions(selector=selector), geometry.get_normals())
+		if spectral.is_polychromatic(rays):
+			grid, spectra = spectra_on_refined_grid(rays, selector, self._wavelengths)
+			spectra = spectra*(1. - N.interp(grid, self._wavelengths, self._absorptances))[:, None]
+			return rays.inherit(selector,
+							vertices=geometry.get_intersection_points_global(),
+							direction=directions,
+							energy=spectral.integrate(spectra, grid),
+							spectra=spectra,
+							spectral_grid=grid,
+							parents=selector)
 		energy = rays.get_energy(selector)
 		wavelengths = rays.get_wavelengths(selector)
 		energy = energy * (1. - N.interp(wavelengths, self._wavelengths, self._absorptances))
 		outg = rays.inherit(selector,
 							vertices=geometry.get_intersection_points_global(),
-							direction=optics.reflections(rays.get_directions(selector=selector),
-														 geometry.get_normals()),
+							direction=directions,
 							energy=energy,
 							parents=selector)
 		return outg
@@ -282,6 +340,7 @@ class OneSidedReflective(Reflective):
 		proj = N.sum(rays.get_directions(selector) * geometry.up()[:,None], axis=0)
 		energy[proj > 0] = 0
 		outg.set_energy(energy)
+		scale_spectra(outg, proj <= 0)
 		return outg
 
 class RealReflective(AngularVariation):
@@ -390,27 +449,55 @@ class Lambertian_directional_axisymmetric_piecewise(Lambertian):
 
 class Lambertian_directional_axisymmetric_piecewise_spectral(object):
 	'''
-	Generates a function that performs diffuse reflections off opaque surfaces whose spectral angular absorptance (axisymmetrical) is interpolated from discrete angular and spectral values.
+	Diffuse reflections off opaque surfaces whose spectral angular absorptance (axisymmetrical)
+	is interpolated linearly from a table over incidence angle and wavelength (constant beyond
+	the table's wavelengths).
+
+	Rays with one wavelength each (property wavelengths) have their energy scaled by the
+	reflectance at their incidence angle and wavelength. Polychromatic rays (see
+	tracer.spectral) have their grid refined with the table's wavelengths and their spectra
+	scaled node by node; their energy is the integral of the new spectra.
+
+	Arguments:
+	thetas - incidence angles to the normal of the table (radians, 0 to pi/2).
+	absorptance - absorptance values, shape (len(thetas), len(wavelengths)) or flattened.
+	wavelengths - wavelengths of the table.
+	ang_range - maximum angle of the reflected rays to the normal.
 	'''
-	def __init__(self, thetas, absorptance, wavelengths):
+	def __init__(self, thetas, absorptance, wavelengths, ang_range=N.pi/2.):
 		thetas, wavelengths = N.unique(thetas), N.unique(wavelengths)
 		absorptance = N.reshape(absorptance, (len(thetas), len(wavelengths)))
 		points = (thetas, wavelengths)
+		self._wavelengths = wavelengths
+		self._ang_range = ang_range
 		self.interpolator = RegularGridInterpolator(points, absorptance)
+
+	def _absorptance(self, thetas, wavelengths):
+		wavelengths = N.clip(wavelengths, self._wavelengths[0], self._wavelengths[-1])
+		return self.interpolator(N.array([thetas, wavelengths]).T)
 
 	def __call__(self, geometry, rays, selector):
 		normals = geometry.get_normals()
 		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
+		thetas_in = N.arccos(N.clip(N.abs(N.sum(directions*normals, axis=0)), 0., 1.))
 
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-		wavelengths = rays.get_wavelengths()[selector]
-
-		ang_abss = self.interpolator(N.array([thetas_in, wavelengths]).T)
-
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=N.pi/2.)
+		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=self._ang_range)
 		directs = N.sum(rotation_to_z(normals.T) * directs.T[:,None,:], axis=2).T
 
+		if spectral.is_polychromatic(rays):
+			grid, spectra = spectra_on_refined_grid(rays, selector, self._wavelengths)
+			n_wl, n = len(grid), len(selector)
+			ang_abss = self._absorptance(N.tile(thetas_in, n_wl), N.repeat(grid, n)).reshape(n_wl, n)
+			spectra = spectra*(1. - ang_abss)
+			return rays.inherit(selector,
+				vertices=geometry.get_intersection_points_global(),
+				direction=directs,
+				energy=spectral.integrate(spectra, grid),
+				spectra=spectra,
+				spectral_grid=grid,
+				parents=selector)
+
+		ang_abss = self._absorptance(thetas_in, rays.get_wavelengths(selector))
 		outg = rays.inherit(selector,
 			vertices=geometry.get_intersection_points_global(),
 			direction=directs,
@@ -418,39 +505,8 @@ class Lambertian_directional_axisymmetric_piecewise_spectral(object):
 			parents=selector)
 		return outg
 
-class Lambertian_directional_axisymmetric_piecewise_Polychromatic(object):
-	'''
-	Generates a function that performs diffuse reflections off opaque surfaces whose spectral angular absorptance (axisymmetrical) is interpolated from discrete angular and spectral values.
-	'''
-	def __init__(self, thetas, absorptance, wavelengths):
-		thetas, wavelengths = N.unique(thetas), N.unique(wavelengths)
-		absorptance = N.reshape(absorptance, (len(thetas), len(wavelengths)))
-		points = (thetas, wavelengths)
-		self.interpolator = RegularGridInterpolator(points, absorptance)
-
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
-		wavelengths = rays.get_wavelengths()[:,selector] # wavelengths resolution of each spectrum
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-		points = N.array([N.tile(thetas_in, (wavelengths.shape[0], 1)), wavelengths]).T
-		ang_abss = self.interpolator(points)
-
-		spectra = rays.get_spectra()[:,selector] * (1.-ang_abss.T) # spectral power of each.
-		energy = N.trapz(spectra, wavelengths, axis=0)
-		
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=N.pi/2.)
-		directs = N.sum(rotation_to_z(normals.T) * directs.T[:,None,:], axis=2).T
-		
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=directs,
-			energy=energy,
-			wavelengths=wavelengths,
-			spectra=spectra,
-			parents=selector)
-		return outg
+# Former name of the polychromatic version, now handled by the same class.
+Lambertian_directional_axisymmetric_piecewise_Polychromatic = Lambertian_directional_axisymmetric_piecewise_spectral
 
 
 
@@ -469,6 +525,7 @@ class OneSidedRealReflective(RealReflective):
 		proj = N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis = 0)
 		energy[proj > 0] = 0 # projection up - set energy to zero
 		outg.set_energy(energy) #substitute previous step into ray energy array
+		scale_spectra(outg, proj <= 0)
 		return outg
 
 class SemiLambertian(Lambertian):
@@ -719,6 +776,8 @@ class Refractive(object):
 		return N.where(m1 == mat_0, self._materials[1].m(wavelengths), mat_0)
 
 	def _get_ray_data(self, rays, selector):
+		reject_polychromatic(self, rays, 'the refractive indices of its materials depend on wavelength, '
+			'so the ray paths do (dispersion); use the Homogenous refractive optics with fixed indices')
 		return rays.get_directions(selector), rays.get_wavelengths(selector), rays.get_ref_index(selector), rays.get_energy(selector)
 
 	def _get_geom_data(self, geometry):
@@ -849,14 +908,30 @@ class Absorbant(object):
 		'''
 		Attenuate the energy of new_bundle along the path travelled from the vertex of each
 		parent ray in previous_bundle to path_ends (default: the new vertices). Stores the
-		energy lost by each new ray in self.attenuations.
+		energy lost by each new ray in self.attenuations, and for polychromatic rays the
+		spectral power lost in self.spectral_attenuations (None otherwise).
 		'''
+		poly = spectral.is_polychromatic(new_bundle)
+		spectra_before = new_bundle.get_spectra() if poly else None
+		self._attenuate(previous_bundle, new_bundle, path_ends)
+		self.spectral_attenuations = spectra_before - new_bundle.get_spectra() if poly else None
+
+	def _attenuate(self, previous_bundle, new_bundle, path_ends=None):
 		parents = new_bundle.get_parents()
 		prev_inters = previous_bundle.get_vertices(parents)
 		inters = new_bundle.get_vertices() if path_ends is None else path_ends
 		path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
 		if self._scaling != 1.:
 			path_lengths *= self._scaling
+		if self.a_c is None and spectral.is_polychromatic(new_bundle):
+			# Per wavelength: the medium's absorption index k gives exp(-4 pi k s / lambda) at
+			# each node of the spectral grid.
+			k = previous_bundle.get_ref_index(parents).imag
+			transmittance = N.exp(-4.*N.pi*path_lengths[None,:]*k[None,:]/new_bundle.spectral_grid[:,None])
+			energy = new_bundle.get_energy()
+			scale_spectra(new_bundle, transmittance)
+			self.attenuations = energy - new_bundle.get_energy()
+			return
 		if self.a_c is None:
 			# The medium travelled through is the one of the incoming (parent) ray.
 			energy = optics.attenuations(path_lengths=path_lengths, k=previous_bundle.get_ref_index(parents).imag, lambda_0=new_bundle.get_wavelengths(), energy=new_bundle.get_energy())
@@ -871,6 +946,8 @@ class Absorbant(object):
 			else:
 				a_c = self.a_c
 			energy = new_bundle.get_energy()*N.exp(-a_c*path_lengths)
+		# Grey attenuation (a single coefficient): the spectra are scaled like the energy.
+		scale_spectra(new_bundle, N.exp(-a_c*path_lengths) if self.a_c is not None else 1.)
 		self.attenuations = new_bundle.get_energy() - energy
 		new_bundle.set_energy(energy)
 
@@ -887,6 +964,7 @@ class LambertianAbsorbant(Lambertian, Absorbant):
 		outg = Lambertian.__call__(self, geometry, rays, selector)
 		self.attenuate(rays, outg)
 		outg.set_energy(outg.get_energy()*(1.-self._absorptivity))
+		scale_spectra(outg, 1.-self._absorptivity)
 		return outg
 
 class RefractiveAbsorbant(Refractive, Absorbant):
@@ -1274,11 +1352,15 @@ class RefractiveHomogenous(Refractive):
 											  normals),
 										  energy=energy * R,
 										  parents=selector)
+			scale_spectra(reflected_rays, R)
 
 			refracted_rays = rays.inherit(selector[refr], vertices=inters[:, refr],
 										  direction=out_dirs, parents=selector[refr],
 										  energy=energy[refr] * (1. - R[refr]),
 										  ref_index=n2[refr])
+			scale_spectra(refracted_rays, 1. - R[refr])
+		# Single-ray mode: with fixed indices R does not depend on wavelength, so the chosen
+		# branch carries the whole spectrum unchanged (unbiased).
 
 		return reflected_rays,  refracted_rays
 
@@ -1523,18 +1605,30 @@ class FresnelConductorHomogenous(object):
 		inters = geometry.get_intersection_points_global()
 		normals = geometry.get_normals()
 
+		directions = rays.get_directions(selector)
+		out_dirs = optics.reflections(directions, normals)
+		if spectral.is_polychromatic(rays):
+			# Reflectance at each node of the spectral grid (unpolarised).
+			grid = rays.spectral_grid
+			R = N.empty((len(grid), len(selector)))
+			for i, wl in enumerate(grid):
+				R_p, R_s, theta_ref = optics.fresnel_conductor(directions, normals,
+					N.full(len(selector), wl), self._material, n1=self._n1)
+				R[i] = (R_p+R_s)/2.
+			reflected_rays = rays.inherit(selector, vertices=inters, direction=out_dirs, parents=selector)
+			scale_spectra(reflected_rays, R)
+			return reflected_rays
+
 		# Reflected energy:
 		R_p, R_s, theta_ref = optics.fresnel_conductor(
-				rays.get_directions(selector),
+				directions,
 				normals, 
 				rays.get_wavelengths(selector),
 				self._material, n1=self._n1)
 
 		R = (R_p+R_s)/2. # randomly polarised reflection
 		reflected_rays = rays.inherit(selector, vertices=inters,
-				direction = optics.reflections(
-				rays.get_directions(selector),
-				normals),
+				direction = out_dirs,
 				energy = rays.get_energy(selector)*R,
 				parents = selector)
 		
@@ -1811,37 +1905,92 @@ class SpectralAccountant(Accountant):
 		Aggregate all hits from all stages of tracing into joined arrays.
 		
 		Returns:
-		wavelengths - wavelength of each ray.
+		wavelengths - wavelength of each ray that hit the surface, in hit order.
 		"""
-		if not len(self._absorbed):
+		if not len(self._wavelengths):
 			return N.array([])
-		
-		return N.hstack([w for w in self._wavelengths if len(w)])
 
-class PolychromaticAccountant(Accountant):
+		return N.hstack(self._wavelengths)
+
+class PolychromaticAbsorptionAccountant(Accountant):
+	"""
+	Records the spectrum absorbed by the surface at each hit of polychromatic rays (see
+	tracer.spectral): incident spectrum minus outgoing spectrum, minus the spectral power lost
+	in the medium before the hit (volume attenuation, see Absorbant). Like the
+	AbsorptionAccountant, it pairs each hit with one outgoing ray, so it is not available for
+	refractive and periodic boundary optics (see _blocked_accountant_classes). Hits of rays that
+	are not polychromatic are not recorded.
+	"""
 	def __init__(self):
 		super().__init__()
-		self.shorthand = 'Polychromatic'
+		self.shorthand = 'PolychromaticAbsorber'
 
 	def reset(self):
 		"""Clear the memory of hits (best done before a new trace)."""
-		self._wavelengths = []
+		self._grids = []
 		self._spectra = []
 	
-	def count(self, geometry, rays, selector, new_bundle):
-		oldspectra = rays.get_spectra()[:,selector]
-		self._wavelengths.append(new_bundle.get_wavelengths())
-		self._spectra.append(oldspectra-new_bundle.get_spectra())
+	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
+		if not (spectral.is_polychromatic(rays) and spectral.is_polychromatic(new_bundle)):
+			return
+		# The optics may have refined the grid: incident spectra on the outgoing grid (lossless).
+		grid = new_bundle.spectral_grid
+		incident = spectral.resample(rays.get_spectra(selector), rays.spectral_grid, grid)
+		absorbed = incident - new_bundle.get_spectra()
+		if spectral_attenuations is not None:
+			absorbed = absorbed - spectral_attenuations
+		self._grids.append(grid)
+		self._spectra.append(absorbed)
 	
 	def get_data(self):
 		"""
+		Aggregate all hits from all stages of tracing.
+
 		Returns:
+		grid - the wavelength grid (merged grids of all hits).
+		absorbed - spectral power absorbed at each hit, shape (len(grid), number of hits),
+			piecewise linear on grid; its integral over grid is the absorbed energy.
 		"""
-		if not len(self._absorbed):
-			return N.array([]), N.array([]).reshape(2,0)
-		
-		return N.concatenate([w for w in self._wavelengths], axis=-1), \
-			N.concatenate([s for s in self._spectra], axis=-1)
+		if not len(self._grids):
+			return N.array([]), N.zeros((0, 0))
+		grid = spectral.union_grid(self._grids)
+		return grid, N.hstack([spectral.resample(s, g, grid) for g, s in zip(self._grids, self._spectra)])
+
+class PolychromaticAttenuationAccountant(Accountant):
+	"""
+	Records, for polychromatic rays (see tracer.spectral), the spectral power lost in the medium
+	(volume attenuation, see Absorbant) by each outgoing ray of an attenuating optics, including
+	periodic boundaries. One entry per outgoing ray, like the AttenuationAccountant; nothing is
+	recorded for optics without volume attenuation or rays that are not polychromatic.
+	"""
+	def __init__(self):
+		super().__init__()
+		self.shorthand = 'PolychromaticAttenuator'
+
+	def reset(self):
+		"""Clear the memory of hits (best done before a new trace)."""
+		self._grids = []
+		self._spectra = []
+
+	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
+		if spectral_attenuations is None or not spectral.is_polychromatic(new_bundle):
+			return
+		self._grids.append(new_bundle.spectral_grid)
+		self._spectra.append(spectral_attenuations)
+
+	def get_data(self):
+		"""
+		Aggregate all hits from all stages of tracing.
+
+		Returns:
+		grid - the wavelength grid (merged grids of all hits).
+		attenuated - spectral power lost in the medium by each outgoing ray, shape
+			(len(grid), number of rays), piecewise linear on grid.
+		"""
+		if not len(self._grids):
+			return N.array([]), N.zeros((0, 0))
+		grid = spectral.union_grid(self._grids)
+		return grid, N.hstack([spectral.resample(s, g, grid) for g, s in zip(self._grids, self._spectra)])
 
 '''
 deprecated
@@ -2057,21 +2206,21 @@ def make_accountant_classes(optical_class):
 		accountant_name = ''.join(names[::-1])
 		newclass = optical_class.__name__ + accountant_name
 		make = make_mixed_accountant_class
-		if block_absorption and AbsorptionAccountant in accs:
+		if block_absorption and (AbsorptionAccountant in accs or PolychromaticAbsorptionAccountant in accs):
 			make = lambda name, accs, optics: _blocked_accountant_classes.__setitem__(name, optics.__name__)
 		make(newclass, accs, optical_class)
-		alias_check = [k for k in aliases.keys() if all(ak in accountant_name for ak in aliases[k])]
+		# Aliases match whole shorthands (Absorber is not PolychromaticAbsorber).
+		alias_check = [k for k in aliases.keys() if all(ak in names for ak in aliases[k])]
 		for k in alias_check:
-			for a in aliases[k]:
-				newclass = newclass.replace(a, '')
-			newclass_alias = newclass+k
+			kept = [n for n in names[::-1] if n not in aliases[k]]
+			newclass_alias = optical_class.__name__ + ''.join(kept) + k
 			make(newclass_alias, accs, optical_class)
 
 def __getattr__(name):
 	"""Explain why an accountant class of a refractive or periodic boundary optics with an absorber does not exist."""
 	if name in _blocked_accountant_classes:
 		raise AttributeError(f"{name} is not available: {_blocked_accountant_classes[name]} surfaces do not absorb energy "
-			"and produce several or reordered rays per hit, which the absorption accountant (Absorber, Receiver, Detector) "
+			"and produce several or reordered rays per hit, which the absorption accountants (Absorber, Receiver, Detector, PolychromaticAbsorber) "
 			"cannot handle. Use an Attenuator for the absorption in the volume, or the Location, Transmitter "
 			"(Location and Scatterer) or Directional accountants.")
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -2085,13 +2234,14 @@ accountants = []
 # TODO: decide this, split spectral and polychromatic, associate polychromatic with energy processing and change order decided so far.
 # Current order: accountants to respect get_all_hits() output convention: energy (absorbed, attenuated, received or scattered), wavelengths or spectra, hits, directions, normals
 ener_accs = ['Absorption', 'Attenuation', 'Reception', 'Scattering']
-spectral_acccs = ['Polychromatic', 'Spectral']
+spectral_acccs = ['PolychromaticAbsorption', 'PolychromaticAttenuation', 'Spectral']
 location_accs = ['Location']
 directions_accs = ['Direction', 'Normal']
 accountant_types = [ener_accs, spectral_acccs, location_accs, directions_accs]
 for at in accountant_types:
 	for a in at:
-		accountants.extend([ax for ax in accountants_raw if a in ax.__name__])
+		# Exact names: e.g. PolychromaticAbsorptionAccountant is not an AbsorptionAccountant.
+		accountants.extend([ax for ax in accountants_raw if ax.__name__ == a + 'Accountant'])
 # Aliases to make declaration easier for common accountants and ensure backward compatibility
 # TODO: Deal with output order. mostly done but needs checking. Alias is always at the end in order of alias.
 aliases = {'Receiver':['Location', 'Absorber'], 'Detector':['Directional','Location','Absorber'], 'Transmitter':['Location','Scatterer']}
@@ -2101,7 +2251,8 @@ for i in range(1, len(accountants)):
 	# Polychromatic and spectral should be mutually exclusive
 	for acc in mix:
 		names = [a.__name__ for a in acc]
-		if ('SpectralAccountant' in names) and ('PolychromaticAccountant' in names):
+		# One wavelength per ray and spectra are different ray models.
+		if ('SpectralAccountant' in names) and any(n.startswith('Polychromatic') for n in names):
 			continue
 		mixed_accountants.append(acc)
 
