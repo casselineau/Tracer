@@ -15,6 +15,7 @@ array (n_wl, n) on the wavelength grid of the hit (Hit.grid). Parts depending on
 wavelengths they are tabulated on (attribute wavelengths), with which the grid of polychromatic rays is
 refined (lossless) before evaluation.
 """
+import copy
 import numpy as N
 from tracer import optics, sources, spectral
 from tracer.spatial_geometry import rotation_to_z
@@ -55,6 +56,18 @@ class Hit(object):
 			self.spectra = spectral.resample(self.spectra, grid, new)
 			self.grid = new
 			self.refined = True
+
+	def subset(self, mask):
+		"""The hit of the rays selected by the boolean mask (same grid)."""
+		sub = copy.copy(self)
+		sub.selector = self.selector[mask]
+		sub.n = len(sub.selector)
+		sub.directions = self.directions[:,mask]
+		sub.normals = self.normals[:,mask] if N.ndim(self.normals) == 2 and self.normals.shape[1] == self.n else self.normals
+		sub.energy = self.energy[mask]
+		if self.polychromatic:
+			sub.spectra = self.spectra[:,mask]
+		return sub
 
 	def cos_incidence(self, normals=None):
 		"""|cos| of the incidence angle to the (ideal by default) normals."""

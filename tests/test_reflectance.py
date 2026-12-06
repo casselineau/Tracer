@@ -1,5 +1,5 @@
 # Tests of the composable reflective optics (tracer.reflectance, optics_callables.Reflector) and of the
-# BRDFs of tracer.brdf (Cook-Torrance and tabulated), for rays with one wavelength each and
+# BRDFs/BSDFs of tracer.brdf (Cook-Torrance, rough dielectric, tables, MERL files), for rays with one wavelength each and
 # polychromatic rays. Uses the flat-surface helpers of test_optics_callables.
 
 import unittest
@@ -9,7 +9,8 @@ from scipy.interpolate import RegularGridInterpolator
 from tracer import optics_callables as oc
 from tracer import spectral
 from tracer.reflectance import Angular, Spectral, SlopeError, SpecularDiffuse, Diffuse
-from tracer.brdf import CookTorranceBRDF, BRDFTable
+import os, tempfile
+from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable, fresnel_dielectric, read_merl, merl_lookup
 from ray_trace_utils.sampling import BDRF_distribution
 from tests.test_optics_callables import incoming, hit, StubMaterial
 from tests.test_polychromatic import poly
@@ -246,6 +247,98 @@ class TestBRDFTable(BRDFTestCase):
 		for args in ((N.r_[0., 1.], tr[:-1], ph, f[:,:-1]), (N.r_[0., 1.], tr, ph[:-1], f[:,:,:-1]), (N.r_[0., 1.], tr, ph, -f)):
 			with self.assertRaises(ValueError):
 				BRDFTable(*args)
+
+class TestRoughDielectric(BRDFTestCase):
+	def test_fresnel(self):
+		from tracer import optics
+		th = N.linspace(0., 1.5, 20)
+		dirs = N.array([N.sin(th), N.zeros(20), -N.cos(th)])
+		normals = N.tile([[0.], [0.], [1.]], (1, 20))
+		N.testing.assert_allclose(fresnel_dielectric(N.cos(th), 1., 1.5), optics.fresnel(dirs, normals, N.ones(20), N.full(20, 1.5)), atol=1e-12)
+		self.assertEqual(fresnel_dielectric(N.cos(.9), 1.5, 1.), 1.) # beyond the critical angle
+
+	def test_power_normalisation(self):
+		"""Nearly smooth interface: the BSDF integrates to the Fresnel reflectance and 1 - R."""
+		for n1, n2, th in ((1., 1.5, .5), (1.5, 1., .3)):
+			R, T = RoughDielectricBSDF(n1, n2, alpha=.01).DHR_DHT(th, eta_i=n1, n_theta=2000, n_phi=1000)
+			F = fresnel_dielectric(N.cos(th), n1, n2)
+			self.assertAlmostEqual(R, F, delta=2e-3)
+			self.assertAlmostEqual(T, 1. - F, delta=2e-3)
+
+	def test_optics_against_quadrature(self):
+		for n1, n2, th in ((1., 1.5, .4), (1.5, 1., .6)):
+			m = RoughDielectricBSDF(n1, n2, alpha=.3)
+			R, T = m.DHR_DHT(th, eta_i=n1, n_theta=600, n_phi=600)
+			bund, out = run(oc.RoughRefractiveHomogenous(n1, n2, alpha=.3), N.full(200000, th), ref_index=N.full(200000, n1))
+			e, up = out.get_energy(), out.get_directions()[2] > 0.
+			self.assert_mean(N.where(up, e, 0.), R)
+			self.assert_mean(N.where(~up, e, 0.), T)
+			live = e > 0.
+			index = out.get_ref_index()
+			self.assertTrue(N.all(index[live & up] == n1) and N.all(index[live & ~up] == n2))
+
+	def test_smooth_limit(self):
+		bund, out = run(oc.RoughRefractiveHomogenous(1., 1.5, alpha=1e-5), N.full(50000, .7), ref_index=N.ones(50000))
+		d = out.get_directions()
+		refr = d[2] < 0.
+		sin_t = N.hypot(d[0], d[1])[refr]
+		self.assertAlmostEqual(N.median(sin_t), N.sin(.7)/1.5, delta=1e-5) # Snell (GGX tails: a few rays deviate more)
+		self.assertGreater(N.mean(N.abs(sin_t - N.sin(.7)/1.5) < 1e-3), .99)
+		self.assertAlmostEqual(refr.mean(), 1. - fresnel_dielectric(N.cos(.7), 1., 1.5), delta=.01)
+
+	def test_polychromatic(self):
+		bund = poly(N.full(20000, .5), ref_index=N.ones(20000))[0]
+		gm, sel = hit(bund)
+		out = oc.RoughRefractiveHomogenous(1., 1.5, alpha=.2)(gm, bund, sel)
+		e_in, e_out = bund.get_spectra(), out.get_spectra()
+		lit = N.all(e_in > 0., axis=1)
+		scale = e_out[lit]/e_in[lit]
+		N.testing.assert_allclose(scale, N.broadcast_to(scale[:1], scale.shape), rtol=1e-12) # weight independent of wavelength
+
+class TestBSDFTable(BRDFTestCase):
+	def test_lambertian_sheet(self):
+		"""Thin sheet: Lambertian reflection 0.3 and Lambertian transmission 0.5."""
+		ti, tr, ph = N.linspace(0., 1.4, 6), N.linspace(0., N.pi/2., 10), N.linspace(0., N.pi, 7)
+		R = BRDFTable(ti, tr, ph, N.full((6, 10, 7), .3/N.pi))
+		T = BRDFTable(ti, tr, ph, N.full((6, 10, 7), .5/N.pi))
+		bund, out = run(oc.TabulatedBSDF(R, T), N.full(100000, .6))
+		e, d = out.get_energy(), out.get_directions()
+		N.testing.assert_allclose(e, .8, rtol=1e-9) # weight DHR + DHT on every ray
+		self.assertAlmostEqual((d[2] < 0.).mean(), .5/.8, delta=.01)
+		self.assert_mean(N.abs(d[2]), 2./3.) # cosine distribution on both sides
+
+	def test_table_of_rough_dielectric(self):
+		m = RoughDielectricBSDF(1., 1.5, alpha=.4)
+		tab = BSDFTable.from_model(m, N.radians(N.arange(0., 85.1, 5.)), N.radians(N.arange(0., 90.1, 2.)), N.radians(N.arange(0., 180.1, 4.)))
+		R, T = m.DHR_DHT(.5)
+		self.assertAlmostEqual(tab.DHR(.5), R, delta=.01*R)
+		self.assertAlmostEqual(tab.DHT(.5), T, delta=.005*T)
+		bund, out = run(oc.TabulatedBSDF(table=tab), N.full(50000, .5))
+		e, d = out.get_energy(), out.get_directions()
+		N.testing.assert_allclose(e, tab.DHR(.5) + tab.DHT(.5), rtol=1e-9)
+		# transmitted lobe: same mean direction as the analytic model's
+		bund, ref = run(oc.RoughRefractiveHomogenous(1., 1.5, alpha=.4), N.full(50000, .5), ref_index=N.ones(50000))
+		for o in (out, ref):
+			dd, ee = o.get_directions(), o.get_energy()
+			refr = dd[2] < 0.
+			o.mean_dir = N.sum(dd[:, refr]*ee[refr], axis=1)/N.sum(ee[refr])
+		N.testing.assert_allclose(out.mean_dir, ref.mean_dir, atol=.01)
+
+class TestMERL(BRDFTestCase):
+	def test_constant_file(self):
+		"""A MERL file of constant raw value v gives f = v*scale everywhere it is measured."""
+		raw = N.full((3, 90, 90, 180), 300.)
+		raw[:, 0, 0, 0] = -1. # not measured
+		fn = os.path.join(tempfile.mkdtemp(), 'const.binary')
+		with open(fn, 'wb') as fh:
+			N.array([90, 90, 180], dtype='<i4').tofile(fh)
+			raw.astype('<f8').tofile(fh)
+		data = read_merl(fn)
+		f = merl_lookup(data, .4, N.linspace(.1, 1.4, 7), N.linspace(0., 3., 7))
+		N.testing.assert_allclose(f, 300./1500.*1.15)
+		self.assertEqual(merl_lookup(data, 0., 0., 0.), 0.)
+		tab = BRDFTable.from_merl(fn, N.linspace(0., 1.4, 4), N.linspace(0., N.pi/2., 10), N.linspace(0., N.pi, 7), channel='red')
+		self.assertAlmostEqual(tab.DHR(.7), N.pi*300./1500., delta=1e-3)
 
 class TestBDRFDistribution(BRDFTestCase):
 	def test_lambertian(self):

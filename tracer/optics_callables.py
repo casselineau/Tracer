@@ -6,7 +6,7 @@ from tracer import optics, ray_bundle, sources, spectral
 from tracer import reflectance as rf, brdf
 from tracer.reflectance import Constant, Angular, Spectral, AngularSpectral, FresnelConductor, SlopeError, \
 	Specular, Diffuse, SpecularDiffuse, SemiDiffuse
-from tracer.brdf import CookTorranceBRDF, BRDFTable
+from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable
 import numpy as N
 from tracer.ray_bundle import RayBundle
 from ray_trace_utils.vector_manipulations import rotate_z_to_normal
@@ -308,6 +308,48 @@ class TabulatedBRDF(Reflector):
 		if table is None:
 			table = brdf.BRDFTable(*args, **kwargs)
 		Reflector.__init__(self, 0., table, normals)
+
+class TabulatedBSDF(Reflector):
+	"""
+	Thin scattering sheet with a tabulated BSDF (e.g. a measured diffuser): reflection and
+	transmission tables, see brdf.BSDFTable. The rays keep their refractive index.
+	reflection, transmission - BRDFTable instances (transmission angles from the far-side normal),
+		or table - a BSDFTable. normals - optional SlopeError.
+	"""
+	def __init__(self, reflection=None, transmission=None, table=None, normals=None):
+		if table is None:
+			table = brdf.BSDFTable(reflection, transmission)
+		Reflector.__init__(self, 0., table, normals)
+
+class RoughRefractiveHomogenous(object):
+	"""
+	Rough interface between two homogenous transparent media (constant indices n1 and n2): GGX
+	microfacet reflection and refraction (Walter et al. 2007, see brdf.RoughDielectricBSDF). Each ray
+	is reflected or refracted at a sampled microfacet with the Fresnel probability; refracted rays take
+	the other index. Rays sent below the macro-surface on the wrong side by the microsurface are
+	absorbed (energy of inter-reflections between microfacets, not modelled).
+
+	n1, n2 - refractive indices (rays must carry one of them as ref_index).
+	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
+	normals - optional SlopeError of the macro-surface.
+	Polychromatic rays are accepted: with constant indices the paths do not depend on wavelength.
+	"""
+	def __init__(self, n1, n2, alpha=0.1, G='separable', normals=None):
+		self.model = brdf.RoughDielectricBSDF(n1, n2, alpha, G)
+		self.normals = normals
+
+	def __call__(self, geometry, rays, selector):
+		if len(selector) == 0:
+			return RayBundle().empty_bund()
+		hit = rf.Hit(geometry, rays, selector)
+		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
+		eta_i = N.real(rays.get_ref_index(selector))
+		eta_o = self.model.other_index(eta_i)
+		w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
+		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
+			direction=rf.to_global(t, b, n, w_o), ref_index=N.where(trans, eta_o, eta_i))
 
 class PeriodicBoundary(object):
 	'''

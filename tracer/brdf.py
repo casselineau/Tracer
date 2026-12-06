@@ -408,9 +408,11 @@ class BRDFTable(object):
 		w = w + 1e-9*N.max(w, axis=1, keepdims=True) + 1e-300 # keep the proxy positive where the BRDF is
 		return w/N.sum(w, axis=1, keepdims=True)
 
-	def sample(self, hit, normals):
-		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
-		theta_i = N.arccos(cos_i)
+	def _mixture(self, hit, theta_i):
+		"""
+		Tables sampled for these rays and their node mixture: (tab, idx, coef, ki, ci, poly), idx and coef
+		(n, number of blended (theta_i, wavelength) nodes).
+		"""
 		nr = hit.n
 		exact = self.interpolation == 'exact'
 		spectral_table = self.wavelengths is not None
@@ -432,6 +434,21 @@ class BRDFTable(object):
 		L = tab['L']
 		idx = (ki[:,:,None]*L + kl[:,None,:]).reshape(nr, -1)
 		coef = (ci[:,:,None]*cl[:,None,:]).reshape(nr, -1)
+		return tab, idx, coef, ki, ci, poly
+
+	def sampled_DHR(self, hit, theta_i):
+		"""
+		DHR of the table the rays are sampled from (the interpolated table for grey rays and rays with
+		one wavelength each, the proxy for polychromatic rays), (n,).
+		"""
+		tab, idx, coef = self._mixture(hit, theta_i)[:3]
+		return N.sum(coef*tab['C'][idx, len(self.thetas_r) - 1], axis=1)
+
+	def sample(self, hit, normals):
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		theta_i = N.arccos(cos_i)
+		nr = hit.n
+		tab, idx, coef, ki, ci, poly = self._mixture(hit, theta_i)
 
 		def blend(table, *ind):
 			return N.sum(coef*table[(idx,) + tuple(i[:,None] for i in ind)], axis=1)
@@ -510,3 +527,246 @@ class BRDFTable(object):
 
 		local = N.array([N.sin(theta)*N.cos(phi), N.sin(theta)*N.sin(phi), N.cos(theta)])
 		return rf.to_global(t, b, n, local), weight
+
+# BSDFs: reflection and transmission ----------------------------------------------------------------
+
+def fresnel_dielectric(cos_i, eta_i, eta_o):
+	"""
+	Unpolarised Fresnel reflectance of a dielectric interface (real indices eta_i on the incident side,
+	eta_o on the other), for the cosine cos_i >= 0 of the angle of incidence. 1 under total reflection.
+	"""
+	cos_i = N.clip(cos_i, 0., 1.)
+	eta = eta_i/eta_o
+	sin2_t = eta**2*(1. - cos_i**2)
+	tir = sin2_t >= 1.
+	cos_t = N.sqrt(N.clip(1. - sin2_t, 0., 1.))
+	rs = (eta_i*cos_i - eta_o*cos_t)/(eta_i*cos_i + eta_o*cos_t)
+	rp = (eta_o*cos_i - eta_i*cos_t)/(eta_o*cos_i + eta_i*cos_t)
+	return N.where(tir, 1., (rs**2 + rp**2)/2.)
+
+class RoughDielectricBSDF(object):
+	"""
+	Rough interface between two transparent media (Walter et al. 2007): GGX microfacets, Smith
+	masking-shadowing, Fresnel reflection and refraction at each microfacet. Single scattering on the
+	microsurface: energy lost to inter-reflections between microfacets is absorbed.
+
+	Arguments:
+	n1, n2 - real refractive indices of the two media (constant: no dispersion).
+	alpha - GGX roughness, a number or a function of the incidence angle.
+	G - 'separable' (G1(i) G1(o)) or 'height-correlated' Smith masking-shadowing.
+
+	Angular convention as the BRDFs: theta_o in [0, pi/2] for reflection and in (pi/2, pi] for
+	transmission (measured from the normal on the incident side), phi from the direction towards the
+	source (specular at pi; the unrefracted direction is also at phi = pi).
+
+	The BSDF given by evaluate is the one for ray power (flux): its integral against |cos theta_o|
+	is the fraction of the incident power reflected or transmitted. The radiance BSDF of transmission
+	differs by the factor (eta_o/eta_i)**2 (Veach 1997), which does not apply to ray power.
+	"""
+	def __init__(self, n1=1., n2=1.5, alpha=0.1, G='separable'):
+		self.n1, self.n2 = float(n1), float(n2)
+		self.alpha = alpha
+		if G not in ('separable', 'height-correlated'):
+			raise ValueError("G must be 'separable' or 'height-correlated'")
+		self.G = G
+		self._ct = CookTorranceBRDF(m=1., alpha=alpha, G=G)
+
+	alphas = CookTorranceBRDF.alphas
+	D = staticmethod(CookTorranceBRDF.D)
+	Lambda = staticmethod(CookTorranceBRDF.Lambda)
+
+	def G1(self, cos_v, alpha):
+		return 1./(1. + self.Lambda(cos_v, alpha))
+
+	def G2(self, cos_i, cos_o, alpha):
+		if self.G == 'separable':
+			return self.G1(cos_i, alpha)*self.G1(cos_o, alpha)
+		return 1./(1. + self.Lambda(cos_i, alpha) + self.Lambda(cos_o, alpha))
+
+	def other_index(self, eta_i):
+		return N.where(N.asarray(eta_i) == self.n1, self.n2, self.n1)
+
+	def evaluate(self, theta_i, theta_o, phi, eta_i=None):
+		"""
+		BSDF value (1/sr) for rays coming from the medium of index eta_i (default n1); arguments
+		broadcast together.
+		"""
+		eta_i = self.n1 if eta_i is None else eta_i
+		theta_i, theta_o, phi, eta_i = N.broadcast_arrays(*[N.asarray(a, dtype=float) for a in (theta_i, theta_o, phi, eta_i)])
+		eta_o = self.other_index(eta_i)
+		alpha = self.alphas(theta_i)
+		w_i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), N.cos(theta_i)])
+		w_o = N.array([N.sin(theta_o)*N.cos(phi), N.sin(theta_o)*N.sin(phi), N.cos(theta_o)])
+		cos_i, cos_o = w_i[2], w_o[2]
+		refl = cos_o > 0.
+		# half vectors: reflection (i + o), transmission -(eta_i i + eta_o o), both turned to +z
+		h = N.where(refl, w_i + w_o, -(eta_i*w_i + eta_o*w_o))
+		h = h/N.sqrt(N.clip(N.sum(h**2, axis=0), 1e-300, None))
+		h = h*N.where(h[2] < 0., -1., 1.)
+		i_h, o_h = N.sum(w_i*h, axis=0), N.sum(w_o*h, axis=0)
+		F = fresnel_dielectric(N.abs(i_h), eta_i, eta_o)
+		ac_i, ac_o = N.clip(N.abs(cos_i), 1e-300, None), N.clip(N.abs(cos_o), 1e-300, None)
+		DG = self.D(h[2], alpha)*self.G2(ac_i, ac_o, alpha)
+		f_r = DG*F/(4.*ac_i*ac_o)
+		den = (eta_i*i_h + eta_o*o_h)**2
+		f_t = N.abs(i_h*o_h)*eta_o**2*(1. - F)*DG/(ac_i*ac_o*N.clip(den, 1e-300, None))
+		valid_t = (i_h > 0.) & (o_h < 0.)
+		f = N.where(refl, N.where(i_h > 0., f_r, 0.), N.where(valid_t, f_t, 0.))
+		return N.where((cos_i > 0.) & (cos_o != 0.), f, 0.)
+
+	def DHR_DHT(self, theta_i, eta_i=None, n_theta=400, n_phi=400):
+		"""Directional-hemispherical reflectance and transmittance by Gauss-Legendre quadrature."""
+		out = []
+		for a, b in ((0., N.pi/2.), (N.pi/2., N.pi)):
+			th, wth = _gauss_legendre(a, b, n_theta)
+			ph, wph = _gauss_legendre(0., N.pi, n_phi)
+			f = self.evaluate(theta_i, th[:,None], ph[None,:], eta_i)
+			out.append(2.*N.sum(f*(N.abs(N.cos(th))*N.sin(th)*wth)[:,None]*wph[None,:]))
+		return tuple(out)
+
+	def sample_local(self, w_i, eta_i, eta_o):
+		"""
+		Sampled outgoing directions (local frame, z towards the incident side), weights (power) and
+		transmission flags for local incoming directions w_i (3 by n, towards the source).
+		"""
+		nr = w_i.shape[1]
+		cos_i = w_i[2]
+		alpha = self.alphas(N.arccos(N.clip(cos_i, 0., 1.)))
+		u = N.random.uniform(size=(3, nr))
+		h = self._ct.sample_visible_normals(w_i, alpha, u[0], u[1])
+		c = N.clip(N.sum(w_i*h, axis=0), 0., 1.)
+		F = fresnel_dielectric(c, eta_i, eta_o)
+		refl = u[2] < F
+		eta = eta_i/eta_o
+		cos_t = N.sqrt(N.clip(1. - eta**2*(1. - c**2), 0., 1.))
+		w_r = 2.*c*h - w_i
+		w_t = -eta*w_i + (eta*c - cos_t)*h
+		w_o = N.where(refl, w_r, w_t)
+		cos_o = w_o[2]
+		ok = N.where(refl, cos_o > 0., cos_o < 0.)
+		ac_o = N.where(ok, N.abs(cos_o), 1.)
+		if self.G == 'separable':
+			g = self.G1(ac_o, alpha)
+		else:
+			L_i, L_o = self.Lambda(cos_i, alpha), self.Lambda(ac_o, alpha)
+			g = (1. + L_i)/(1. + L_i + L_o)
+		return w_o, N.where(ok, g, 0.), ~refl
+
+class BSDFTable(object):
+	"""
+	Tabulated BSDF of a thin scattering sheet (diffuser, fabric, film, measured sample): a reflection
+	table and a transmission table, each a BRDFTable over its own hemisphere. In the transmission
+	table theta_r is measured from the normal on the far side, and phi as for reflection (phi = pi
+	is the straight-through direction). The rays keep their refractive index.
+
+	Each ray first picks reflection or transmission with probability proportional to the DHR and the
+	DHT of the (interpolated or proxy) tables at its incidence angle, then samples that table: grey
+	rays get the weight DHR + DHT exactly (with the default sampling options).
+	"""
+	def __init__(self, reflection, transmission):
+		if (reflection.wavelengths is None) != (transmission.wavelengths is None) or (reflection.wavelengths is not None
+				and not N.array_equal(reflection.wavelengths, transmission.wavelengths)):
+			raise ValueError('The reflection and transmission tables must have the same wavelengths')
+		self.reflection, self.transmission = reflection, transmission
+		self.wavelengths = reflection.wavelengths
+
+	@classmethod
+	def from_model(cls, model, thetas_i, thetas_r, phis, **kwargs):
+		"""Tables of a BSDF model (evaluate(theta_i, theta_o, phi), theta_o up to pi) on the grid given."""
+		ti, tr, ph = N.meshgrid(thetas_i, thetas_r, phis, indexing='ij')
+		R = BRDFTable(thetas_i, thetas_r, phis, model.evaluate(ti, tr, ph), **kwargs)
+		T = BRDFTable(thetas_i, thetas_r, phis, model.evaluate(ti, N.pi - tr, ph), **kwargs)
+		return cls(R, T)
+
+	def DHR(self, theta_i, wavelength=None):
+		return self.reflection.DHR(theta_i, wavelength)
+
+	def DHT(self, theta_i, wavelength=None):
+		return self.transmission.DHR(theta_i, wavelength)
+
+	def sample(self, hit, normals):
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		theta_i = N.arccos(cos_i)
+		R = self.reflection.sampled_DHR(hit, theta_i)
+		T = self.transmission.sampled_DHR(hit, theta_i)
+		total = R + T
+		p_t = N.where(total > 0., T/N.where(total > 0., total, 1.), 0.)
+		trans = N.random.uniform(size=hit.n) < p_t
+		poly = hit.polychromatic and self.wavelengths is not None
+		directions = N.zeros((3, hit.n))
+		weight = N.zeros((len(hit.grid), hit.n)) if poly else N.zeros(hit.n)
+		for table, sel, p in ((self.reflection, ~trans, 1. - p_t), (self.transmission, trans, p_t)):
+			if not sel.any():
+				continue
+			d, w = table.sample(hit.subset(sel), normals[:,sel])
+			if table is self.transmission: # mirror through the tangent plane to the far side
+				d = d - 2.*N.sum(d*n[:,sel], axis=0)*n[:,sel]
+			directions[:,sel] = d
+			weight[...,sel] = w/p[sel]
+		return directions, weight
+
+# MERL measured BRDFs ----------------------------------------------------------------------------------
+# Matusik, Pfister, Brand, McMillan, "A Data-Driven Reflectance Model", ACM TOG 22(3), 2003: isotropic
+# BRDFs on a (theta_h, theta_d, phi_d) grid of 90 x 90 x 180, three channels, as read by the authors'
+# BRDFRead.cpp (non-linear theta_h index, nearest-cell lookup, negative values = not measured).
+
+MERL_SCALES = {'red': 1./1500., 'green': 1.15/1500., 'blue': 1.66/1500.}
+MERL_CHANNELS = ('red', 'green', 'blue')
+
+def read_merl(filename):
+	"""MERL binary file -> array (3, 90, 90, 180) of the raw values (channels, theta_h, theta_d, phi_d)."""
+	with open(filename, 'rb') as fh:
+		dims = N.fromfile(fh, dtype='<i4', count=3)
+		data = N.fromfile(fh, dtype='<f8')
+	if tuple(dims) != (90, 90, 180) or data.size != 3*90*90*180:
+		raise ValueError('%s is not a MERL BRDF file (dimensions %s)' % (filename, dims))
+	return data.reshape(3, 90, 90, 180)
+
+def _rotate(v, axis, angle):
+	"""Rotation of vectors v (3, ...) about a fixed unit axis by angles (...)."""
+	axis = N.asarray(axis, dtype=float).reshape((3,) + (1,)*(v.ndim - 1))
+	c, s = N.cos(angle), N.sin(angle)
+	cross = N.array([axis[1]*v[2] - axis[2]*v[1], axis[2]*v[0] - axis[0]*v[2], axis[0]*v[1] - axis[1]*v[0]])
+	return v*c + cross*s + axis*N.sum(axis*v, axis=0)*(1. - c)
+
+def merl_lookup(data, theta_i, theta_r, phi, channel='green'):
+	"""
+	MERL BRDF value (1/sr) in the BRDF angular convention of this module (phi from the direction towards
+	the source, specular at pi); not measured = 0. channel - 'red', 'green', 'blue' or 'mean'.
+	"""
+	theta_i, theta_r, phi = N.broadcast_arrays(*[N.asarray(a, dtype=float) for a in (theta_i, theta_r, phi)])
+	w_i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), N.cos(theta_i)])
+	w_o = N.array([N.sin(theta_r)*N.cos(phi), N.sin(theta_r)*N.sin(phi), N.cos(theta_r)])
+	h = w_i + w_o
+	h = h/N.sqrt(N.clip(N.sum(h**2, axis=0), 1e-300, None))
+	theta_h = N.arccos(N.clip(h[2], -1., 1.))
+	phi_h = N.arctan2(h[1], h[0])
+	d = _rotate(_rotate(w_i, (0., 0., 1.), -phi_h), (0., 1., 0.), -theta_h)
+	theta_d = N.arccos(N.clip(d[2], -1., 1.))
+	phi_d = N.arctan2(d[1], d[0])
+	phi_d = N.where(phi_d < 0., phi_d + N.pi, phi_d)
+	ih = N.clip(N.floor(N.sqrt(N.clip(theta_h/(N.pi/2.), 0., None))*90.).astype(int), 0, 89)
+	ih = N.where(theta_h <= 0., 0, ih)
+	idd = N.clip(N.floor(theta_d/(N.pi/2.)*90.).astype(int), 0, 89)
+	ip = N.clip(N.floor(phi_d/N.pi*180.).astype(int), 0, 179)
+	chans = MERL_CHANNELS if channel == 'mean' else (channel,)
+	out = 0.
+	for c in chans:
+		out = out + N.clip(data[MERL_CHANNELS.index(c)][ih, idd, ip], 0., None)*MERL_SCALES[c]
+	out = out/len(chans)
+	return N.where((theta_i <= N.pi/2.) & (theta_r <= N.pi/2.), out, 0.)
+
+def _from_merl(cls, filename, thetas_i, thetas_r, phis, channel='green', **kwargs):
+	"""
+	Table of a MERL measured BRDF (Matusik et al. 2003) sampled on the grid given (radians; phis over
+	[0, pi], the MERL BRDFs being isotropic). channel - 'red', 'green', 'blue' or 'mean'. The MERL
+	lookup is nearest-cell: the table nodes take the value of the cell they fall in. The files fold
+	phi_d by reciprocity, not by mirror symmetry about the plane of incidence, and the measured values
+	at phi and -phi differ (by about 1% in reflectance): the table holds their mean.
+	"""
+	data = read_merl(filename)
+	ti, tr, ph = N.meshgrid(thetas_i, thetas_r, phis, indexing='ij')
+	f = (merl_lookup(data, ti, tr, ph, channel) + merl_lookup(data, ti, tr, -ph, channel))/2.
+	return cls(thetas_i, thetas_r, phis, f, **kwargs)
+
+BRDFTable.from_merl = classmethod(_from_merl)
