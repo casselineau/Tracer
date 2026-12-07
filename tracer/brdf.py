@@ -245,9 +245,13 @@ class BRDFTable(object):
 			blending all the table's wavelengths);
 		array (len(wavelengths),): weights of the table's wavelengths, e.g. one-hot for a single
 			wavelength (biased where the proxy is 0 and the BRDF is not).
+	target - None, or a BRDF model with evaluate(theta_i, theta_r, phi[, wavelength]) (e.g.
+		CookTorranceBRDF): the table is then only the sampling density and each ray's weight is the
+		model's exact value over it, w = f_target cos sin / p_table. Unbiased for the model wherever the
+		table is positive where the model is; the table's resolution then sets the weight spread only.
 	"""
 	def __init__(self, thetas_i, thetas_r, phis, brdf, wavelengths=None, interpolation='exact',
-		theta_sampling='newton', proxy='mean'):
+		theta_sampling='newton', proxy='mean', target=None):
 		ti, tr, ph = [N.asarray(a, dtype=float) for a in (thetas_i, thetas_r, phis)]
 		f = N.asarray(brdf, dtype=float)
 		if f.ndim == 3:
@@ -281,6 +285,7 @@ class BRDFTable(object):
 		self.theta_sampling = theta_sampling
 		self.f = N.moveaxis(f, 3, 1) # (Ni, L, Nt, Np)
 		self.tables = self._tables(self.f)
+		self.target = target
 		self.proxy = proxy
 		if self.wavelengths is not None and not (isinstance(proxy, str) and proxy == 'incident'):
 			if isinstance(proxy, str):
@@ -295,8 +300,14 @@ class BRDFTable(object):
 			self.proxy_tables = self._tables(N.einsum('l,iltp->itp', w, self.f)[:,None])
 
 	@classmethod
-	def from_model(cls, model, thetas_i, thetas_r, phis, wavelengths=None, **kwargs):
-		"""Tabulate a BRDF model with an evaluate(theta_i, theta_r, phi, wavelength) method (e.g. CookTorranceBRDF)."""
+	def from_model(cls, model, thetas_i, thetas_r, phis, wavelengths=None, exact_weights=False, **kwargs):
+		"""
+		Tabulate a BRDF model with an evaluate(theta_i, theta_r, phi, wavelength) method (e.g.
+		CookTorranceBRDF). exact_weights - if True, the table is used only to sample directions and the
+		weights are computed from the model itself (target=model): the result is that of the model.
+		"""
+		if exact_weights:
+			kwargs['target'] = model
 		TI, TR, PH = N.meshgrid(thetas_i, thetas_r, phis, indexing='ij')
 		if wavelengths is None:
 			f = model.evaluate(TI, TR, PH)
@@ -509,7 +520,16 @@ class BRDFTable(object):
 			phi = N.where(N.random.uniform(size=nr) < 0.5, phi, -phi)
 
 		valid = total > 0.
-		if poly:
+		if self.target is not None:
+			# exact weights: f_target cos sin / p, with p = f_table cos sin / bracket at the sampled point
+			if getattr(self.target, 'spectral', False):
+				f_t = hit.evaluate(lambda wl, ti, th, ph: self.target.evaluate(ti, th, ph, wl), theta_i, theta, phi)
+			else:
+				f_t = self.target.evaluate(theta_i, theta, phi)
+			ok = valid & (f_proxy > 0.)
+			factor = N.where(ok, N.where(valid, bracket, 0.)/N.where(ok, f_proxy, 1.), 0.)
+			weight = f_t*factor
+		elif poly:
 			# BRDF at every wavelength of the table at the sampled point (theta_i interpolation as sampled).
 			fl = N.zeros((nr, len(self.wavelengths)))
 			f4 = self.f

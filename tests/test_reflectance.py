@@ -170,6 +170,30 @@ class TestBRDFTable(BRDFTestCase):
 		for th in (0., .4, 1.):
 			self.assertAlmostEqual(tab.DHR(th), ct.DHR(th), delta=2e-3*ct.DHR(th))
 
+	def test_exact_weights(self):
+		"""A coarse table as the sampling density only: the mean weight is the model's DHR, not the table's."""
+		ct = CookTorranceBRDF(m=.4 + 2.5j, alpha=.15)
+		grid = N.radians(N.arange(0., 85.1, 10.)), N.radians(N.arange(0., 90.1, 5.)), N.radians(N.arange(0., 180.1, 10.))
+		for opts in ({}, dict(interpolation='nodes', theta_sampling='linear')):
+			tab = BRDFTable.from_model(ct, *grid, exact_weights=True, **opts)
+			th = N.radians(80.)
+			self.assertGreater(tab.DHR(th), 1.3*ct.DHR(th)) # the table itself overestimates by 45%
+			bund, out = run(oc.TabulatedBRDF(table=tab), N.full(100000, th))
+			self.assert_mean(out.get_energy(), ct.DHR(th, n_theta=1000, n_phi=1000))
+
+	def test_exact_weights_polychromatic(self):
+		"""Grey proposal, dispersive target: each grid wavelength gets the model's own DHR."""
+		gold = CookTorranceBRDF(material=LinearDispersion(), alpha=.3)
+		grey = CookTorranceBRDF(m=1.6 + .2j, alpha=.3)
+		tab = BRDFTable.from_model(grey, N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31), target=gold)
+		bund = poly(N.full(50000, .6))[0]
+		gm, sel = hit(bund)
+		out = oc.TabulatedBRDF(table=tab)(gm, bund, sel)
+		lit = bund.get_spectra()[:,0] > 0.
+		W = out.get_spectra()[lit]/bund.get_spectra()[lit]
+		for l, w in zip(bund.spectral_grid[lit], W):
+			self.assert_mean(w, gold.DHR(.6, wavelength=l))
+
 	@staticmethod
 	def table_bin_reflectance(tab, th_i, a, b):
 		"""Integral of f cos sin over theta_r in [a, b] (on nodes) and all azimuths, by Gauss quadrature
