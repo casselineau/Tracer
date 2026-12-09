@@ -258,10 +258,29 @@ class Lambertian(AngularVariation):
 	ang_range - maximum angle of the reflected rays to the normal.
 	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
 		reflectance, see AngularVariation.
+	guide - optional tracer.backward.guiding.Guide: reflected directions are partly drawn
+		towards emitters, with weights keeping the estimate unbiased (backward tracing).
 	"""
-	def __init__(self, absorptivity=0., ang_range=N.pi/2., ang_var=None, IAM=None, thetas=None, values=None):
+	guide = None
+
+	def __init__(self, absorptivity=0., ang_range=N.pi/2., ang_var=None, IAM=None, thetas=None, values=None, guide=None):
 		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
 		self._ang_range = ang_range
+		self.guide = guide
+
+	def _diffuse_directions(self, geometry, normals, idx=None):
+		"""
+		Diffuse directions about the normals (of the hits idx, all if None) and the weight of
+		each ray: 1 without guide.
+		"""
+		if self.guide is None:
+			directs = sources.pillbox_sunshape_directions(normals.shape[1], ang_range=self._ang_range)
+			return N.sum(rotation_to_z(normals.T) * directs.T[:, None, :], axis=2).T, 1.
+		from tracer.backward.guiding import guided_cosine_directions
+		points = geometry.get_intersection_points_global()
+		if idx is not None:
+			points = points[:,idx]
+		return guided_cosine_directions(points, normals, self._ang_range, self.guide)
 
 	def __call__(self, geometry, rays, selector):
 		"""
@@ -272,10 +291,10 @@ class Lambertian(AngularVariation):
 			surface)
 		selector - indices into ``rays`` of the hitting rays.
 		"""
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=self._ang_range)
 		normals = geometry.get_normals()
 		fraction = self.reflected_fraction(rays.get_directions(selector), normals)
-		directs = N.sum(rotation_to_z(normals.T) * directs.T[:, None, :], axis=2).T
+		directs, weights = self._diffuse_directions(geometry, normals)
+		fraction = fraction*weights
 		outg = rays.inherit(selector,
 							vertices=geometry.get_intersection_points_global(),
 							energy=rays.get_energy(selector)*fraction,
@@ -536,8 +555,8 @@ class SemiLambertian(Lambertian):
 	absorptivity - the amount of energy absorbed before reflection, for both diffuse and specular reflections.
 	angular_range - incidence angle (to the normal) up to which rays are reflected diffusely (Lambertian, over the whole hemisphere); beyond it, they are reflected specularly.
 	"""
-	def __init__(self, absorptivity=0., angular_range=N.pi/2.):
-		Lambertian.__init__(self, absorptivity)
+	def __init__(self, absorptivity=0., angular_range=N.pi/2., guide=None):
+		Lambertian.__init__(self, absorptivity, guide=guide)
 		self._inc_range = angular_range
 
 	def __call__(self, geometry, rays, selector):
@@ -556,10 +575,11 @@ class SemiLambertian(Lambertian):
 
 		directs = N.empty_like(in_directs)
 		directs[:,glancing] = optics.reflections(in_directs[:,glancing], normals[:,glancing])
-		diffuse = sources.pillbox_sunshape_directions(N.count_nonzero(~glancing), ang_range=self._ang_range)
-		directs[:,~glancing] = N.sum(rotation_to_z(normals[:,~glancing].T) * diffuse.T[:, None, :], axis=2).T
+		weights = N.ones(len(selector))
+		idx = N.flatnonzero(~glancing)
+		directs[:,idx], weights[idx] = self._diffuse_directions(geometry, normals[:,idx], idx)
 
-		fraction = self.reflected_fraction(in_directs, normals)
+		fraction = self.reflected_fraction(in_directs, normals)*weights
 		outg = rays.inherit(selector,
 			vertices=geometry.get_intersection_points_global(),
 			energy=rays.get_energy(selector)*fraction,
@@ -579,8 +599,13 @@ class LambertianSpecular(AngularVariation):
 	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
 		reflectance, see AngularVariation.
 	"""
-	def __init__(self, absorptivity=0., specularity=0.5, ang_var=None, IAM=None, thetas=None, values=None):
+	guide = None
+	_ang_range = N.pi/2.
+	_diffuse_directions = Lambertian._diffuse_directions
+
+	def __init__(self, absorptivity=0., specularity=0.5, ang_var=None, IAM=None, thetas=None, values=None, guide=None):
 		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
+		self.guide = guide
 		if N.ndim(specularity) > 0:
 			if thetas is None or N.shape(thetas) != N.shape(specularity):
 				raise ValueError("A specularity table needs thetas of the same length")
@@ -608,8 +633,10 @@ class LambertianSpecular(AngularVariation):
 		directs = N.zeros(in_directs.shape)
 		specular = N.random.rand(len(selector)) < self.get_specularity(in_directs, normals)
 		directs[:,specular] = optics.reflections(in_directs[:,specular], normals[:,specular])
-		direct_lamb = sources.pillbox_sunshape_directions(N.sum(~specular), ang_range=N.pi/2.)
-		directs[:,~specular] = N.sum(rotation_to_z(normals[:,~specular].T) * direct_lamb.T[:,None,:], axis=2).T
+		idx = N.flatnonzero(~specular)
+		weights = N.ones(len(selector))
+		directs[:,idx], weights[idx] = self._diffuse_directions(geometry, normals[:,idx], idx)
+		fraction = fraction*weights
 		outg = rays.inherit(selector,
 			vertices=geometry.get_intersection_points_global(),
 			energy=rays.get_energy(selector)*fraction,

@@ -86,7 +86,7 @@ class TracerEngine():
 				earliest_surf[hit_idx] = surf_num
 		return earliest_surf, surf_relevancy, rays_mins
 
-	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, **kwargs):
+	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None, **kwargs):
 		"""
 		Creates a ray bundle or uses a reflected ray bundle, and intersects it
 		with all objects, uses intersect_ray(). Based on the intersections,
@@ -110,7 +110,10 @@ class TracerEngine():
 		accel - False (default), True to enable Kd_Tree acceleration, or 'fast' for a
 			Kd_Tree built with a reduced number of candidate split planes.
 		Kd_Tree - pre-determined acceleration structure given to avoid the tree buidling.
-		
+		escape - optional callable, called with a RayBundle of the rays that hit nothing at
+			each iteration (rays leaving the scene), before they are discarded. Used e.g. by
+			backward tracing to score emitters at infinity (see tracer.backward).
+
 		Returns: 
 		A tuple containing an array of vertices and an array of the the direcitons
 		of the last outgoing raybundle (note that the vertices of the new bundle are the 
@@ -166,11 +169,17 @@ class TracerEngine():
 				t0 = time.time()
 				if not any_inter:
 					# No ray can hit anything: all rays escape, same outcome as an empty outgoing bundle.
+					if escape is not None and bund.get_num_rays():
+						escape(bund)
 					bund = concatenate_rays([])
 					logging.log(self.loglevel, 'Ray bundle depleted')
 					break
 			front_surf, owned_rays, rays_mins = self._intersect_ray(bund, surfaces, surfs_relevancy)
-				
+			if escape is not None:
+				escaping = N.flatnonzero(front_surf == -1)
+				if len(escaping):
+					escape(bund.inherit(escaping))
+
 			record = [] # outgoing bundles of each surface, before culling weak rays
 			weak_ray_pos = []
 			if not accel:

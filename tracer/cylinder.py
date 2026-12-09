@@ -62,6 +62,22 @@ class FiniteCylinder(InfiniteCylinder):
 			angs[angs < 0] += 2.*N.pi
 			inside &= (angs >= self._ang_range[0]) & (angs <= self._ang_range[1])
 		return inside
+
+	def _sample_parent(self, n):
+		phis = N.random.uniform(self._ang_range[0], self._ang_range[1], n)
+		points = N.vstack((self._R*N.cos(phis), self._R*N.sin(phis), N.random.uniform(-self._half_h, self._half_h, n)))
+		area = self._R*(self._ang_range[1] - self._ang_range[0])*2.*self._half_h
+		return points, self._unit_normals(points), area
+
+	def _on_surface(self, points):
+		if type(self)._inside_local is FiniteCylinder._inside_local:
+			return N.ones(points.shape[1], dtype=bool) # the parent is the surface
+		return InfiniteCylinder._on_surface(self, points)
+
+	def area(self):
+		if type(self)._inside_local is FiniteCylinder._inside_local:
+			return self._R*(self._ang_range[1] - self._ang_range[0])*2.*self._half_h
+		return InfiniteCylinder.area(self)
 	
 	def mesh(self, resolution = None):
 		"""

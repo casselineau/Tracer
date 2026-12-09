@@ -295,9 +295,9 @@ def disk_sampling(r_ext, ns, normals=False, normal_up=True):
 	return positions
 
 def rectangle_sampling(x, y, ns, normals=False, normal_up=True):
-	xs = random.uniform(low=-x/2., high=x/2., size=num_rays)
-	ys = random.uniform(low=-y/2., high=y/2., size=num_rays)
-	positions = N.vstack((ys, xs, N.zeros(ns)))
+	xs = N.random.uniform(low=-x/2., high=x/2., size=ns)
+	ys = N.random.uniform(low=-y/2., high=y/2., size=ns)
+	positions = N.vstack((xs, ys, N.zeros(ns)))
 	if normals:
 		normals = N.vstack([N.zeros(ns), N.zeros(ns), N.ones(ns)])
 		if normal_up == False:
@@ -389,7 +389,7 @@ def frustum_sampling(r0, r1, z0, z1, ns, normals=False, normal_in=False, volume=
 
 	if volume == False:
 		rs = N.sqrt((r1 ** 2. - r0 ** 2.) * R + r0 ** 2.)
-		zs = (rs - r0) / c
+		zs = z0 + (rs - r0) / c
 		positions = N.array([rs*N.cos(phi), rs*N.sin(phi), zs])
 		if normals:
 			theta_s = N.arctan(c) - N.pi / 2.
@@ -399,27 +399,12 @@ def frustum_sampling(r0, r1, z0, z1, ns, normals=False, normal_in=False, volume=
 				normals = -normals
 			return positions, normals
 	else:
+		# The volume below height z (from z0) is proportional to r(z)**3 - r0**3, with
+		# r(z) = r0 + c*(z - z0): invert it for a uniform variate.
 		Z = N.random.uniform(size=ns)
-		V = N.pi * h / 3 * (r1 ** 2 + r2 ** 2 + r1 * r2)
-
-		# Monic cubic in z:  z^3 + b2*z^2 + b1*z + b0 = 0
-		b2 = 3 * r1 / c
-		b1 = 3 * (r1 / c) ** 2
-		b0 = -3 * Z * V / (N.pi * c ** 2)
-
-		# Depress via z = t - b2/3  =>  t^3 + p*t + q = 0
-		shift = b2 / 3  # = r1/c
-		#p = b1 - b2 ** 2 / 3  # = 0 exactly (verifiable analytically)
-		q = b0 - b1 * b2 / 3 + 2 * (b2 ** 3) / 27
-
-		# Note: p = 3*(r1/beta)^2 - (3*r1/beta)^2/3 = 0
-		# The depressed cubic is simply:  t^3 + q = 0  =>  t = cbrt(-q)
-		# This is the simplest Cardano case — no discriminant needed.
-		t = N.sign(-q) * N.abs(-q) ** (1 / 3)
-		zs = N.clip(t - shift, 0, h)
-
-		rzs = r0 + c * z
-		rs  = rzs * N.sqrt(R)
+		rzs = N.cbrt(r0**3 + Z*(r1**3 - r0**3))
+		zs = z0 + (rzs - r0)/c
+		rs = rzs*N.sqrt(R) # uniform on the disc of radius r(z)
 		positions = N.array([rs*N.cos(phi), rs*N.sin(phi), zs])
 	return positions
 	
@@ -439,7 +424,7 @@ def sphere_sampling(r_ext, ns, normals=False, normal_in=False, volume=False):
 				norms = -norms
 			return positions, norms
 	else:
-		r_s = r_ext*N.cuberoot(N.random.uniform(size=ns))
+		r_s = r_ext*N.cbrt(N.random.uniform(size=ns))
 		positions = r_s*norms
 	return positions
 

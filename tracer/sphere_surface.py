@@ -46,6 +46,18 @@ class SphericalGM(QuadricGM):
 		C = (v**2).sum(axis=0) - self.get_radius()**2
 		return A, B, C
 
+	def _sample_parent(self, n):
+		phis = N.random.uniform(0., 2.*N.pi, n)
+		cos_ths = N.random.uniform(-1., 1., n)
+		sin_ths = N.sqrt(1. - cos_ths**2)
+		normals = N.vstack((sin_ths*N.cos(phis), sin_ths*N.sin(phis), cos_ths))
+		return self._rad*normals, normals, 4.*N.pi*self._rad**2
+
+	def area(self):
+		if self._inside_local is None:
+			return 4.*N.pi*self._rad**2
+		return QuadricGM.area(self)
+
 	def mesh(self, resolution):
 		"""
 		Represent the surface as a mesh in local coordinates. Uses spherical-
@@ -98,6 +110,9 @@ class HemisphereGM(SphericalGM):
 	def _inside_local(self, coords):
 		"""Only intersections in the lower hemisphere (local z <= 0)."""
 		return coords[:,2] <= 0
+
+	def area(self):
+		return 2.*N.pi*self._rad**2
 	
 	def mesh(self, resolution):
 		"""
@@ -147,6 +162,9 @@ class CutSphereGM(SphericalGM):
 			self._bound.transform_frame(frame)
 		return SphericalGM.find_intersections(self, frame, ray_bundle)
 	
+	def _on_surface(self, points):
+		raise NotImplementedError("CutSphereGM area sampling needs the global frame of its bounding volume")
+
 	def _inside_local(self, coords):
 		"""
 		Only intersections inside the bounding volume, which is defined in
