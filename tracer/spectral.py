@@ -59,9 +59,18 @@ def resample(spectra, grid, new_grid):
 	out[outside] = 0.
 	return out
 
+def trapezoid_weights(grid):
+	"""Weights w of the nodes such that the integral of a piecewise linear spectrum is w.spectrum."""
+	grid = N.asarray(grid, dtype=float)
+	w = N.zeros(len(grid))
+	dx = N.diff(grid)/2.
+	w[:-1] += dx
+	w[1:] += dx
+	return w
+
 def integrate(spectra, grid):
 	"""Energy of each ray: integral of its piecewise linear spectrum over the grid."""
-	return N.trapezoid(spectra, grid, axis=0)
+	return N.dot(trapezoid_weights(grid), spectra)
 
 def common_grid(bundles):
 	"""

@@ -99,7 +99,8 @@ class Tally(object):
 		ids = rays.get_sample_id(selector)
 		factor = N.asarray(factor, dtype=float)
 		spectral_factor = factor.ndim == 2 # per node of the rays' grid and ray
-		factor = factor*N.ones(len(selector))
+		if not spectral_factor:
+			factor = factor*N.ones(len(selector))
 		if self.ref_index is not None:
 			n = _ref_index(rays, selector)
 			if n is not None:
@@ -110,25 +111,24 @@ class Tally(object):
 			self.score(ids, rays.get_energy(selector)*factor)
 			return
 		grid = rays.spectral_grid
-		spectra = rays.get_spectra(selector)
-		if spectral_factor:
-			spectra, factor = spectra*factor, 1.
-		if spectrum is None: # grey emitter: the radiance is spread as the throughput spectra
-			contrib = spectra*factor
-		else:
+		contrib = rays.get_spectra(selector)*factor # a new array, modified in place below
+		if spectrum is not None:
 			# The rays' spectra are throughput densities W*tau(lambda)/band: times band*s(lambda).
 			wl, s = spectrum
 			new = spectral.merge_grids(grid, wl, within=(grid[0], grid[-1]))
-			spectra = spectral.resample(spectra, grid, new)
+			contrib = spectral.resample(contrib, grid, new)
 			grid = new
 			band = self.grid[-1] - self.grid[0] if self.grid is not None else grid[-1] - grid[0]
-			contrib = band*spectra*N.interp(grid, wl, s, left=0., right=0.)[:,None]*factor
+			contrib *= (band*N.interp(grid, wl, s, left=0., right=0.))[:,None]
+		# (grey emitter: the radiance is spread as the throughput spectra)
 		self.score(ids, spectral.integrate(contrib, grid))
 		if self.spectral is not None:
-			at_nodes = spectral.resample(contrib, grid, self.grid)
-			bins = self.bin_of_sample[ids]
-			for k in range(len(self.grid)):
-				self.spectral[:,k] += N.bincount(bins, weights=at_nodes[k], minlength=self.n_bins)
+			same = len(grid) == len(self.grid) and N.array_equal(grid, self.grid)
+			at_nodes = contrib if same else spectral.resample(contrib, grid, self.grid)
+			K = len(self.grid)
+			index = self.bin_of_sample[ids]*K + N.arange(K)[:,None] # (K, n): bin-major, as self.spectral
+			self.spectral += N.bincount(index.ravel(), weights=at_nodes.ravel(),
+				minlength=self.n_bins*K).reshape(self.n_bins, K)
 
 	def batch(self, bin_areas, shape):
 		"""

@@ -141,8 +141,7 @@ class SpectralLambertianAdapter(LambertianAdapter):
 		kind, values = wl
 		if kind == 'mono':
 			return 1. - self.optics._absorptance(theta, values)
-		n_wl, n_rays = len(values), len(theta)
-		return 1. - self.optics._absorptance(N.tile(theta, n_wl), N.repeat(values, n_rays)).reshape(n_wl, n_rays)
+		return 1. - self.optics._absorptance_grid(theta, values)
 
 	def _rho(self, d, w, n):
 		return self._reflectance(w if self.adjoint else d, n, self._wl)

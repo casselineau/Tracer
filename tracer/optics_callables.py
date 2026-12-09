@@ -495,6 +495,25 @@ class Lambertian_directional_axisymmetric_piecewise_spectral(object):
 		wavelengths = N.clip(wavelengths, self._wavelengths[0], self._wavelengths[-1])
 		return self.interpolator(N.array([thetas, wavelengths]).T)
 
+	def _absorptance_grid(self, thetas, grid):
+		"""
+		Absorptance at each node of a wavelength grid for each incidence angle, shape
+		(len(grid), len(thetas)): the same bilinear interpolation as _absorptance, done
+		separably (table to the grid's wavelengths first, then each ray's angle).
+		"""
+		table = self.interpolator.values
+		th = self.interpolator.grid[0]
+		thetas = N.asarray(thetas, dtype=float)
+		if N.any(thetas < th[0]) or N.any(thetas > th[-1]):
+			raise ValueError('Incidence angles outside the range of the table')
+		wl = N.clip(grid, self._wavelengths[0], self._wavelengths[-1])
+		if N.all(table == table[:1]): # no angular dependence
+			return N.broadcast_to(N.interp(wl, self._wavelengths, table[0])[:,None], (len(wl), len(thetas)))
+		on_grid = N.array([N.interp(wl, self._wavelengths, row) for row in table])
+		i = N.clip(N.searchsorted(th, thetas, side='right') - 1, 0, len(th) - 2)
+		a = (thetas - th[i])/(th[i+1] - th[i])
+		return ((1. - a)*on_grid[i].T + a*on_grid[i+1].T)
+
 	def __call__(self, geometry, rays, selector):
 		normals = geometry.get_normals()
 		directions = rays.get_directions(selector)
@@ -505,9 +524,7 @@ class Lambertian_directional_axisymmetric_piecewise_spectral(object):
 
 		if spectral.is_polychromatic(rays):
 			grid, spectra = spectra_on_refined_grid(rays, selector, self._wavelengths)
-			n_wl, n = len(grid), len(selector)
-			ang_abss = self._absorptance(N.tile(thetas_in, n_wl), N.repeat(grid, n)).reshape(n_wl, n)
-			spectra = spectra*(1. - ang_abss)
+			spectra = spectra*(1. - self._absorptance_grid(thetas_in, grid))
 			return rays.inherit(selector,
 				vertices=geometry.get_intersection_points_global(),
 				direction=directs,
