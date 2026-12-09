@@ -23,8 +23,9 @@ extra rays) or nee=True (next-event estimation with MIS at every non-delta inter
 ray per hit and light; needed for point emitters and collimated beams), and roulette= (Russian
 roulette of weak paths).
 
-Cameras (PinholeCamera, OrthographicCamera) render radiance images (save_image()); spectral
-cameras give colour images: srgb(xyz_image(batch)).
+Cameras (PinholeCamera, OrthographicCamera) render radiance images; with a spectral_grid they
+render colour: Batch.rgb (linear sRGB, averaged over batches with uncertainties like any value),
+then save_image(encode(mean_rgb), filename). See tracer.backward.color.
 
 Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
 emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin.
@@ -47,4 +48,4 @@ from tracer.backward.wrappers import AdjointOptics
 from tracer.backward.guiding import Guide
 from tracer.backward.trace import backward_trace
 from tracer.backward.bsdf import register as register_adapter
-from tracer.backward.color import xyz_image, srgb
+from tracer.backward.color import xyz_image, xyz_to_rgb, encode, srgb

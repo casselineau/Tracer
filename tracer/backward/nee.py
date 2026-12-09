@@ -75,7 +75,8 @@ class NEE(object):
 
 		f_cos(w), pdf_bsdf(w) - for directions w (3 by n) towards the lights: the (adjoint) BSDF
 			times |cos| of the hits, relative to the throughput of the rays (their energy), and the
-			density with which the optics would have sampled w.
+			density with which the optics would have sampled w. f_cos may be spectral: shape
+			(len(rays.spectral_grid), n) for polychromatic rays.
 		"""
 		n = len(selector)
 		if not n:
@@ -91,9 +92,9 @@ class NEE(object):
 			pl = self.light_pdf(points, w)
 			fc = f_cos(w)
 			pb = pdf_bsdf(w)
-			ok = N.flatnonzero((fc > 0.) & (pl > 0.))
+			ok = N.flatnonzero(_positive(fc) & (pl > 0.))
 			if len(ok):
-				base = fc[ok]/(pl[ok] + pb[ok])
+				base = fc[...,ok]/(pl[ok] + pb[ok])
 				w, p = w[:,ok], points[:,ok]
 				idx, t = self.first_hits(p, w)
 				for k, s in enumerate(self.surfaces):
@@ -102,19 +103,22 @@ class NEE(object):
 					if e is None or not m.any() or not self.is_light(e):
 						continue
 					L = e.radiance(p[:,m] + t[m]*w[:,m], w[:,m])
-					score(rays, selector[ok[m]], base[m]*L, e.spectrum)
+					score(rays, selector[ok[m]], base[...,m]*L, e.spectrum)
 				m = idx == -1
 				if m.any():
 					for e in self.lights:
 						if e.at_infinity:
-							score(rays, selector[ok[m]], base[m]*e.radiance(p[:,m], w[:,m]), e.spectrum)
+							score(rays, selector[ok[m]], base[...,m]*e.radiance(p[:,m], w[:,m]), e.spectrum)
 		for e in self.delta_lights:
 			w, dist, irradiance = e.connect(points)
 			fc = f_cos(w)
-			ok = N.flatnonzero(fc > 0.)
+			ok = N.flatnonzero(_positive(fc))
 			if not len(ok):
 				continue
 			idx, t = self.first_hits(points[:,ok], w[:,ok])
 			visible = (idx == -1) | (t >= dist[ok]*(1. - 1e-9))
-			score(rays, selector[ok[visible]], (fc[ok]*irradiance[ok])[visible], e.spectrum)
+			score(rays, selector[ok[visible]], (fc[...,ok]*irradiance[ok])[...,visible], e.spectrum)
 
+def _positive(f_cos):
+	"""Rays with a non-zero (possibly spectral) f_cos."""
+	return N.any(f_cos > 0., axis=0) if N.ndim(f_cos) == 2 else f_cos > 0.

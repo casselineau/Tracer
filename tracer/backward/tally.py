@@ -21,6 +21,12 @@ class Batch(object):
 	Use Estimator.update(batch.values.ravel(), batch.n) for between-batch statistics (the
 	reference), or Estimator.merge(batch.mean, batch.M2, batch.n) to also use the statistics
 	of the samples within each batch.
+
+	Colour (spectral sensors and cameras), linear in the spectral values, so that batches
+	can be averaged and given uncertainties as the values (Estimator.update(batch.rgb.ravel(),
+	batch.n)); convert the final mean for display with tracer.backward.color.encode():
+	xyz - CIE XYZ per bin, shape bins + (3,), Y the luminance (cd/m2 for radiance images).
+	rgb - linear sRGB (D65) per bin, shape bins + (3,), on the scale of Y.
 	"""
 	def __init__(self, values, bin_areas, mean, M2, n, shape, spectral_values=None, grid=None):
 		self.values = values.reshape(shape)
@@ -32,6 +38,16 @@ class Batch(object):
 		self.mean = mean
 		self.M2 = M2
 		self.n = n
+
+	@property
+	def xyz(self):
+		from tracer.backward.color import xyz_image
+		return xyz_image(self)
+
+	@property
+	def rgb(self):
+		from tracer.backward.color import xyz_to_rgb
+		return xyz_to_rgb(self.xyz)
 
 def _ref_index(rays, selector):
 	"""Real refractive index of the medium of the rays selector, None if the rays have none."""
@@ -75,21 +91,28 @@ class Tally(object):
 		"""
 		Score the rays selector reaching an emitter: their throughput times factor (the radiance,
 		possibly with geometric and MIS factors), times the emitter's relative spectrum for
-		polychromatic rays of spectral sensors.
+		polychromatic rays of spectral sensors. factor: per ray, or per node of the rays' grid and
+		ray (e.g. a spectral reflectance, for polychromatic rays).
 		"""
 		if not len(selector):
 			return
 		ids = rays.get_sample_id(selector)
-		factor = N.asarray(factor, dtype=float)*N.ones(len(selector))
+		factor = N.asarray(factor, dtype=float)
+		spectral_factor = factor.ndim == 2 # per node of the rays' grid and ray
+		factor = factor*N.ones(len(selector))
 		if self.ref_index is not None:
 			n = _ref_index(rays, selector)
 			if n is not None:
 				factor = factor*(self.ref_index/n)**2
 		if not spectral.is_polychromatic(rays):
+			if spectral_factor:
+				raise ValueError('Spectral factors need polychromatic rays')
 			self.score(ids, rays.get_energy(selector)*factor)
 			return
 		grid = rays.spectral_grid
 		spectra = rays.get_spectra(selector)
+		if spectral_factor:
+			spectra, factor = spectra*factor, 1.
 		if spectrum is None: # grey emitter: the radiance is spread as the throughput spectra
 			contrib = spectra*factor
 		else:

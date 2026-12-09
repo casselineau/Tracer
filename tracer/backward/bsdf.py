@@ -14,6 +14,10 @@ geometry.get_normals()):
 - sampled_delta(d, w, n): which of the outgoing directions w came from a delta part.
 - nee: False if the optics has no non-delta part (no next-event estimation there).
 
+Spectral optics: prepare(rays, selector) is called first with the incoming rays; f_cos then
+returns values per node of the rays' grid and ray (n_wl, n) for polychromatic rays, and
+adjoint_ratio(d, w, n, outg) factors on the outgoing bundle's grid.
+
 Optics without an adapter are treated as delta (no next-event estimation, weight unchanged):
 safe for any optics, only less efficient for non-delta ones. New optics (e.g. BRDFs) join by
 registering an adapter: register(optics_class, adapter_class).
@@ -47,11 +51,12 @@ class DeltaAdapter(object):
 		# Absorptance or reflectance varying with the incidence angle (AngularVariation): the
 		# outgoing weight is corrected to the physical incident (backward outgoing) direction.
 		self._angular = adjoint and isinstance(optics, oc.AngularVariation) and optics._ang_var is not None
-		if isinstance(optics, oc.Lambertian_directional_axisymmetric_piecewise_spectral):
-			warnings.warn('%s: angle-dependent properties are not corrected for backward tracing'
-				% type(optics).__name__)
 
-	def adjoint_ratio(self, d, w, n):
+	def prepare(self, rays, selector):
+		"""Incoming rays of the next calls (for wavelength-dependent optics)."""
+		pass
+
+	def adjoint_ratio(self, d, w, n, outg=None):
 		if not self._angular:
 			return 1.
 		old = self.optics.reflected_fraction(d, n)
@@ -111,9 +116,50 @@ class LambertianSpecularAdapter(LambertianAdapter):
 	def sampled_delta(self, d, w, n):
 		return N.sum((w - _reflection(d, n))**2, axis=0) < 1e-18
 
+class SpectralLambertianAdapter(LambertianAdapter):
+	"""
+	Lambertian reflection with a reflectance table over incidence angle and wavelength
+	(Lambertian_directional_axisymmetric_piecewise_spectral): spectral f_cos, and the adjoint
+	correction per wavelength. Next-event estimation evaluates the reflectance at the nodes of the
+	rays' grid (the optics itself refines the grid with the table's wavelengths).
+	"""
+	def __init__(self, optics, adjoint=True):
+		LambertianAdapter.__init__(self, optics, adjoint)
+		table = optics.interpolator.values
+		self._angular = adjoint and not N.allclose(table, table[:1])
+		self._wl = None
+
+	def prepare(self, rays, selector):
+		from tracer import spectral
+		if spectral.is_polychromatic(rays):
+			self._wl = ('grid', rays.spectral_grid)
+		else:
+			self._wl = ('mono', rays.get_wavelengths(selector))
+
+	def _reflectance(self, directions, n, wl):
+		theta = N.arccos(N.clip(N.abs(N.sum(directions*n, axis=0)), 0., 1.))
+		kind, values = wl
+		if kind == 'mono':
+			return 1. - self.optics._absorptance(theta, values)
+		n_wl, n_rays = len(values), len(theta)
+		return 1. - self.optics._absorptance(N.tile(theta, n_wl), N.repeat(values, n_rays)).reshape(n_wl, n_rays)
+
+	def _rho(self, d, w, n):
+		return self._reflectance(w if self.adjoint else d, n, self._wl)
+
+	def adjoint_ratio(self, d, w, n, outg=None):
+		if not self._angular:
+			return 1.
+		from tracer import spectral
+		wl = ('grid', outg.spectral_grid) if spectral.is_polychromatic(outg) else ('mono', outg.get_wavelengths())
+		old = self._reflectance(d, n, wl)
+		new = self._reflectance(w, n, wl)
+		return N.where(old > 0., new/N.where(old > 0., old, 1.), 0.)
+
 for _cls in (oc.Lambertian, oc.Lambertian_IAM, oc.Lambertian_directional_axisymmetric_piecewise):
 	register(_cls, LambertianAdapter)
 register(oc.SemiLambertian, SemiLambertianAdapter)
 for _cls in (oc.LambertianSpecular, oc.LambertianSpecular_IAM, oc.LambertianSpecular_directional_axisymmetric_piecewise,
 		oc.Lambertian_piecewise_Specular_directional_axisymmetric_piecewise):
 	register(_cls, LambertianSpecularAdapter)
+register(oc.Lambertian_directional_axisymmetric_piecewise_spectral, SpectralLambertianAdapter)

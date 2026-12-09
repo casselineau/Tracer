@@ -23,7 +23,7 @@ from tracer import optics_callables as oc
 from tracer.backward import SurfaceSensor, SurfaceEmitter, DirectionalEmitter, EnvironmentEmitter, \
 	backward_trace, Tally, Guide, PointEmitter, PinholeCamera, OrthographicCamera, Target, register_adapter
 from tracer.backward import bsdf
-from tracer.backward.color import cie_xyz, srgb, xyz_image
+from tracer.backward.color import cie_xyz, srgb, xyz_image, xyz_to_rgb, encode, K_M
 from tracer.sphere_surface import SphericalGM
 from ray_trace_utils.estimator import Estimator
 
@@ -638,6 +638,52 @@ class TestRenderReferences(unittest.TestCase):
 		bg = N.all([bg[1+i:bg.shape[0]-1+i, 1+j:bg.shape[1]-1+j] for i in (-1, 0, 1) for j in (-1, 0, 1)], axis=0)
 		self.assertTrue(bg.sum() > 100)
 		N.testing.assert_array_equal(image[bg], 0.)
+
+class TestColorRender(unittest.TestCase):
+	def test_coloured_integrating_sphere(self):
+		"""
+		Integrating sphere with spectral wall reflectance rho(lambda) and a cap emitting L_e*s(lambda):
+		the wall radiance is L_e*s*a*rho/(1 - rho) at each wavelength (interreflections saturate the
+		colour). The linear RGB of the batches, averaged with uncertainties, agrees with its colour.
+		"""
+		R, h, Le = 1., .6, 10.
+		class Cap(SphericalGM):
+			def _inside_local(self, c):
+				return c[:, 2] <= -h
+			def area(self):
+				return 2.*N.pi*R*(R - h)
+		class Wall(SphericalGM):
+			def _inside_local(self, c):
+				return c[:, 2] > -h
+			def area(self):
+				return 2.*N.pi*R*(R + h)
+		wl = N.linspace(380e-9, 780e-9, 41)
+		rho = .15 + .7/(1. + N.exp(-(wl - 560e-9)/20e-9)) # reflects the red
+		def optics():
+			return oc.Lambertian_directional_axisymmetric_piecewise_spectral(N.r_[0., N.pi/2.], N.vstack([1. - rho]*2), wl)
+		cap, wall = Surface(Cap(R), optics()), Surface(Wall(R), optics())
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[cap, wall])]))
+		em = SurfaceEmitter(cap, radiance=Le, side='back', spectrum=(wl, N.ones(len(wl))))
+		Lw = Le/(wl[-1] - wl[0])*(R - h)/(2.*R)*rho/(1. - rho)
+		ref = xyz_to_rgb(K_M*N.trapezoid(Lw*cie_xyz(wl), wl, axis=1))
+		# Looking up: only the wall is seen.
+		cam = PinholeCamera(N.r_[0., 0., 0.], N.r_[0., 0., 1.], up=(0., 1., 0.), height_angle=1., resolution=(16, 12),
+			spp=4, spectral_grid=wl)
+		N.random.seed(33)
+		cis = []
+		for kw in ({}, {'nee': True}): # NEE with the spectral reflectance of the walls
+			est = Estimator(relative_CI=False)
+			for _ in range(8):
+				b = backward_trace(engine, cam, [em], reps=300, **kw)
+				self.assertEqual(b.rgb.shape, (12, 16, 3))
+				N.testing.assert_allclose(b.rgb.reshape(-1, 3).mean(axis=0), xyz_to_rgb(xyz_image(b).reshape(-1, 3).mean(axis=0)))
+				est.update(b.rgb.reshape(-1, 3).mean(axis=0), b.n)
+			agree(self, est.mean, est.get_CI(), ref, 0.)
+			cis.append(est.get_CI())
+		self.assertLess(cis[1][0], cis[0][0]/2.)
+		self.assertGreater(ref[0], 5.*ref[1]) # saturated red-orange
+		display = encode(est.mean[None, :])
+		self.assertTrue(N.all((display >= 0.) & (display <= 1.)))
 
 if __name__ == '__main__':
 	unittest.main()

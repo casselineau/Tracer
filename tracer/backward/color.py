@@ -6,6 +6,14 @@ Shirley, "Simple analytic approximations to the CIE XYZ color matching functions
 Computer Graphics Techniques 2(2), 2013 (within about 1% of the tabulated functions). XYZ are
 converted to sRGB (IEC 61966-2-1, D65 white).
 
+Typical use, with uncertainties (the colour of each batch is linear in its spectral values):
+
+	est = Estimator(relative_CI=False)
+	for i in range(n_batches):
+		est.update(backward_trace(engine, camera, emitters, nee=True).rgb.ravel(), camera_rays)
+	rgb, ci = est.mean.reshape(H, W, 3), est.get_CI().reshape(H, W, 3) # linear sRGB, cd/m2 scale
+	save_image(encode(rgb), 'render.png')
+
 The spectral grid of the camera should resolve the colour matching functions: about 10 nm steps
 over 380-780 nm.
 """
@@ -47,14 +55,25 @@ def xyz_image(batch):
 	weighted = batch.spectral[..., None, :]*cie_xyz(grid)
 	return K_M*spectral.integrate(weighted.reshape(-1, len(grid)).T, grid).T.reshape(batch.spectral.shape[:-1] + (3,))
 
-def srgb(xyz, exposure=None):
+def xyz_to_rgb(xyz):
+	"""Linear sRGB (D65) of XYZ values (shape (..., 3)): linear, unclipped (out-of-gamut colours
+	have negative components), so that means and uncertainties carry over."""
+	return N.tensordot(N.asarray(xyz, dtype=float), XYZ_TO_SRGB, axes=([-1], [1]))
+
+def encode(rgb, exposure=None):
 	"""
-	Display sRGB values in [0, 1] (shape (..., 3)) of XYZ values: the luminance exposure (default:
-	the 99.5th percentile of Y) is shown as white; colours out of gamut are clipped.
+	Display sRGB values in [0, 1] (shape (..., 3)) of linear sRGB values, e.g. the mean of
+	Batch.rgb over batches: the value exposure (default: the 99.5th percentile of the
+	luminance) is shown as white; out-of-gamut and overexposed colours are clipped.
 	"""
-	xyz = N.asarray(xyz, dtype=float)
+	rgb = N.asarray(rgb, dtype=float)
 	if exposure is None:
-		exposure = N.percentile(xyz[..., 1], 99.5)
+		Y = N.tensordot(rgb, N.linalg.inv(XYZ_TO_SRGB)[1], axes=([-1], [0]))
+		exposure = N.percentile(Y, 99.5)
 		exposure = exposure if exposure > 0. else 1.
-	rgb = N.clip(N.tensordot(xyz/exposure, XYZ_TO_SRGB, axes=([-1], [1])), 0., 1.)
+	rgb = N.clip(rgb/exposure, 0., 1.)
 	return N.where(rgb <= .0031308, 12.92*rgb, 1.055*rgb**(1./2.4) - .055)
+
+def srgb(xyz, exposure=None):
+	"""Display sRGB values in [0, 1] of XYZ values: encode(xyz_to_rgb(xyz), exposure)."""
+	return encode(xyz_to_rgb(xyz), exposure)

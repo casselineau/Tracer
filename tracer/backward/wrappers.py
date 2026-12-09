@@ -70,6 +70,7 @@ class AdjointOptics(object):
 		outg = self._opt(geometry, rays, selector)
 		a = self.adapter
 		if a is not None and n:
+			a.prepare(rays, selector)
 			d = rays.get_directions(selector)
 			normals = geometry.get_normals()
 			if self.nee is not None and a.nee:
@@ -78,8 +79,10 @@ class AdjointOptics(object):
 			n_out = outg.get_num_rays()
 			if n_out == n:
 				w_out = outg.get_directions()
-				ratio = a.adjoint_ratio(d, w_out, normals)
-				if N.ndim(ratio) or ratio != 1.:
+				ratio = a.adjoint_ratio(d, w_out, normals, outg)
+				if N.ndim(ratio) == 2: # per wavelength: the energy follows the spectra
+					scale_spectra(outg, ratio)
+				elif N.ndim(ratio) or ratio != 1.:
 					outg.set_energy(outg.get_energy()*ratio)
 					scale_spectra(outg, ratio)
 				if self.nee is not None:
