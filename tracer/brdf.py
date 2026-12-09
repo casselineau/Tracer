@@ -15,6 +15,7 @@ Wavelengths: rays with one wavelength each are weighted at their wavelength. Pol
 tracer.spectral) get a single direction for their whole spectrum, sampled from a wavelength
 independent density, and a weight per node of their wavelength grid, (n_wl, n).
 """
+import inspect
 import numpy as N
 from tracer import optics
 from tracer import reflectance as rf
@@ -190,6 +191,21 @@ class CookTorranceBRDF(object):
 			weight[...,diffuse] = self.R_lam/p_d[diffuse]
 		return rf.to_global(t, b, n, local), weight
 
+def _brdf_function(brdf):
+	"""
+	(function f(theta_i, theta_r, phi[, wavelength]), spectral flag) of a BRDF given as an object with
+	an evaluate method or as a function (spectral if it has a parameter named wavelength).
+	"""
+	if hasattr(brdf, 'evaluate'):
+		return brdf.evaluate, bool(getattr(brdf, 'spectral', False))
+	if not callable(brdf):
+		raise TypeError('A BRDF must be a function f(theta_i, theta_r, phi[, wavelength]) or have an evaluate method')
+	try:
+		spectral = 'wavelength' in inspect.signature(brdf).parameters
+	except (TypeError, ValueError):
+		spectral = False
+	return brdf, spectral
+
 def _binary_search(cumulative, target, size):
 	"""
 	Segment index k in [0, size-2] with cumulative(k) <= target < cumulative(k+1), for each ray.
@@ -245,13 +261,19 @@ class BRDFTable(object):
 			blending all the table's wavelengths);
 		array (len(wavelengths),): weights of the table's wavelengths, e.g. one-hot for a single
 			wavelength (biased where the proxy is 0 and the BRDF is not).
-	target - None, or a BRDF model with evaluate(theta_i, theta_r, phi[, wavelength]) (e.g.
-		CookTorranceBRDF): the table is then only the sampling density and each ray's weight is the
-		model's exact value over it, w = f_target cos sin / p_table. Unbiased for the model wherever the
-		table is positive where the model is; the table's resolution then sets the weight spread only.
+	exact_brdf - None (the table is the BRDF), or the exact BRDF to trace, the table then serving only
+		as the sampling density: each ray's weight is w = f_exact cos sin / p_table. Either an object
+		with evaluate(theta_i, theta_r, phi[, wavelength]) (e.g. CookTorranceBRDF, another BRDFTable)
+		or a vectorised function f(theta_i, theta_r, phi[, wavelength]) returning the BRDF in 1/sr
+		(arguments as for this class: radians, phi from the direction towards the source, wavelength
+		in m). It gets wavelengths if it is spectral: an object whose attribute spectral is true, or a
+		function with a parameter named wavelength (grid wavelengths for polychromatic rays, the ray's
+		own otherwise). Unbiased wherever the table is positive where f_exact is; the table's
+		resolution then sets only the spread of the weights (theta_sampling='linear' does as well as
+		'newton' here, and is faster).
 	"""
 	def __init__(self, thetas_i, thetas_r, phis, brdf, wavelengths=None, interpolation='exact',
-		theta_sampling='newton', proxy='mean', target=None):
+		theta_sampling='newton', proxy='mean', exact_brdf=None):
 		ti, tr, ph = [N.asarray(a, dtype=float) for a in (thetas_i, thetas_r, phis)]
 		f = N.asarray(brdf, dtype=float)
 		if f.ndim == 3:
@@ -285,7 +307,8 @@ class BRDFTable(object):
 		self.theta_sampling = theta_sampling
 		self.f = N.moveaxis(f, 3, 1) # (Ni, L, Nt, Np)
 		self.tables = self._tables(self.f)
-		self.target = target
+		self.exact_brdf = exact_brdf
+		self._exact, self._exact_spectral = (None, False) if exact_brdf is None else _brdf_function(exact_brdf)
 		self.proxy = proxy
 		if self.wavelengths is not None and not (isinstance(proxy, str) and proxy == 'incident'):
 			if isinstance(proxy, str):
@@ -302,18 +325,21 @@ class BRDFTable(object):
 	@classmethod
 	def from_model(cls, model, thetas_i, thetas_r, phis, wavelengths=None, exact_weights=False, **kwargs):
 		"""
-		Tabulate a BRDF model with an evaluate(theta_i, theta_r, phi, wavelength) method (e.g.
-		CookTorranceBRDF). exact_weights - if True, the table is used only to sample directions and the
-		weights are computed from the model itself (target=model): the result is that of the model.
+		Tabulate a BRDF on the grid given: model - an object with evaluate(theta_i, theta_r, phi[,
+		wavelength]) (e.g. CookTorranceBRDF) or a vectorised function f(theta_i, theta_r, phi[,
+		wavelength]) (see exact_brdf). exact_weights - if True, the table is used only to sample
+		directions and the weights are computed from the model itself (exact_brdf=model): the result is
+		that of the model, the grid setting only the noise.
 		"""
 		if exact_weights:
-			kwargs['target'] = model
+			kwargs['exact_brdf'] = model
+		func = _brdf_function(model)[0]
 		TI, TR, PH = N.meshgrid(thetas_i, thetas_r, phis, indexing='ij')
 		if wavelengths is None:
-			f = model.evaluate(TI, TR, PH)
+			f = func(TI, TR, PH)
 		else:
 			wl = N.asarray(wavelengths, dtype=float)
-			f = model.evaluate(TI[...,None], TR[...,None], PH[...,None], wl[None,None,None,:])
+			f = func(TI[...,None], TR[...,None], PH[...,None], wl[None,None,None,:])
 		return cls(thetas_i, thetas_r, phis, f, wavelengths, **kwargs)
 
 	@classmethod
@@ -367,6 +393,10 @@ class BRDFTable(object):
 		Q[...,1:] = N.cumsum((m[...,1:] + m[...,:-1])/2.*N.diff(tr), axis=-1)
 		flat = lambda x: x.reshape((Ni*L,) + x.shape[2:])
 		return {'L': L, 'f': flat(f), 'F': flat(F), 'A': flat(A), 'C': flat(C), 'm': flat(m), 'Q': flat(Q)}
+
+	@property
+	def spectral(self):
+		return self.wavelengths is not None
 
 	def DHR(self, theta_i, wavelength=None):
 		"""Directional-hemispherical reflectance of the interpolated table (exact)."""
@@ -520,12 +550,13 @@ class BRDFTable(object):
 			phi = N.where(N.random.uniform(size=nr) < 0.5, phi, -phi)
 
 		valid = total > 0.
-		if self.target is not None:
-			# exact weights: f_target cos sin / p, with p = f_table cos sin / bracket at the sampled point
-			if getattr(self.target, 'spectral', False):
-				f_t = hit.evaluate(lambda wl, ti, th, ph: self.target.evaluate(ti, th, ph, wl), theta_i, theta, phi)
+		if self._exact is not None:
+			# exact weights: f_exact cos sin / p, with p = f_table cos sin / bracket at the sampled point
+			phi_e = N.mod(phi, 2.*N.pi) # the function's convention: phi in [0, 2 pi)
+			if self._exact_spectral:
+				f_t = hit.evaluate(lambda wl, ti, th, ph: self._exact(ti, th, ph, wl), theta_i, theta, phi_e)
 			else:
-				f_t = self.target.evaluate(theta_i, theta, phi)
+				f_t = self._exact(theta_i, theta, phi_e)
 			ok = valid & (f_proxy > 0.)
 			factor = N.where(ok, N.where(valid, bracket, 0.)/N.where(ok, f_proxy, 1.), 0.)
 			weight = f_t*factor
@@ -691,11 +722,18 @@ class BSDFTable(object):
 		self.wavelengths = reflection.wavelengths
 
 	@classmethod
-	def from_model(cls, model, thetas_i, thetas_r, phis, **kwargs):
-		"""Tables of a BSDF model (evaluate(theta_i, theta_o, phi), theta_o up to pi) on the grid given."""
+	def from_model(cls, model, thetas_i, thetas_r, phis, exact_weights=False, **kwargs):
+		"""
+		Tables of a BSDF on the grid given: model - an object with evaluate(theta_i, theta_o, phi) or a
+		vectorised function f(theta_i, theta_o, phi), theta_o up to pi. exact_weights - if True, the
+		tables only sample directions and the weights are the model's (exact_brdf of each table).
+		"""
+		func = model.evaluate if hasattr(model, 'evaluate') else model
+		refl = lambda t_i, t_r, p: func(t_i, t_r, p)
+		trans = lambda t_i, t_r, p: func(t_i, N.pi - t_r, p)
 		ti, tr, ph = N.meshgrid(thetas_i, thetas_r, phis, indexing='ij')
-		R = BRDFTable(thetas_i, thetas_r, phis, model.evaluate(ti, tr, ph), **kwargs)
-		T = BRDFTable(thetas_i, thetas_r, phis, model.evaluate(ti, N.pi - tr, ph), **kwargs)
+		R = BRDFTable(thetas_i, thetas_r, phis, refl(ti, tr, ph), exact_brdf=refl if exact_weights else None, **kwargs)
+		T = BRDFTable(thetas_i, thetas_r, phis, trans(ti, tr, ph), exact_brdf=trans if exact_weights else None, **kwargs)
 		return cls(R, T)
 
 	def DHR(self, theta_i, wavelength=None):

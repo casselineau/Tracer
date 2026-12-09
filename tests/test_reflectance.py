@@ -185,7 +185,7 @@ class TestBRDFTable(BRDFTestCase):
 		"""Grey proposal, dispersive target: each grid wavelength gets the model's own DHR."""
 		gold = CookTorranceBRDF(material=LinearDispersion(), alpha=.3)
 		grey = CookTorranceBRDF(m=1.6 + .2j, alpha=.3)
-		tab = BRDFTable.from_model(grey, N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31), target=gold)
+		tab = BRDFTable.from_model(grey, N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31), exact_brdf=gold)
 		bund = poly(N.full(50000, .6))[0]
 		gm, sel = hit(bund)
 		out = oc.TabulatedBRDF(table=tab)(gm, bund, sel)
@@ -193,6 +193,42 @@ class TestBRDFTable(BRDFTestCase):
 		W = out.get_spectra()[lit]/bund.get_spectra()[lit]
 		for l, w in zip(bund.spectral_grid[lit], W):
 			self.assert_mean(w, gold.DHR(.6, wavelength=l))
+
+	@staticmethod
+	def lobe(theta_i, theta_r, phi):
+		"""A user BRDF as a plain function: Gaussian lobe around the mirror direction + diffuse part."""
+		d2 = (theta_r - theta_i)**2 + (N.sin(theta_r)*(N.pi - phi))**2
+		return .6/N.pi*N.exp(-d2/(2.*.08**2))/.08**2*.05 + .05/N.pi
+
+	@staticmethod
+	def quadrature_DHR(f, theta_i, n=600):
+		x, w = N.polynomial.legendre.leggauss(n)
+		th, wth = (x + 1.)*N.pi/4., w*N.pi/4.
+		ph, wph = (x + 1.)*N.pi/2., w*N.pi/2.
+		return 2.*N.sum(f(theta_i, th[:,None], ph[None,:])*(N.cos(th)*N.sin(th)*wth)[:,None]*wph[None,:])
+
+	def test_exact_weights_any_function(self):
+		"""A plain function as exact_brdf: the mean weight is its own DHR whatever the (coarse) table."""
+		grid = N.radians(N.arange(0., 85.1, 10.)), N.radians(N.arange(0., 90.1, 10.)), N.radians(N.arange(0., 180.1, 20.))
+		tab = BRDFTable.from_model(self.lobe, *grid, exact_weights=True)
+		for th in (.3, 1.):
+			bund, out = run(oc.TabulatedBRDF(table=tab), N.full(100000, th))
+			self.assert_mean(out.get_energy(), self.quadrature_DHR(self.lobe, th))
+
+	def test_exact_weights_spectral_function(self):
+		"""A function with a wavelength parameter gets each grid wavelength (polychromatic rays)."""
+		rho = lambda wl: .3 + .5*(wl - 400e-9)/600e-9
+		spectral = lambda theta_i, theta_r, phi, wavelength: rho(wavelength)*self.lobe(theta_i, theta_r, phi)
+		grid = N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31)
+		tab = BRDFTable.from_model(self.lobe, *grid, exact_brdf=spectral) # grey table, spectral weights
+		bund = poly(N.full(50000, .6))[0]
+		gm, sel = hit(bund)
+		out = oc.TabulatedBRDF(table=tab)(gm, bund, sel)
+		lit = bund.get_spectra()[:,0] > 0.
+		W = out.get_spectra()[lit]/bund.get_spectra()[lit]
+		grey = self.quadrature_DHR(self.lobe, .6)
+		for l, w in zip(bund.spectral_grid[lit], W):
+			self.assert_mean(w, rho(l)*grey)
 
 	@staticmethod
 	def table_bin_reflectance(tab, th_i, a, b):
@@ -347,6 +383,17 @@ class TestBSDFTable(BRDFTestCase):
 			refr = dd[2] < 0.
 			o.mean_dir = N.sum(dd[:, refr]*ee[refr], axis=1)/N.sum(ee[refr])
 		N.testing.assert_allclose(out.mean_dir, ref.mean_dir, atol=.01)
+
+	def test_exact_weights(self):
+		"""Coarse tables of a rough dielectric as sampling densities: R and T of the model itself."""
+		m = RoughDielectricBSDF(1., 1.5, alpha=.3)
+		grid = N.radians(N.arange(0., 85.1, 10.)), N.radians(N.arange(0., 90.1, 5.)), N.radians(N.arange(0., 180.1, 10.))
+		tab = BSDFTable.from_model(m, *grid, exact_weights=True)
+		R, T = m.DHR_DHT(.2, n_theta=600, n_phi=600)
+		bund, out = run(oc.TabulatedBSDF(table=tab), N.full(100000, .2))
+		e, up = out.get_energy(), out.get_directions()[2] > 0.
+		self.assert_mean(N.where(up, e, 0.), R)
+		self.assert_mean(N.where(~up, e, 0.), T)
 
 class TestMERL(BRDFTestCase):
 	def test_constant_file(self):

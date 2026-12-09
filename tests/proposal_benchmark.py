@@ -2,15 +2,18 @@
 """
 Tabulated sampling with exact weights against analytic sampling, for the Cook-Torrance BRDF.
 
-1. Proposals: the table of the model is used only to sample directions (BRDFTable(target=model)), each
+1. Proposals: the table of the model is used only to sample directions (BRDFTable(exact_brdf=model)), each
    ray's weight being the exact model over the table's density; compared with the analytic GGX
    visible-normal sampler. Both are unbiased for the same exact BRDF: the comparison is the weight
    spread (noise per ray), the time per ray and their product (work-normalised variance).
 2. Scaling: build time, memory and time per ray of tables up to tens of millions of values, as for
    full measured datasets.
+3. Memory against precision: tables of growing size (uniform grids, and phi packed near the mirror)
+   as sampling densities with exact weights; the memory at which they reach the analytic sampler's
+   weight spread (precision per ray) and its work-normalised variance (precision per unit time).
 
 Not collected by pytest. Run from the repository root:
-	python -m tests.proposal_benchmark <output dir> [--parts proposals,spectral,scaling]
+	python -m tests.proposal_benchmark <output dir> [--parts proposals,spectral,scaling,memory]
 """
 import sys, os, json, time, argparse
 import numpy as N
@@ -96,7 +99,7 @@ def spectral():
 		model = CookTorranceBRDF(material=Gold(), alpha=alpha)
 		grey = CookTorranceBRDF(m=Gold().m(700e-9), alpha=alpha)
 		for g in ('fine', 'fine, φ dense'):
-			tab = BRDFTable.from_model(grey, *[r(a) for a in GRIDS[g]], target=model)
+			tab = BRDFTable.from_model(grey, *[r(a) for a in GRIDS[g]], exact_brdf=model)
 			for t in (45., 80.):
 				ref = N.array([model.DHR(r(t), wavelength=l, n_theta=800, n_phi=800) for l in wl])
 				for name, opt in (('analytic (VNDF)', oc.CookTorrance(material=Gold(), alpha=alpha)), ('table: ' + g, oc.TabulatedBRDF(table=tab))):
@@ -111,7 +114,16 @@ def spectral():
 	return out
 
 def nbytes(tab):
-	return int(tab.f.nbytes + sum(v.nbytes for v in tab.tables.values() if isinstance(v, N.ndarray)))
+	"""Memory held by a table: its arrays, each buffer counted once (some are views of others)."""
+	arrays = [tab.f] + [v for v in tab.tables.values() if isinstance(v, N.ndarray)]
+	if hasattr(tab, 'proxy_tables'):
+		arrays += [v for v in tab.proxy_tables.values() if isinstance(v, N.ndarray)]
+	total, seen = 0, []
+	for a in arrays:
+		if not any(N.shares_memory(a, b) for b in seen):
+			total += a.nbytes
+		seen.append(a)
+	return int(total)
 
 def scaling():
 	"""Tables of growing size (theta_i x theta_r x phi [x wavelength]) from the model: cost of measured datasets."""
@@ -138,6 +150,69 @@ def scaling():
 		del tab
 	return out
 
+def sweep_grid(n, family):
+	"""Grid with n theta_r and n phi nodes, theta_i step from 10 to 2.5 degrees growing with n (radians)."""
+	step = N.clip(90./(n - 1), 2.5, 10.)
+	ti = N.linspace(0., 85., int(round(85./step)) + 1)
+	tr = N.linspace(0., 90., n)
+	u = N.linspace(0., 1., n)
+	ph = 180.*u if family == 'uniform' else 180.*(1. - (1. - u)**2)
+	return r(ti), r(tr), r(ph)
+
+def crossover(mem, y, y_ref):
+	"""Smallest memory (log-interpolated) at which y falls to y_ref, None if never."""
+	mem, y = N.asarray(mem), N.maximum(N.asarray(y), 1e-300)
+	below = N.nonzero(y <= y_ref)[0]
+	if not len(below):
+		return None
+	k = below[0]
+	if k == 0:
+		return float(mem[0]) # already at the smallest table
+	x0, x1, l0, l1 = N.log(mem[k-1]), N.log(mem[k]), N.log(y[k-1]), N.log(y[k])
+	return float(N.exp(x0 + (N.log(y_ref) - l0)*(x1 - x0)/(l1 - l0)))
+
+def memory():
+	"""Weight spread and work-normalised variance against table memory, Cook-Torrance, exact weights."""
+	sizes = (7, 10, 13, 19, 28, 46, 91, 181)
+	thetas = (10., 45., 70., 80.)
+	options = {'exact, newton': {}, 'nodes, linear': dict(interpolation='nodes', theta_sampling='linear')}
+	points, analytic, cross = [], [], []
+	seed = 20000
+	for alpha in (.05, .15, .4):
+		model = CookTorranceBRDF(m=M, alpha=alpha)
+		refs = {t: float(model.DHR(r(t), n_theta=1200, n_phi=1200)) for t in thetas}
+		for t in thetas:
+			seed += 100
+			w, dt = run(oc.CookTorrance(m=M, alpha=alpha), r(t), seed=seed)
+			analytic.append(dict(alpha=alpha, theta_i=t, **stats(w, refs[t], dt)))
+		for family in ('uniform', 'φ dense'):
+			for n in sizes:
+				grid = sweep_grid(n, family)
+				for oname, kw in options.items():
+					tab = BRDFTable.from_model(model, *grid, exact_weights=True, **kw)
+					mb = nbytes(tab)/1e6
+					for t in thetas:
+						seed += 100
+						w, dt = run(oc.TabulatedBRDF(table=tab), r(t), seed=seed)
+						row = dict(alpha=alpha, theta_i=t, family=family, option=oname, n=n, values=int(tab.f.size), memory_MB=mb, **stats(w, refs[t], dt))
+						points.append(row)
+						print('α %.2f θi %2d %-8s %-13s n %3d %.2e values %7.2f MB: cv %.4f  %.2f µs  z %+.1f' % (alpha, t, family, oname, n,
+							row['values'], mb, row['cv'], row['us_per_ray'], row['z']), flush=True)
+		for t in thetas:
+			an = [a for a in analytic if a['alpha'] == alpha and a['theta_i'] == t][0]
+			for family in ('uniform', 'φ dense'):
+				for oname in options:
+					pts = sorted([p for p in points if p['alpha'] == alpha and p['theta_i'] == t and p['family'] == family and p['option'] == oname],
+						key=lambda p: p['memory_MB'])
+					mem = [p['memory_MB'] for p in pts]
+					c = dict(alpha=alpha, theta_i=t, family=family, option=oname,
+						cv_MB=crossover(mem, [p['cv'] for p in pts], an['cv']),
+						work_MB=crossover(mem, [p['work_var'] for p in pts], an['work_var']))
+					cross.append(c)
+					print('crossover α %.2f θi %2d %-8s %-13s: equal spread at %s MB, equal work-variance at %s MB' % (alpha, t, family, oname,
+						'%.3g' % c['cv_MB'] if c['cv_MB'] else 'never', '%.3g' % c['work_MB'] if c['work_MB'] else 'never'), flush=True)
+	return dict(points=points, analytic=analytic, crossovers=cross)
+
 if __name__ == '__main__':
 	ap = argparse.ArgumentParser()
 	ap.add_argument('out')
@@ -147,5 +222,5 @@ if __name__ == '__main__':
 	fn = os.path.join(args.out, 'proposals.json')
 	res = json.load(open(fn)) if os.path.exists(fn) else {}
 	for part in args.parts.split(','):
-		res[part] = {'proposals': proposals, 'spectral': spectral, 'scaling': scaling}[part]()
+		res[part] = {'proposals': proposals, 'spectral': spectral, 'scaling': scaling, 'memory': memory}[part]()
 		json.dump(res, open(fn, 'w'))
