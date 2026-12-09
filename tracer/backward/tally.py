@@ -33,6 +33,16 @@ class Batch(object):
 		self.M2 = M2
 		self.n = n
 
+def _ref_index(rays, selector):
+	"""Real refractive index of the medium of the rays selector, None if the rays have none."""
+	try:
+		n = rays.get_ref_index(selector)
+	except KeyError:
+		return None
+	if n is None:
+		return None
+	return N.real(n).astype(float)
+
 class Tally(object):
 	"""
 	Scoring buffer of one backward trace: one running total per sensor sample (path), so
@@ -43,8 +53,13 @@ class Tally(object):
 	n_bins - number of bins.
 	grid - wavelength grid of a spectral sensor (polychromatic rays): the spectral densities of
 		the contributions are also accumulated per bin at these nodes.
+	ref_index - refractive index of the medium the sensor rays start in, or None. Radiance
+		divided by the square of the refractive index is what is conserved along rays: an
+		emitter reached in a medium of index n contributes its radiance times
+		(ref_index/n)**2 (e.g. light entering glass is concentrated in the narrower refracted cone).
 	"""
-	def __init__(self, bin_of_sample, n_bins, grid=None):
+	def __init__(self, bin_of_sample, n_bins, grid=None, ref_index=None):
+		self.ref_index = None if ref_index is None else float(ref_index)
 		self.bin_of_sample = N.asarray(bin_of_sample, dtype=int)
 		self.n_bins = int(n_bins)
 		self.totals = N.zeros(len(self.bin_of_sample))
@@ -66,6 +81,10 @@ class Tally(object):
 			return
 		ids = rays.get_sample_id(selector)
 		factor = N.asarray(factor, dtype=float)*N.ones(len(selector))
+		if self.ref_index is not None:
+			n = _ref_index(rays, selector)
+			if n is not None:
+				factor = factor*(self.ref_index/n)**2
 		if not spectral.is_polychromatic(rays):
 			self.score(ids, rays.get_energy(selector)*factor)
 			return

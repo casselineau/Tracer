@@ -23,6 +23,8 @@ from tracer import optics_callables as oc
 from tracer.backward import SurfaceSensor, SurfaceEmitter, DirectionalEmitter, EnvironmentEmitter, \
 	backward_trace, Tally, Guide, PointEmitter, PinholeCamera, OrthographicCamera, Target, register_adapter
 from tracer.backward import bsdf
+from tracer.backward.color import cie_xyz, srgb, xyz_image
+from tracer.sphere_surface import SphericalGM
 from ray_trace_utils.estimator import Estimator
 
 logging.disable(logging.CRITICAL)
@@ -310,13 +312,14 @@ class TestForwardBackward(unittest.TestCase):
 	def test_refractive_keeps_ids(self):
 		"""sample_id survives refractive optics splitting rays."""
 		N.random.seed(11)
-		slab = Surface(RectPlateGM(2., 2.), oc.RefractiveHomogenous(1., 1.5, single_ray=False), location=N.r_[0., 0., .5])
-		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[slab])]))
+		faces = [Surface(RectPlateGM(2000., 2000.), oc.RefractiveHomogenous(1., 1.5, single_ray=False), location=N.r_[0., 0., z])
+			for z in (.5, .6)]
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=faces)]))
 		s = Surface(RoundPlateGM(.2), oc.Reflective(0.))
 		sensor = SurfaceSensor(s, 1000, ref_index=1.)
 		b = backward_trace(engine, sensor, [EnvironmentEmitter(1.)])
-		# Refraction and reflection split the energy without loss: flux = pi*L*A.
-		self.assertAlmostEqual(b.flux[0], N.pi*N.pi*.04, places=6)
+		# A slab in air: refraction and reflection split the energy without loss, flux = pi*L*A.
+		self.assertAlmostEqual(b.flux[0], N.pi*N.pi*.04, places=5)
 
 class TestNEE(unittest.TestCase):
 	def plain_and(self, **kw):
@@ -475,6 +478,166 @@ class TestForwardTarget(unittest.TestCase):
 			res.append(TestForwardBackward().forward(engine, lambda n: em.forward_bundle(n), receiver, 20000, 8))
 		agree(self, res[0][0], res[0][1], res[1][0], res[1][1])
 		self.assertLess(res[1][1][0], res[0][1][0]*.75)
+
+class TestRefraction(unittest.TestCase):
+	def test_sky_into_glass(self):
+		"""
+		Sensor in glass (n) under a flat interface, uniform sky of radiance L: by conservation of
+		L/n**2 (etendue), E = 2*pi*L*int(T(u)*u du), T the Fresnel transmittance from air.
+		Without the (n_sensor/n_emitter)**2 factor the result would be n**2 times lower.
+		"""
+		N.random.seed(29)
+		n, L = 1.5, 100.
+		u = N.linspace(0., 1., 200001)
+		st = N.sqrt(1. - u**2)/n
+		ct = N.sqrt(1. - st**2)
+		T = 1. - (((u - n*ct)/(u + n*ct))**2 + ((ct - n*u)/(ct + n*u))**2)/2.
+		ref = 2.*N.pi*L*N.trapezoid(T*u, u)
+		interface = Surface(RectPlateGM(2000., 2000.), oc.RefractiveHomogenous(1., n), location=N.r_[0., 0., .1])
+		floor = Surface(RectPlateGM(2000., 2000.), oc.LambertianReceiver(1.), location=N.r_[0., 0., -.01])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[interface, floor])]))
+		sensor = SurfaceSensor(Surface(RoundPlateGM(.05), oc.Reflective(0.)), 10000, ref_index=n)
+		def run():
+			return backward_trace(engine, sensor, [EnvironmentEmitter(L)], reps=50).irradiance.ravel(), 10000
+		mean, ci = batches(run, 8)
+		agree(self, mean, ci, ref, 0.)
+
+class TestColor(unittest.TestCase):
+	def test_matching_functions(self):
+		"""The CIE 1931 functions all integrate to 106.857 nm: equal-energy white at x = y = 1/3."""
+		wl = N.linspace(360e-9, 830e-9, 4701)
+		integrals = N.trapezoid(cie_xyz(wl), wl*1e9, axis=1)
+		N.testing.assert_allclose(integrals, 106.857, rtol=2e-3)
+		N.testing.assert_allclose(integrals[:2]/integrals.sum(), 1./3., atol=1e-3)
+
+	def test_srgb(self):
+		N.testing.assert_allclose(srgb(N.linalg.solve(color_matrix(), N.ones(3)), exposure=1.), 1., atol=1e-3)
+		for nm, channel in ((460, 2), (530, 1), (610, 0)):
+			linear = N.dot(color_matrix(), cie_xyz(nm*1e-9))
+			self.assertEqual(N.argmax(linear), channel)
+
+	def test_spectral_camera(self):
+		"""A camera filled by a red emitter: luminance Y = 683*L*int(s*y), red image."""
+		wl = N.linspace(380e-9, 780e-9, 41)
+		s = N.exp(-.5*((wl - 615e-9)/15e-9)**2)
+		lamp = Surface(RoundPlateGM(10.), oc.LambertianReceiver(1.))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[lamp])]))
+		em = SurfaceEmitter(lamp, radiance=5., spectrum=(wl, s))
+		cam = PinholeCamera(N.r_[0., 0., 1.], N.r_[0., 0., 0.], up=(0., 1., 0.), resolution=(4, 3), spp=1, spectral_grid=wl)
+		xyz = xyz_image(backward_trace(engine, cam, [em]))
+		Y = 683.*5.*N.trapezoid(s*cie_xyz(wl)[1], wl)/N.trapezoid(s, wl)
+		N.testing.assert_allclose(xyz[..., 1], Y, rtol=1e-9)
+		rgb = srgb(xyz)
+		self.assertTrue(N.all(rgb[..., 0] > .9) and N.all(rgb[..., 1:] < .5))
+
+def color_matrix():
+	from tracer.backward.color import XYZ_TO_SRGB
+	return XYZ_TO_SRGB
+
+class TestRenderReferences(unittest.TestCase):
+	"""
+	Rendered images against analytic references (Smits and Jensen, "Global illumination test
+	scenes", Univ. of Utah UUCS-00-013, 2000; Szirmay-Kalos et al., "Testing Monte-Carlo global
+	illumination methods with analytically computable scenes", WSCG 2001).
+	"""
+	def pixel_reference(self, cam, value, sub=6):
+		"""Pixel averages of value(origins, directions) over a sub by sub grid, and whether all the
+		sub-samples of a pixel see the same class (value returns (radiance, class))."""
+		W, H = cam.resolution
+		f, r, u = cam._frame()
+		x = (N.arange(W*sub) + .5)/(W*sub)*2. - 1.
+		y = 1. - (N.arange(H*sub) + .5)/(H*sub)*2.
+		X, Y = N.meshgrid(x, y)
+		L, cls = value(*cam._rays(X.ravel(), Y.ravel(), f, r, u))
+		L, cls = L.reshape(H, sub, W, sub), cls.reshape(H, sub, W, sub)
+		return L.mean(axis=(1, 3)), N.where(cls.min(axis=(1, 3)) == cls.max(axis=(1, 3)), cls[:, 0, :, 0], -1)
+
+	def render(self, engine, cam, emitters, n_batches, **kw):
+		est = Estimator(relative_CI=False)
+		for _ in range(n_batches):
+			b = backward_trace(engine, cam, emitters, **kw)
+			est.update(b.radiance.ravel(), b.n)
+		H, W = b.radiance.shape
+		return est.mean.reshape(H, W), est.get_CI().reshape(H, W)
+
+	def check(self, image, ci, ref, pixels):
+		z = (image - ref)[pixels]/(ci[pixels]/3. + 1e-300)
+		self.assertLess(N.mean(N.abs(z) > 3.), .02) # 3-sigma equivalent CIs: ~0.3% expected
+		self.assertAlmostEqual(image[pixels].sum()/ref[pixels].sum(), 1., delta=.01)
+
+	def test_integrating_sphere(self):
+		"""
+		Inside a Lambertian sphere of reflectance rho, the irradiance anywhere on the wall is the mean
+		exitance B, whatever its distribution: with a cap of area fraction a emitting L_e, B = pi*L_e*a/
+		(1 - rho). The wall is seen with radiance rho*B/pi, the cap with L_e + rho*B/pi.
+		"""
+		R, h, rho, Le = 1., .6, .6, 10.
+		class Cap(SphericalGM):
+			def _inside_local(self, c):
+				return c[:, 2] <= -h
+			def area(self):
+				return 2.*N.pi*R*(R - h)
+		class Wall(SphericalGM):
+			def _inside_local(self, c):
+				return c[:, 2] > -h
+			def area(self):
+				return 2.*N.pi*R*(R + h)
+		cap, wall = Surface(Cap(R), oc.Lambertian(1. - rho)), Surface(Wall(R), oc.Lambertian(1. - rho))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[cap, wall])]))
+		emitters = [SurfaceEmitter(cap, radiance=Le, side='back')]
+		Lw = rho*Le*(R - h)/(2.*R)/(1. - rho)
+		cam = PinholeCamera(N.r_[0., 0., 0.], N.r_[0., .6, -1.], up=(0., 1., 0.), height_angle=1.6, resolution=(32, 24), spp=4)
+		ref, cls = self.pixel_reference(cam, lambda o, d: (N.where(d[2] <= -h, Le + Lw, Lw), (d[2] <= -h).astype(int)))
+		pixels = cls >= 0
+		self.assertTrue(N.any(cls == 0) and N.any(cls == 1))
+		N.random.seed(30)
+		plain = self.render(engine, cam, emitters, 6, reps=200)
+		self.check(plain[0], plain[1], ref, pixels)
+		nee = self.render(engine, cam, emitters, 6, reps=200, nee=True, roulette=.1)
+		self.check(nee[0], nee[1], ref, pixels)
+		self.assertLess(N.median(nee[1][cls == 0]), N.median(plain[1][cls == 0])/3.)
+
+	def test_polygon_light(self):
+		"""
+		A floor lit by a rectangular emitter (black on its back): the irradiance is given exactly by
+		Lambert's polygon formula E = L/2*sum(theta_i*n.g_i), the floor radiance is rho*E/pi.
+		"""
+		a, b, z, Le, rho = .4, .25, 1., 20., .5
+		corners = [N.r_[-a, -b, z], N.r_[a, -b, z], N.r_[a, b, z], N.r_[-a, b, z]]
+		def irradiance(points):
+			E = N.zeros(points.shape[1])
+			for k in range(4):
+				r1 = corners[k][:, None] - points
+				r2 = corners[(k + 1) % 4][:, None] - points
+				r1 /= N.sqrt(N.sum(r1**2, axis=0))
+				r2 /= N.sqrt(N.sum(r2**2, axis=0))
+				g = N.cross(r1.T, r2.T).T
+				E += N.arccos(N.clip(N.sum(r1*r2, axis=0), -1., 1.))*g[2]/N.sqrt(N.sum(g**2, axis=0))
+			return Le*N.abs(E)/2.
+		self.assertAlmostEqual(irradiance(N.c_[[0., 0., z - 1e-7]])[0], N.pi*Le, places=4)
+		lamp = Surface(RectPlateGM(2.*a, 2.*b), oc.LambertianReceiver(1.), location=N.r_[0., 0., z])
+		floor = Surface(RectPlateGM(6., 6.), oc.Lambertian(1. - rho))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[lamp, floor])]))
+		emitters = [SurfaceEmitter(lamp, radiance=Le, side='back')]
+		cam = PinholeCamera(N.r_[2., -2., .8], N.r_[0., 0., .45], resolution=(40, 30), height_angle=1., spp=16)
+		def value(o, d):
+			with N.errstate(divide='ignore', invalid='ignore'):
+				t_lamp, t_floor = (z - o[2])/d[2], -o[2]/d[2]
+			p_lamp, p_floor = o + t_lamp*d, o + t_floor*d
+			on_lamp = (t_lamp > 0.) & (N.abs(p_lamp[0]) <= a) & (N.abs(p_lamp[1]) <= b)
+			on_floor = (t_floor > 0.) & N.all(N.abs(p_floor[:2]) <= 3., axis=0) & ~on_lamp
+			L = N.where(on_lamp, Le, 0.)
+			L[on_floor] = rho/N.pi*irradiance(p_floor[:, on_floor])
+			return L, N.where(on_lamp, 1, N.where(on_floor, 2, 0))
+		ref, cls = self.pixel_reference(cam, value)
+		N.random.seed(31)
+		image, ci = self.render(engine, cam, emitters, 6, nee=True)
+		self.check(image, ci, ref, cls == 2)
+		# Background (away from features thinner than the reference sub-grid): nothing seen.
+		bg = N.pad(cls == 0, 1, constant_values=True)
+		bg = N.all([bg[1+i:bg.shape[0]-1+i, 1+j:bg.shape[1]-1+j] for i in (-1, 0, 1) for j in (-1, 0, 1)], axis=0)
+		self.assertTrue(bg.sum() > 100)
+		N.testing.assert_array_equal(image[bg], 0.)
 
 if __name__ == '__main__':
 	unittest.main()

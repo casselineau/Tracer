@@ -149,12 +149,12 @@ class SurfaceSensor(object):
 		energy = N.full(n, area*N.pi/n)*self._absorptance(dirs, normals)
 		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n))
 		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi)
-		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid)
+		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid, self.ref_index)
 		vertex0 = None
 		if nee:
 			# Importance of a direction w: (A/N)*cos*absorptance, sampled with the density cos/pi.
 			unit = RayBundle(vertices=points, directions=dirs, energy=N.full(n, area/n), sample_id=N.arange(n))
-			_finish(unit, n, None, self.spectral_grid, False, None)
+			_finish(unit, n, self.ref_index, self.spectral_grid, False, None)
 			def f_cos(w):
 				c = N.sum(w*normals, axis=0)
 				return N.where(c > 0., c, 0.)*self._absorptance(w, normals)
@@ -225,7 +225,7 @@ class PinholeCamera(object):
 		vertices, dirs = self._rays(x, y, f, r, u)
 		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
 		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf))
-		tally = Tally(pixel, n_pix, self.spectral_grid)
+		tally = Tally(pixel, n_pix, self.spectral_grid, self.ref_index)
 		return Start(bundle, tally, N.ones(n_pix), (H, W))
 
 class OrthographicCamera(PinholeCamera):
@@ -249,13 +249,18 @@ class OrthographicCamera(PinholeCamera):
 
 def save_image(image, filename, exposure=None, gamma=2.2):
 	"""
-	Save a (height, width) radiance image as a grey-level picture (format from the extension).
+	Save an image as a picture (format from the extension): a (height, width) radiance image in
+	grey levels, or a (height, width, 3) display colour image (e.g. from
+	tracer.backward.color.srgb(xyz_image(batch))), saved as it is.
 
 	exposure - radiance shown as white (default: the 99.5th percentile of the image).
-	gamma - display gamma.
+	gamma - display gamma of grey images.
 	"""
 	import matplotlib.pyplot as plt
 	image = N.asarray(image, dtype=float)
+	if image.ndim == 3:
+		plt.imsave(filename, N.clip(image, 0., 1.))
+		return
 	if exposure is None:
 		exposure = N.percentile(image, 99.5)
 		exposure = exposure if exposure > 0. else 1.

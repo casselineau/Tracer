@@ -23,7 +23,8 @@ extra rays) or nee=True (next-event estimation with MIS at every non-delta inter
 ray per hit and light; needed for point emitters and collimated beams), and roulette= (Russian
 roulette of weak paths).
 
-Cameras (PinholeCamera, OrthographicCamera) render radiance images (save_image()).
+Cameras (PinholeCamera, OrthographicCamera) render radiance images (save_image()); spectral
+cameras give colour images: srgb(xyz_image(batch)).
 
 Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
 emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin.
@@ -32,8 +33,10 @@ Optics are seen by backward tracing through adapters (tracer.backward.bsdf): opt
 are treated as delta (correct, no next-event estimation on them). New optics join with
 register_adapter(optics_class, adapter_class).
 
-Limitations: refraction changes the radiance by (n2/n1)**2, which cancels only when the sensor and
-the emitters are in media of the same index; NEE shadow rays do not use the Kd-tree, and treat any
+Refraction: give sensors the ref_index of the medium they are in; emitter radiances are those in
+the medium the rays reach them in, and scores are scaled by (n_sensor/n_emitter)**2.
+
+Limitations: NEE shadow rays do not use the Kd-tree, and treat any
 surface as opaque (light through transparent or refractive surfaces is still found by the paths).
 """
 from tracer.backward.emitters import Emitter, SurfaceEmitter, DirectionalEmitter, PointEmitter, \
@@ -44,3 +47,4 @@ from tracer.backward.wrappers import AdjointOptics
 from tracer.backward.guiding import Guide
 from tracer.backward.trace import backward_trace
 from tracer.backward.bsdf import register as register_adapter
+from tracer.backward.color import xyz_image, srgb
