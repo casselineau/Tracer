@@ -1,13 +1,21 @@
 """
 Sensors: where backward rays start. A sensor samples the quantity it measures (importance):
-positions uniform on its area A, directions cosine-weighted over the sensed hemisphere, so that
-each of the N rays starts with the weight A*pi/N and the scores are fluxes in W.
+- SurfaceSensor: positions uniform on its area A, directions cosine-weighted over the sensed
+  hemisphere, so that each of the N rays starts with the weight A*pi/N and the scores are
+  fluxes in W;
+- PinholeCamera, OrthographicCamera: rays through the pixels (jittered in each pixel), each
+  starting with the weight 1/spp, so that the scores are the mean radiance seen by each pixel.
+
+A sensor's generate(nee) returns a Start: the backward bundle (with the per-ray property
+sample_id, the index of its path), the Tally, the bin areas and shape, and for next-event
+estimation at the sensor's own points (surface sensors), vertex0.
 """
 import numpy as N
 from tracer.ray_bundle import RayBundle
 from tracer.flat_surface import RectPlateGM, RoundPlateGM
 from tracer.cylinder import FiniteCylinder
 from tracer.backward._vectors import cosine_hemisphere
+from tracer.sources import make_polychromatic
 from tracer.backward.tally import Tally
 from tracer.backward.wrappers import bare_optics
 
@@ -50,6 +58,31 @@ def _bins(geometry, bins):
 		return index, N.full(n1*n2, area/(n1*n2)), (n1, n2)
 	raise ValueError('No built-in bins for %s: give bins as a function (see SurfaceSensor)' % type(geometry).__name__)
 
+class Start(object):
+	"""
+	What a sensor gives a backward trace.
+
+	bundle - the backward rays (properties sample_id, and bsdf_pdf for next-event estimation).
+	tally - their Tally.
+	areas, shape - bin areas (ones for cameras) and shape of the bins.
+	vertex0 - None, or (rays, points, f_cos, pdf) for next-event estimation at the sensor points:
+		rays whose energy is the importance per unit f_cos, and the functions of directions w of
+		the importance (relative) and of the density of the sensor's own directions.
+	"""
+	def __init__(self, bundle, tally, areas, shape, vertex0=None):
+		self.bundle, self.tally, self.areas, self.shape, self.vertex0 = bundle, tally, areas, shape, vertex0
+
+def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf):
+	"""Common properties of sensor bundles."""
+	if ref_index is not None:
+		bundle.set_ref_index(N.full(n, float(ref_index)))
+	if nee:
+		bundle._create_property('bsdf_pdf', bsdf_pdf)
+	if spectral_grid is not None:
+		# Flat throughput spectra: the spectral density of the weight over the sensor band.
+		make_polychromatic(bundle, spectral_grid, N.ones(len(spectral_grid)))
+	return bundle
+
 class SurfaceSensor(object):
 	"""
 	Measures the flux reaching a surface (or crossing it, for a virtual surface not in the
@@ -65,11 +98,13 @@ class SurfaceSensor(object):
 	side - 'front': light arriving on the side of the surface normal (local +z for flat
 		surfaces, away from the axis or centre for quadrics), 'back': on the other side.
 	absorbed - weight the rays with the absorptance of the surface's optics at their direction
-		(optics with the AngularVariation interface): the result is the absorbed flux instead of
-		the incident flux.
+		(optics with a reflected_fraction(directions, normals) method): the result is the absorbed
+		flux instead of the incident flux.
 	ref_index - refractive index of the medium the rays start in (needed by refractive optics).
+	spectral_grid - wavelength grid: polychromatic rays, and spectral results on this grid
+		(see Batch.spectral). Emitters with a spectrum are then weighted by it.
 	"""
-	def __init__(self, surface, n_rays, bins=None, side='front', absorbed=False, ref_index=None):
+	def __init__(self, surface, n_rays, bins=None, side='front', absorbed=False, ref_index=None, spectral_grid=None):
 		if side not in ('front', 'back'):
 			raise ValueError("side must be 'front' or 'back'")
 		self.surface = surface
@@ -78,12 +113,17 @@ class SurfaceSensor(object):
 		self.side = side
 		self.absorbed = absorbed
 		self.ref_index = ref_index
+		self.spectral_grid = None if spectral_grid is None else N.asarray(spectral_grid, dtype=float)
 
-	def generate(self):
-		"""
-		Returns the backward RayBundle (with a sample_id property), its Tally, the bin areas
-		and the bins shape.
-		"""
+	def _absorptance(self, dirs, normals):
+		if not self.absorbed:
+			return 1.
+		opt = bare_optics(self.surface.get_optics_manager())
+		if not hasattr(opt, 'reflected_fraction'):
+			raise ValueError('absorbed=True needs optics with a reflected_fraction(directions, normals) method')
+		return 1. - opt.reflected_fraction(-dirs, normals)
+
+	def generate(self, nee=False):
 		n = self.n_rays
 		g = self.surface.get_geometry_manager()
 		local, normals_local, area = g.sample(n)
@@ -106,12 +146,117 @@ class SurfaceSensor(object):
 		if self.side == 'back':
 			normals = -normals
 		dirs = cosine_hemisphere(normals)
-		energy = N.full(n, area*N.pi/n)
-		if self.absorbed:
-			opt = bare_optics(self.surface.get_optics_manager())
-			if not hasattr(opt, 'reflected_fraction'):
-				raise ValueError('absorbed=True needs optics with a reflected_fraction() (AngularVariation)')
-			energy *= 1. - opt.reflected_fraction(-dirs, normals)
-		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n),
-			ref_index=None if self.ref_index is None else N.full(n, float(self.ref_index)))
-		return bundle, Tally(bin_of_sample, N.size(areas)), N.asarray(areas, dtype=float), shape
+		energy = N.full(n, area*N.pi/n)*self._absorptance(dirs, normals)
+		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n))
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi)
+		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid)
+		vertex0 = None
+		if nee:
+			# Importance of a direction w: (A/N)*cos*absorptance, sampled with the density cos/pi.
+			unit = RayBundle(vertices=points, directions=dirs, energy=N.full(n, area/n), sample_id=N.arange(n))
+			_finish(unit, n, None, self.spectral_grid, False, None)
+			def f_cos(w):
+				c = N.sum(w*normals, axis=0)
+				return N.where(c > 0., c, 0.)*self._absorptance(w, normals)
+			def pdf(w):
+				c = N.sum(w*normals, axis=0)
+				return N.where(c > 0., c/N.pi, 0.)
+			vertex0 = (unit, points, f_cos, pdf)
+		return Start(bundle, tally, N.asarray(areas, dtype=float), shape, vertex0)
+
+class PinholeCamera(object):
+	"""
+	Perspective camera: an image of the radiance seen through each pixel (W/m2/sr), the mean over
+	spp jittered rays per pixel. Arguments as Renderer.set_camera:
+
+	position, target - camera position and the point it looks at.
+	up - direction shown upwards.
+	height_angle - vertical field of view (radians).
+	resolution - (width, height) in pixels.
+	spp - rays (samples) per pixel.
+	ref_index, spectral_grid - as for SurfaceSensor.
+
+	Batch.values (and .radiance) is the image, shape (height, width), first row at the top.
+	"""
+	orthographic = False
+
+	def __init__(self, position, target, up=(0., 0., 1.), height_angle=N.pi/4., resolution=(64, 48), spp=4,
+			ref_index=None, spectral_grid=None):
+		self.position = N.asarray(position, dtype=float)
+		self.target = N.asarray(target, dtype=float)
+		self.up = N.asarray(up, dtype=float)
+		self.height_angle = height_angle
+		self.resolution = tuple(int(r) for r in resolution)
+		self.spp = int(spp)
+		self.ref_index = ref_index
+		self.spectral_grid = None if spectral_grid is None else N.asarray(spectral_grid, dtype=float)
+
+	def _frame(self):
+		f = self.target - self.position
+		f /= N.sqrt(N.sum(f**2))
+		r = N.cross(f, self.up)
+		norm = N.sqrt(N.sum(r**2))
+		if norm < 1e-12:
+			raise ValueError('up must not be parallel to the viewing direction')
+		r /= norm
+		return f, r, N.cross(r, f)
+
+	def _image_plane(self):
+		"""Half width and height of the image at unit distance (or in scene units)."""
+		W, H = self.resolution
+		hh = N.tan(self.height_angle/2.)
+		return hh*W/H, hh
+
+	def _rays(self, x, y, f, r, u):
+		hw, hh = self._image_plane()
+		d = f[:,None] + (x*hw)*r[:,None] + (y*hh)*u[:,None]
+		d /= N.sqrt(N.sum(d**2, axis=0))
+		return N.tile(self.position[:,None], (1, d.shape[1])), d
+
+	def generate(self, nee=False):
+		W, H = self.resolution
+		n_pix = W*H
+		n = n_pix*self.spp
+		pixel = N.repeat(N.arange(n_pix), self.spp) # pixel index i*W + j, row i from the top
+		i, j = N.divmod(pixel, W)
+		x = (j + N.random.uniform(size=n))/W*2. - 1.
+		y = 1. - (i + N.random.uniform(size=n))/H*2.
+		f, r, u = self._frame()
+		vertices, dirs = self._rays(x, y, f, r, u)
+		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf))
+		tally = Tally(pixel, n_pix, self.spectral_grid)
+		return Start(bundle, tally, N.ones(n_pix), (H, W))
+
+class OrthographicCamera(PinholeCamera):
+	"""
+	Orthographic camera: parallel rays along the viewing direction from an image rectangle of
+	height `height` (scene units) centred on position. Other arguments as PinholeCamera.
+	"""
+	orthographic = True
+
+	def __init__(self, position, target, height, up=(0., 0., 1.), resolution=(64, 48), spp=4,
+			ref_index=None, spectral_grid=None):
+		PinholeCamera.__init__(self, position, target, up, None, resolution, spp, ref_index, spectral_grid)
+		self.height = float(height)
+
+	def _rays(self, x, y, f, r, u):
+		W, H = self.resolution
+		hh = self.height/2.
+		hw = hh*W/H
+		vertices = self.position[:,None] + (x*hw)*r[:,None] + (y*hh)*u[:,None]
+		return vertices, N.tile(f[:,None], (1, len(x)))
+
+def save_image(image, filename, exposure=None, gamma=2.2):
+	"""
+	Save a (height, width) radiance image as a grey-level picture (format from the extension).
+
+	exposure - radiance shown as white (default: the 99.5th percentile of the image).
+	gamma - display gamma.
+	"""
+	import matplotlib.pyplot as plt
+	image = N.asarray(image, dtype=float)
+	if exposure is None:
+		exposure = N.percentile(image, 99.5)
+		exposure = exposure if exposure > 0. else 1.
+	plt.imsave(filename, N.clip(image/exposure, 0., 1.)**(1./gamma), cmap='gray', vmin=0., vmax=1.)

@@ -17,10 +17,30 @@ throughput times the emitter radiance is scored. Typical use:
 
 Emitters are declared once for both directions: each also gives forward source rays
 (forward_bundle()).
+
+Variance reduction: guide=alpha (one-sample MIS towards the emitters at diffuse reflections, no
+extra rays) or nee=True (next-event estimation with MIS at every non-delta interaction, one shadow
+ray per hit and light; needed for point emitters and collimated beams), and roulette= (Russian
+roulette of weak paths).
+
+Cameras (PinholeCamera, OrthographicCamera) render radiance images (save_image()).
+
+Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
+emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin.
+
+Optics are seen by backward tracing through adapters (tracer.backward.bsdf): optics without one
+are treated as delta (correct, no next-event estimation on them). New optics join with
+register_adapter(optics_class, adapter_class).
+
+Limitations: refraction changes the radiance by (n2/n1)**2, which cancels only when the sensor and
+the emitters are in media of the same index; NEE shadow rays do not use the Kd-tree, and treat any
+surface as opaque (light through transparent or refractive surfaces is still found by the paths).
 """
-from tracer.backward.emitters import Emitter, SurfaceEmitter, DirectionalEmitter, EnvironmentEmitter
-from tracer.backward.sensors import SurfaceSensor
+from tracer.backward.emitters import Emitter, SurfaceEmitter, DirectionalEmitter, PointEmitter, \
+	EnvironmentEmitter, Target
+from tracer.backward.sensors import SurfaceSensor, PinholeCamera, OrthographicCamera, save_image
 from tracer.backward.tally import Tally, Batch
 from tracer.backward.wrappers import AdjointOptics
 from tracer.backward.guiding import Guide
 from tracer.backward.trace import backward_trace
+from tracer.backward.bsdf import register as register_adapter

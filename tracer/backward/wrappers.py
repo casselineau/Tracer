@@ -2,26 +2,36 @@
 Adjoint optics: what a surface does to backward rays.
 
 Backward rays follow light paths in reverse. Optics that weight the rays with the incident
-direction (AngularVariation: absorptance or reflectance depending on the incidence angle)
-then use the wrong angle: the backward ray arrives along the physical outgoing direction, and
-the direction the optics draws is the physical incident one. AdjointOptics corrects the
-weight to the reflected fraction at the outgoing (physical incident) direction. For specular
-optics both angles are equal and the correction is exactly 1.
+direction (e.g. absorptance or reflectance depending on the incidence angle) then use the wrong
+angle: the backward ray arrives along the physical outgoing direction, and the direction the
+optics draws is the physical incident one. AdjointOptics corrects the weight (see
+tracer.backward.bsdf), and adds emission scoring, next-event estimation and Russian roulette.
 """
-import warnings
 import numpy as N
-from tracer.optics_callables import OpticsCallable, BiFacial, AngularVariation, scale_spectra, \
-	Lambertian_directional_axisymmetric_piecewise_spectral, LambertianSpecular
-
-# Optics whose properties depend on the incidence angle without the AngularVariation interface:
-# their backward behaviour is not corrected.
-_uncorrected = (Lambertian_directional_axisymmetric_piecewise_spectral,)
+from tracer.optics_callables import OpticsCallable, BiFacial, scale_spectra
+from tracer.backward.bsdf import adapter_for
 
 def bare_optics(optics):
 	"""The optics of an optics callable with accountants (which a backward trace must not feed)."""
 	if isinstance(optics, OpticsCallable):
 		return optics.get_optics()
 	return optics
+
+def roulette(outg, threshold):
+	"""
+	Russian roulette: rays with an energy e below threshold survive with probability
+	e/threshold, their energy (and spectra) then raised to threshold; the others get no energy
+	(and are culled by the engine). Unbiased.
+	"""
+	e = outg.get_energy()
+	low = N.flatnonzero((e < threshold) & (e > 0.))
+	if not len(low):
+		return
+	factor = N.ones(len(e))
+	p = e[low]/threshold
+	factor[low] = N.where(N.random.uniform(size=len(low)) < p, 1./p, 0.)
+	outg.set_energy(e*factor)
+	scale_spectra(outg, factor)
 
 class AdjointOptics(object):
 	"""
@@ -33,34 +43,53 @@ class AdjointOptics(object):
 		score their throughput times its radiance.
 	tally - the Tally receiving the scores.
 	adjoint - apply the adjoint correction (False only to show its effect).
+	nee - a tracer.backward.nee.NEE for next-event estimation, or None.
+	roulette - energy threshold of the Russian roulette, or None.
 	"""
-	def __init__(self, optics, emitter=None, tally=None, adjoint=True):
+	def __init__(self, optics, emitter=None, tally=None, adjoint=True, nee=None, roulette=None):
 		self.original = optics
 		self.emitter = emitter
 		self.tally = tally
+		self.nee = nee
+		self.roulette = roulette
 		if isinstance(optics, BiFacial):
-			self._opt = BiFacial(AdjointOptics(optics.OpticsCallable_front, adjoint=adjoint),
-				AdjointOptics(optics.OpticsCallable_back, adjoint=adjoint))
+			self._opt = BiFacial(AdjointOptics(optics.OpticsCallable_front, tally=tally, adjoint=adjoint, nee=nee),
+				AdjointOptics(optics.OpticsCallable_back, tally=tally, adjoint=adjoint, nee=nee))
+			self.adapter = None # each side handles its own
 		else:
 			self._opt = bare_optics(optics)
-		self._correct = adjoint and isinstance(self._opt, AngularVariation) and self._opt._ang_var is not None
-		if isinstance(self._opt, _uncorrected) or (isinstance(self._opt, LambertianSpecular)
-				and N.ndim(self._opt.specularity) > 0):
-			warnings.warn('%s: angle-dependent properties are not corrected for backward tracing (not reciprocal)'
-				% type(self._opt).__name__)
+			self.adapter = adapter_for(self._opt, adjoint)
 
 	def __call__(self, geometry, rays, selector):
-		if self.emitter is not None and len(selector):
+		n = len(selector)
+		if self.emitter is not None and n:
 			L = self.emitter.radiance(geometry.get_intersection_points_global(), rays.get_directions(selector))
-			self.tally.score(rays.get_sample_id(selector), rays.get_energy(selector)*L)
+			if self.nee is not None:
+				L = L*self.nee.mis_weight(rays, selector, self.emitter)
+			self.tally.score_emission(rays, selector, L, self.emitter.spectrum)
 		outg = self._opt(geometry, rays, selector)
-		if self._correct and outg.get_num_rays():
-			if outg.get_num_rays() != len(selector):
-				raise ValueError('%s: expected one outgoing ray per hit' % type(self._opt).__name__)
+		a = self.adapter
+		if a is not None and n:
+			d = rays.get_directions(selector)
 			normals = geometry.get_normals()
-			old = self._opt.reflected_fraction(rays.get_directions(selector), normals)
-			new = self._opt.reflected_fraction(outg.get_directions(), normals)
-			ratio = N.where(old > 0., new/N.where(old > 0., old, 1.), 0.)*N.ones(len(selector))
-			outg.set_energy(outg.get_energy()*ratio)
-			scale_spectra(outg, ratio)
+			if self.nee is not None and a.nee:
+				self.nee.connect(rays, selector, geometry.get_intersection_points_global(),
+					lambda w: a.f_cos(d, w, normals), lambda w: a.pdf(d, w, normals))
+			n_out = outg.get_num_rays()
+			if n_out == n:
+				w_out = outg.get_directions()
+				ratio = a.adjoint_ratio(d, w_out, normals)
+				if N.ndim(ratio) or ratio != 1.:
+					outg.set_energy(outg.get_energy()*ratio)
+					scale_spectra(outg, ratio)
+				if self.nee is not None:
+					pb = a.pdf(d, w_out, normals) if a.nee else N.full(n, N.inf)
+					outg.set_bsdf_pdf(N.where(a.sampled_delta(d, w_out, normals), N.inf, pb))
+			elif n_out:
+				if getattr(a, '_angular', False):
+					raise ValueError('%s: expected one outgoing ray per hit' % type(self._opt).__name__)
+				if self.nee is not None:
+					outg.set_bsdf_pdf(N.full(n_out, N.inf))
+		if self.roulette is not None and outg.get_num_rays():
+			roulette(outg, self.roulette)
 		return outg

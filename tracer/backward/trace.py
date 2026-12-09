@@ -1,35 +1,49 @@
 """Backward trace driver."""
+import warnings
 import numpy as N
 from tracer.backward.wrappers import AdjointOptics, bare_optics
 from tracer.backward.emitters import SurfaceEmitter
 from tracer.backward.guiding import Guide
+from tracer.backward.nee import NEE
 
 def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
-		tree=False, guide=None, adjoint=True):
+		tree=False, guide=None, nee=False, roulette=None, adjoint=True):
 	"""
 	Trace one batch of backward rays from a sensor and score the emitters they reach.
 
 	The scene (engine's assembly) is traced as declared: during the trace, the optics of every
-	surface are wrapped in AdjointOptics (emission scoring, adjoint correction, accountants
-	bypassed) and restored afterwards.
+	surface are wrapped in AdjointOptics (emission scoring, adjoint correction, next-event
+	estimation, accountants bypassed) and restored afterwards.
 
 	Arguments:
 	engine - a TracerEngine of the scene.
-	sensor - a sensor (e.g. SurfaceSensor) generating the backward rays.
+	sensor - a sensor (SurfaceSensor, PinholeCamera, OrthographicCamera) generating the rays.
 	emitters - list of emitters (SurfaceEmitter of surfaces of the scene, DirectionalEmitter,
-		EnvironmentEmitter).
+		PointEmitter, EnvironmentEmitter).
 	reps, min_energy, accel, Kd_Tree, tree - passed to TracerEngine.ray_tracer.
 	guide - None, or alpha: probability of guiding the diffuse reflections of the Lambertian
 		optics of the scene towards the guidable emitters (one-sample MIS, see
 		tracer.backward.guiding), for optics that do not have a guide of their own.
+	nee - next-event estimation with multiple importance sampling at the non-delta interactions
+		and at surface sensors (see tracer.backward.nee): needed for delta emitters (points,
+		collimated beams), and lower variance than guiding when paths bounce several times.
+		Not combined with guide.
+	roulette - None, or a fraction of the initial ray weight under which rays play Russian
+		roulette (see wrappers.roulette): unbiased termination of weak paths instead of
+		following them to min_energy.
 	adjoint - apply the adjoint correction of angle-dependent optics (see AdjointOptics);
 		False only to show its effect.
 
-	Returns a tracer.backward.tally.Batch: flux (W) and irradiance per sensor bin, and the
-	within-batch statistics. Several batches give the uncertainty, e.g. with
-	ray_trace_utils.estimator.Estimator.
+	Returns a tracer.backward.tally.Batch: values (flux in W for surface sensors, radiance image
+	for cameras) per bin, spectral values for spectral sensors, and the within-batch statistics.
+	Several batches give the uncertainty, e.g. with ray_trace_utils.estimator.Estimator.
 	"""
-	bundle, tally, areas, shape = sensor.generate()
+	if nee and guide is not None:
+		raise ValueError('Use either nee or guide')
+	if not nee and any(e.delta for e in emitters):
+		warnings.warn('Delta emitters (points, collimated beams) are only reached with nee=True')
+	start = sensor.generate(nee=nee)
+	bundle, tally = start.bundle, start.tally
 	surfaces = engine._asm.get_surfaces()
 	by_surface = {}
 	for e in emitters:
@@ -37,13 +51,16 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 			if not any(e.surface is s for s in surfaces):
 				raise ValueError('SurfaceEmitter surface is not part of the traced assembly')
 			by_surface[id(e.surface)] = e
-	at_infinity = [e for e in emitters if e.at_infinity]
+	at_infinity = [e for e in emitters if e.at_infinity and not e.delta]
+	estimator = NEE(surfaces, emitters, by_surface, tally) if nee else None
 
 	def escape(rays):
-		if not at_infinity:
-			return
-		L = sum(e.radiance(rays.get_vertices(), rays.get_directions()) for e in at_infinity)
-		tally.score(rays.get_sample_id(), rays.get_energy()*L)
+		selector = N.arange(rays.get_num_rays())
+		for e in at_infinity:
+			L = e.radiance(rays.get_vertices(), rays.get_directions())
+			if estimator is not None:
+				L = L*estimator.mis_weight(rays, selector, e)
+			tally.score_emission(rays, selector, L, e.spectrum)
 
 	guided = []
 	if guide is not None:
@@ -57,10 +74,17 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 					o.guide = g
 					guided.append(o)
 
+	threshold = None
+	if roulette is not None:
+		threshold = roulette*N.amax(bundle.get_energy())
+
 	originals = [s._opt for s in surfaces]
 	try:
 		for s in surfaces:
-			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint)
+			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold)
+		if estimator is not None and start.vertex0 is not None:
+			rays, points, f_cos, pdf = start.vertex0
+			estimator.connect(rays, N.arange(rays.get_num_rays()), points, f_cos, pdf)
 		engine.ray_tracer(bundle, reps=reps, min_energy=min_energy, tree=tree, accel=accel,
 			Kd_Tree=Kd_Tree, escape=escape)
 	finally:
@@ -68,4 +92,4 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 			s._opt = o
 		for o in guided:
 			o.guide = None
-	return tally.batch(areas, shape)
+	return tally.batch(start.areas, start.shape)

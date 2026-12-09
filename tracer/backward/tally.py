@@ -1,23 +1,34 @@
 """Scoring of the contributions of backward paths."""
 import numpy as N
+from tracer import spectral
 
 class Batch(object):
 	"""
-	Result of one backward trace (one batch), per sensor bin.
+	Result of one backward trace (one batch), per sensor bin (or camera pixel).
 
 	Attributes:
-	flux - estimated flux (W) per bin, shaped as the sensor bins.
-	irradiance - flux divided by the bin areas (W/m2).
+	values - estimate per bin, shaped as the sensor bins: the flux (W) for surface sensors, the mean
+		radiance (W/m2/sr) for cameras.
+	flux - the same as values.
+	irradiance - values divided by the bin areas (W/m2, surface sensors).
+	radiance - the same as values (cameras).
+	spectral - for spectral sensors (spectral_grid given): spectral density of the values at the
+		nodes of grid, shape bins + (len(grid),), e.g. W/m for the flux; None otherwise.
+	grid - the sensor wavelength grid, or None.
 	mean, M2, n - flat per-bin statistics of the n independent samples (paths) of the batch,
-		for ray_trace_utils.estimator.Estimator.merge(); mean equals flux (flattened).
+		for ray_trace_utils.estimator.Estimator.merge(); mean equals values (flattened).
 
-	Use flux with Estimator.update(batch.flux.ravel(), batch.n) for between-batch statistics
-	(the reference), or Estimator.merge(batch.mean, batch.M2, batch.n) to also use the
-	statistics of the samples within each batch.
+	Use Estimator.update(batch.values.ravel(), batch.n) for between-batch statistics (the
+	reference), or Estimator.merge(batch.mean, batch.M2, batch.n) to also use the statistics
+	of the samples within each batch.
 	"""
-	def __init__(self, flux, bin_areas, mean, M2, n, shape):
-		self.flux = flux.reshape(shape)
-		self.irradiance = (flux/bin_areas).reshape(shape)
+	def __init__(self, values, bin_areas, mean, M2, n, shape, spectral_values=None, grid=None):
+		self.values = values.reshape(shape)
+		self.flux = self.values
+		self.radiance = self.values
+		self.irradiance = (values/bin_areas).reshape(shape)
+		self.spectral = None if spectral_values is None else spectral_values.reshape(tuple(shape) + (len(grid),))
+		self.grid = grid
 		self.mean = mean
 		self.M2 = M2
 		self.n = n
@@ -30,25 +41,61 @@ class Tally(object):
 	Arguments:
 	bin_of_sample - bin index of each sample (sensor ray), 1D integer array of length N.
 	n_bins - number of bins.
+	grid - wavelength grid of a spectral sensor (polychromatic rays): the spectral densities of
+		the contributions are also accumulated per bin at these nodes.
 	"""
-	def __init__(self, bin_of_sample, n_bins):
+	def __init__(self, bin_of_sample, n_bins, grid=None):
 		self.bin_of_sample = N.asarray(bin_of_sample, dtype=int)
 		self.n_bins = int(n_bins)
 		self.totals = N.zeros(len(self.bin_of_sample))
+		self.grid = None if grid is None else N.asarray(grid, dtype=float)
+		self.spectral = None if grid is None else N.zeros((self.n_bins, len(self.grid)))
 
 	def score(self, sample_ids, contributions):
 		"""Add contributions (W) to the paths sample_ids."""
 		if len(sample_ids):
 			self.totals += N.bincount(sample_ids, weights=contributions, minlength=len(self.totals))
 
+	def score_emission(self, rays, selector, factor, spectrum=None):
+		"""
+		Score the rays selector reaching an emitter: their throughput times factor (the radiance,
+		possibly with geometric and MIS factors), times the emitter's relative spectrum for
+		polychromatic rays of spectral sensors.
+		"""
+		if not len(selector):
+			return
+		ids = rays.get_sample_id(selector)
+		factor = N.asarray(factor, dtype=float)*N.ones(len(selector))
+		if not spectral.is_polychromatic(rays):
+			self.score(ids, rays.get_energy(selector)*factor)
+			return
+		grid = rays.spectral_grid
+		spectra = rays.get_spectra(selector)
+		if spectrum is None: # grey emitter: the radiance is spread as the throughput spectra
+			contrib = spectra*factor
+		else:
+			# The rays' spectra are throughput densities W*tau(lambda)/band: times band*s(lambda).
+			wl, s = spectrum
+			new = spectral.merge_grids(grid, wl, within=(grid[0], grid[-1]))
+			spectra = spectral.resample(spectra, grid, new)
+			grid = new
+			band = self.grid[-1] - self.grid[0] if self.grid is not None else grid[-1] - grid[0]
+			contrib = band*spectra*N.interp(grid, wl, s, left=0., right=0.)[:,None]*factor
+		self.score(ids, spectral.integrate(contrib, grid))
+		if self.spectral is not None:
+			at_nodes = spectral.resample(contrib, grid, self.grid)
+			bins = self.bin_of_sample[ids]
+			for k in range(len(self.grid)):
+				self.spectral[:,k] += N.bincount(bins, weights=at_nodes[k], minlength=self.n_bins)
+
 	def batch(self, bin_areas, shape):
 		"""
 		Per-bin estimates of this batch. Each sample s gives, for each bin b, the independent
 		value Y_sb = N*X_s if s is in b (0 otherwise), X_s being its path total: their mean over
-		the N samples is the bin flux sum(X_s, s in b) and M2 = N**2*sum(X_s**2) - N*flux**2.
+		the N samples is the bin value sum(X_s, s in b) and M2 = N**2*sum(X_s**2) - N*value**2.
 		"""
 		n = len(self.totals)
-		flux = N.bincount(self.bin_of_sample, weights=self.totals, minlength=self.n_bins)
+		values = N.bincount(self.bin_of_sample, weights=self.totals, minlength=self.n_bins)
 		sq = N.bincount(self.bin_of_sample, weights=self.totals**2, minlength=self.n_bins)
-		M2 = N.clip(n**2*sq - n*flux**2, 0., None)
-		return Batch(flux, N.ravel(bin_areas), flux.copy(), M2, n, shape)
+		M2 = N.clip(n**2*sq - n*values**2, 0., None)
+		return Batch(values, N.ravel(bin_areas), values.copy(), M2, n, shape, self.spectral, self.grid)

@@ -1,0 +1,120 @@
+"""
+Next-event estimation (NEE) with multiple importance sampling.
+
+At each non-delta interaction of a backward path (and at a surface sensor's own sample point),
+a direction towards the light is drawn and the light it sees is scored directly, through a shadow
+ray (first hit along the direction, computed on copies of the geometry managers so that the
+engine's trace is undisturbed, and without the engine's acceleration structure):
+
+- non-delta lights (surface emitters, directional emitters with an angular extent): one
+  direction per hit from the mixture of these lights (one picked at random), scored with the
+  balance heuristic f*cos*L/(p_light + p_bsdf). The same light reached by the path itself (a
+  BSDF-sampled direction) is then scored with the weight p_bsdf/(p_bsdf + p_light), p_bsdf being
+  kept by the rays in the property bsdf_pdf (inf after a delta interaction: weight 1);
+- delta lights (points, collimated beams), which the paths cannot reach: one shadow ray to each,
+  scored with weight 1.
+
+Lights the paths reach without NEE (environment) keep the weight 1.
+"""
+import copy
+import numpy as N
+from tracer.ray_bundle import RayBundle
+
+class NEE(object):
+	"""
+	Arguments:
+	surfaces - the surfaces of the traced assembly.
+	emitters - the emitters of the trace.
+	by_surface - dict id(surface) -> SurfaceEmitter.
+	tally - the Tally receiving the scores.
+	"""
+	def __init__(self, surfaces, emitters, by_surface, tally):
+		self.surfaces = surfaces
+		self.lights = [e for e in emitters if e.guidable and not e.delta]
+		self.delta_lights = [e for e in emitters if e.delta]
+		self.by_surface = by_surface
+		self.tally = tally
+
+	def is_light(self, emitter):
+		return any(emitter is l for l in self.lights)
+
+	def light_pdf(self, points, directions):
+		"""Solid-angle density of the light-sampled directions (mixture of the lights)."""
+		if not self.lights:
+			return N.zeros(directions.shape[1])
+		return sum(l.pdf(points, directions) for l in self.lights)/len(self.lights)
+
+	def mis_weight(self, rays, selector, emitter):
+		"""Weight of the score of rays reaching emitter along their path (BSDF-sampled)."""
+		if not self.is_light(emitter):
+			return 1.
+		pb = rays.get_bsdf_pdf(selector)
+		pl = self.light_pdf(rays.get_vertices(selector), rays.get_directions(selector))
+		finite = N.isfinite(pb)
+		w = N.ones(len(selector))
+		denom = pb[finite] + pl[finite]
+		w[finite] = N.where(denom > 0., pb[finite]/N.where(denom > 0., denom, 1.), 1.)
+		return w
+
+	def first_hits(self, points, directions):
+		"""Index of the first surface hit along each ray (-1: none) and its distance."""
+		bundle = RayBundle(vertices=points, directions=directions)
+		best = N.full(points.shape[1], N.inf)
+		idx = N.full(points.shape[1], -1)
+		for k, s in enumerate(self.surfaces):
+			prm = copy.copy(s.get_geometry_manager()).find_intersections(s._temp_frame, bundle)
+			prm = N.where(prm == 0., N.inf, prm)
+			closer = prm < best
+			best[closer] = prm[closer]
+			idx[closer] = k
+		return idx, best
+
+	def connect(self, rays, selector, points, f_cos, pdf_bsdf):
+		"""
+		Score the light reaching the hits (points) of the rays selector.
+
+		f_cos(w), pdf_bsdf(w) - for directions w (3 by n) towards the lights: the (adjoint) BSDF
+			times |cos| of the hits, relative to the throughput of the rays (their energy), and the
+			density with which the optics would have sampled w.
+		"""
+		n = len(selector)
+		if not n:
+			return
+		score = self.tally.score_emission
+		if self.lights:
+			w = N.empty((3, n))
+			pick = N.random.randint(len(self.lights), size=n)
+			for k, l in enumerate(self.lights):
+				sel = N.flatnonzero(pick == k)
+				if len(sel):
+					w[:,sel] = l.sample_from(points[:,sel])[0]
+			pl = self.light_pdf(points, w)
+			fc = f_cos(w)
+			pb = pdf_bsdf(w)
+			ok = N.flatnonzero((fc > 0.) & (pl > 0.))
+			if len(ok):
+				base = fc[ok]/(pl[ok] + pb[ok])
+				w, p = w[:,ok], points[:,ok]
+				idx, t = self.first_hits(p, w)
+				for k, s in enumerate(self.surfaces):
+					e = self.by_surface.get(id(s))
+					m = idx == k
+					if e is None or not m.any() or not self.is_light(e):
+						continue
+					L = e.radiance(p[:,m] + t[m]*w[:,m], w[:,m])
+					score(rays, selector[ok[m]], base[m]*L, e.spectrum)
+				m = idx == -1
+				if m.any():
+					for e in self.lights:
+						if e.at_infinity:
+							score(rays, selector[ok[m]], base[m]*e.radiance(p[:,m], w[:,m]), e.spectrum)
+		for e in self.delta_lights:
+			w, dist, irradiance = e.connect(points)
+			fc = f_cos(w)
+			ok = N.flatnonzero(fc > 0.)
+			if not len(ok):
+				continue
+			idx, t = self.first_hits(points[:,ok], w[:,ok])
+			visible = (idx == -1) | (t >= dist[ok]*(1. - 1e-9))
+			score(rays, selector[ok[visible]], (fc[ok]*irradiance[ok])[visible], e.spectrum)
+
