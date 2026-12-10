@@ -25,7 +25,9 @@ roulette of weak paths).
 
 Cameras (PinholeCamera, OrthographicCamera) render radiance images; with a spectral_grid they
 render colour: Batch.rgb (linear sRGB, averaged over batches with uncertainties like any value),
-then save_image(encode(mean_rgb), filename). See tracer.backward.color.
+then save_image(encode(mean_rgb), filename). See tracer.backward.color. For renders,
+color_only=True keeps only the XYZ per pixel instead of the spectra (len(grid)/3 times less
+memory for the result); keep the spectra for radiative transfer studies.
 
 Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
 emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin. Monochromatic

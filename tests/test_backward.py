@@ -685,6 +685,30 @@ class TestColorRender(unittest.TestCase):
 		display = encode(est.mean[None, :])
 		self.assertTrue(N.all((display >= 0.) & (display <= 1.)))
 
+	def test_color_only(self):
+		"""color_only=True: the XYZ accumulated during the trace equal those of the full spectra, same paths."""
+		wl = N.linspace(380e-9, 780e-9, 41)
+		walls = oc.Lambertian_directional_axisymmetric_piecewise_spectral(N.r_[0., N.pi/2.],
+			N.vstack([.3 + .5*(wl > 550e-9)]*2), wl)
+		floor = Surface(RectPlateGM(4., 4.), walls)
+		lamp = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.), location=N.r_[0., 0., 1.])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[floor, lamp])]))
+		em = SurfaceEmitter(lamp, radiance=10., side='back', spectrum=(wl, 1. + (wl - 380e-9)/400e-9))
+		def render(color_only):
+			cam = PinholeCamera(N.r_[0., -2., .8], N.r_[0., 0., 0.], height_angle=1., resolution=(12, 8), spp=4,
+				spectral_grid=wl, color_only=color_only)
+			N.random.seed(36)
+			return backward_trace(engine, cam, [em], reps=20, nee=True)
+		full, colour = render(False), render(True)
+		self.assertIsNone(colour.spectral)
+		self.assertEqual(colour.xyz.shape, (8, 12, 3))
+		N.testing.assert_allclose(colour.xyz, full.xyz, rtol=1e-10, atol=1e-12*full.xyz.max())
+		N.testing.assert_allclose(colour.rgb, full.rgb, rtol=1e-10, atol=1e-12*N.abs(full.rgb).max())
+		N.testing.assert_allclose(xyz_image(colour), full.xyz, rtol=1e-10, atol=1e-12*full.xyz.max())
+		N.testing.assert_array_equal(colour.values, full.values)
+		with self.assertRaises(ValueError):
+			PinholeCamera(N.r_[0., -2., .8], N.r_[0., 0., 0.], color_only=True)
+
 class TestMonochromatic(unittest.TestCase):
 	"""Sensors at one wavelength: spectral densities, with the emitters' spectra applied."""
 	wl = N.linspace(400e-9, 800e-9, 5)

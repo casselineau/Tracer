@@ -15,7 +15,8 @@ Typical use, with uncertainties (the colour of each batch is linear in its spect
 	save_image(encode(rgb), 'render.png')
 
 The spectral grid of the camera should resolve the colour matching functions: about 10 nm steps
-over 380-780 nm.
+over 380-780 nm. With color_only=True, cameras keep only the XYZ of each
+pixel (accumulated during the trace, the same values), not its spectrum: less memory for renders.
 """
 import numpy as N
 from tracer import spectral
@@ -49,6 +50,8 @@ def xyz_image(batch):
 	CIE XYZ (shape (height, width, 3)) of a spectral camera Batch: Y is the luminance (cd/m2) of
 	the spectral radiance (W/m2/sr/m), X and Z on the same scale.
 	"""
+	if getattr(batch, '_xyz', None) is not None: # colour-only sensor: accumulated during the trace
+		return batch._xyz
 	if batch.spectral is None:
 		raise ValueError('xyz_image needs a spectral camera (spectral_grid=)')
 	grid = batch.grid

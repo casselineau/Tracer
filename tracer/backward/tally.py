@@ -13,7 +13,8 @@ class Batch(object):
 	irradiance - values divided by the bin areas (W/m2, surface sensors).
 	radiance - the same as values (cameras).
 	spectral - for spectral sensors (spectral_grid given): spectral density of the values at the
-		nodes of grid, shape bins + (len(grid),), e.g. W/m for the flux; None otherwise.
+		nodes of grid, shape bins + (len(grid),), e.g. W/m for the flux; None otherwise, and
+		None for colour-only sensors (color_only=True), which keep xyz only.
 	grid - the sensor wavelength grid, or None.
 	mean, M2, n - flat per-bin statistics of the n independent samples (paths) of the batch,
 		for ray_trace_utils.estimator.Estimator.merge(); mean equals values (flattened).
@@ -28,19 +29,22 @@ class Batch(object):
 	xyz - CIE XYZ per bin, shape bins + (3,), Y the luminance (cd/m2 for radiance images).
 	rgb - linear sRGB (D65) per bin, shape bins + (3,), on the scale of Y.
 	"""
-	def __init__(self, values, bin_areas, mean, M2, n, shape, spectral_values=None, grid=None):
+	def __init__(self, values, bin_areas, mean, M2, n, shape, spectral_values=None, grid=None, xyz_values=None):
 		self.values = values.reshape(shape)
 		self.flux = self.values
 		self.radiance = self.values
 		self.irradiance = (values/bin_areas).reshape(shape)
 		self.spectral = None if spectral_values is None else spectral_values.reshape(tuple(shape) + (len(grid),))
 		self.grid = grid
+		self._xyz = None if xyz_values is None else xyz_values.reshape(tuple(shape) + (3,))
 		self.mean = mean
 		self.M2 = M2
 		self.n = n
 
 	@property
 	def xyz(self):
+		if self._xyz is not None:
+			return self._xyz
 		from tracer.backward.color import xyz_image
 		return xyz_image(self)
 
@@ -75,15 +79,27 @@ class Tally(object):
 		(ref_index/n)**2 (e.g. light entering glass is concentrated in the narrower refracted cone).
 	monochromatic - the rays carry one wavelength each (property wavelengths): emitters score
 		their spectral radiance at it, L*s(lambda), and must have a spectrum.
+	color - with a grid: accumulate the CIE XYZ of the contributions per bin instead of their
+		spectral densities (3 values per bin instead of len(grid)), for colour images. The same
+		linear map as color.xyz_image(), applied to each contribution.
 	"""
-	def __init__(self, bin_of_sample, n_bins, grid=None, ref_index=None, monochromatic=False):
+	def __init__(self, bin_of_sample, n_bins, grid=None, ref_index=None, monochromatic=False, color=False):
 		self.monochromatic = monochromatic
 		self.ref_index = None if ref_index is None else float(ref_index)
 		self.bin_of_sample = N.asarray(bin_of_sample, dtype=int)
 		self.n_bins = int(n_bins)
 		self.totals = N.zeros(len(self.bin_of_sample))
 		self.grid = None if grid is None else N.asarray(grid, dtype=float)
-		self.spectral = None if grid is None else N.zeros((self.n_bins, len(self.grid)))
+		if color and grid is None:
+			raise ValueError('Colour accumulation needs a spectral grid')
+		self.spectral = None if grid is None or color else N.zeros((self.n_bins, len(self.grid)))
+		self.xyz = None
+		if color:
+			from tracer.backward.color import cie_xyz, K_M
+			self.xyz = N.zeros((self.n_bins, 3))
+			# XYZ of a piecewise linear spectral density on grid: trapezoid weights times the
+			# colour matching functions at the nodes (as color.xyz_image()).
+			self._to_xyz = K_M*spectral.trapezoid_weights(self.grid)[None,:]*cie_xyz(self.grid)
 
 	def score(self, sample_ids, contributions):
 		"""Add contributions (W) to the paths sample_ids."""
@@ -131,12 +147,15 @@ class Tally(object):
 			contrib *= (band*N.interp(grid, wl, s, left=0., right=0.))[:,None]
 		# (grey emitter: the radiance is spread as the throughput spectra)
 		self.score(ids, spectral.integrate(contrib, grid))
-		if self.spectral is not None:
+		if self.spectral is not None or self.xyz is not None:
 			same = len(grid) == len(self.grid) and N.array_equal(grid, self.grid)
 			at_nodes = contrib if same else spectral.resample(contrib, grid, self.grid)
-			K = len(self.grid)
-			index = self.bin_of_sample[ids]*K + N.arange(K)[:,None] # (K, n): bin-major, as self.spectral
-			self.spectral += N.bincount(index.ravel(), weights=at_nodes.ravel(),
+			target = self.spectral
+			if self.xyz is not None:
+				at_nodes, target = N.dot(self._to_xyz, at_nodes), self.xyz # (3, n)
+			K = at_nodes.shape[0]
+			index = self.bin_of_sample[ids]*K + N.arange(K)[:,None] # (K, n): bin-major, as target
+			target += N.bincount(index.ravel(), weights=at_nodes.ravel(),
 				minlength=self.n_bins*K).reshape(self.n_bins, K)
 
 	def batch(self, bin_areas, shape):
@@ -149,4 +168,4 @@ class Tally(object):
 		values = N.bincount(self.bin_of_sample, weights=self.totals, minlength=self.n_bins)
 		sq = N.bincount(self.bin_of_sample, weights=self.totals**2, minlength=self.n_bins)
 		M2 = N.clip(n**2*sq - n*values**2, 0., None)
-		return Batch(values, N.ravel(bin_areas), values.copy(), M2, n, shape, self.spectral, self.grid)
+		return Batch(values, N.ravel(bin_areas), values.copy(), M2, n, shape, self.spectral, self.grid, self.xyz)
