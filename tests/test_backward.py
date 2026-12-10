@@ -671,7 +671,7 @@ class TestColorRender(unittest.TestCase):
 			spp=4, spectral_grid=wl)
 		N.random.seed(33)
 		cis = []
-		for kw in ({}, {'nee': True}): # NEE with the spectral reflectance of the walls
+		for kw in ({'roulette': .1}, {'nee': True, 'roulette': .1}): # NEE with the spectral reflectance of the walls
 			est = Estimator(relative_CI=False)
 			for _ in range(8):
 				b = backward_trace(engine, cam, [em], reps=300, **kw)
@@ -684,6 +684,79 @@ class TestColorRender(unittest.TestCase):
 		self.assertGreater(ref[0], 5.*ref[1]) # saturated red-orange
 		display = encode(est.mean[None, :])
 		self.assertTrue(N.all((display >= 0.) & (display <= 1.)))
+
+class TestMonochromatic(unittest.TestCase):
+	"""Sensors at one wavelength: spectral densities, with the emitters' spectra applied."""
+	wl = N.linspace(400e-9, 800e-9, 5)
+
+	def disc_engine(self):
+		disc = Surface(RoundPlateGM(.5), oc.LambertianReceiver(1.))
+		return disc, TracerEngine(Assembly(objects=[AssembledObject(surfs=[disc])]))
+
+	def test_collimated(self):
+		s = N.r_[1., 2., 3., 2., 1.]
+		disc, engine = self.disc_engine()
+		col = DirectionalEmitter(N.r_[0., 0., -1.], 1000., spectrum=(self.wl, s))
+		for lam in (450e-9, 600e-9, 900e-9):
+			b = backward_trace(engine, SurfaceSensor(disc, 200, wavelength=lam), [col], nee=True)
+			self.assertAlmostEqual(b.flux[0]*1e-9, 1000.*N.pi*.25*N.interp(lam, self.wl, s, left=0., right=0.)
+				/N.trapezoid(s, self.wl)*1e-9)
+		# The same as the spectral sensor at its nodes.
+		b = backward_trace(engine, SurfaceSensor(disc, 200, spectral_grid=self.wl), [col], nee=True)
+		m = backward_trace(engine, SurfaceSensor(disc, 200, wavelength=self.wl[2]), [col], nee=True)
+		self.assertAlmostEqual(m.flux[0]/b.spectral[0, 2], 1.)
+
+	def test_grey_emitter_rejected(self):
+		disc, engine = self.disc_engine()
+		with self.assertRaises(ValueError):
+			backward_trace(engine, SurfaceSensor(disc, 10, wavelength=500e-9), [DirectionalEmitter(N.r_[0., 0., -1.], 1000.)], nee=True)
+		with self.assertRaises(ValueError):
+			SurfaceSensor(disc, 10, wavelength=500e-9, spectral_grid=self.wl)
+
+	def test_spectral_mirror(self):
+		"""Reflective_spectral evaluated at the sensor wavelength."""
+		N.random.seed(34)
+		mirror = Surface(RectPlateGM(10., 10.), oc.Reflective_spectral(N.r_[.1, .5, .9, .5, .1], self.wl))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[mirror])]))
+		col = DirectionalEmitter(N.r_[0., 0., -1.], 1000., half_angle=.2, spectrum=(self.wl, N.ones(5)))
+		sensor = SurfaceSensor(Surface(RoundPlateGM(.1), oc.Reflective(0.), location=N.r_[0., 0., 1.]), 20000,
+			side='back', wavelength=500e-9)
+		def run():
+			return backward_trace(engine, sensor, [col]).flux.ravel(), 20000
+		mean, ci = batches(run, 8)
+		agree(self, mean, ci, 1000.*N.pi*.01*.5/400e-9, 0.)
+
+	def test_coloured_sphere(self):
+		"""Spectral Lambertian walls at one wavelength, with NEE: L = L_e*s*a*rho/(1 - rho) there."""
+		R, h, Le = 1., .6, 10.
+		class Cap(SphericalGM):
+			def _inside_local(self, c):
+				return c[:, 2] <= -h
+			def area(self):
+				return 2.*N.pi*R*(R - h)
+		class Wall(SphericalGM):
+			def _inside_local(self, c):
+				return c[:, 2] > -h
+			def area(self):
+				return 2.*N.pi*R*(R + h)
+		wl = N.linspace(380e-9, 780e-9, 41)
+		rho = .15 + .7/(1. + N.exp(-(wl - 560e-9)/20e-9))
+		def optics():
+			return oc.Lambertian_directional_axisymmetric_piecewise_spectral(N.r_[0., N.pi/2.], N.vstack([1. - rho]*2), wl)
+		cap, wall = Surface(Cap(R), optics()), Surface(Wall(R), optics())
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[cap, wall])]))
+		em = SurfaceEmitter(cap, radiance=Le, side='back', spectrum=(wl, N.ones(len(wl))))
+		N.random.seed(35)
+		for lam in (500e-9, 650e-9):
+			r = N.interp(lam, wl, rho)
+			ref = Le/(wl[-1] - wl[0])*(R - h)/(2.*R)*r/(1. - r)
+			cam = PinholeCamera(N.r_[0., 0., 0.], N.r_[0., 0., 1.], up=(0., 1., 0.), height_angle=1., resolution=(16, 12),
+				spp=4, wavelength=lam)
+			def run():
+				b = backward_trace(engine, cam, [em], reps=300, nee=True, roulette=.1)
+				return N.r_[b.radiance.mean()], b.n
+			mean, ci = batches(run, 8)
+			agree(self, mean, ci, ref, 0.)
 
 if __name__ == '__main__':
 	unittest.main()

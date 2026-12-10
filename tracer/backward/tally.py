@@ -73,8 +73,11 @@ class Tally(object):
 		divided by the square of the refractive index is what is conserved along rays: an
 		emitter reached in a medium of index n contributes its radiance times
 		(ref_index/n)**2 (e.g. light entering glass is concentrated in the narrower refracted cone).
+	monochromatic - the rays carry one wavelength each (property wavelengths): emitters score
+		their spectral radiance at it, L*s(lambda), and must have a spectrum.
 	"""
-	def __init__(self, bin_of_sample, n_bins, grid=None, ref_index=None):
+	def __init__(self, bin_of_sample, n_bins, grid=None, ref_index=None, monochromatic=False):
+		self.monochromatic = monochromatic
 		self.ref_index = None if ref_index is None else float(ref_index)
 		self.bin_of_sample = N.asarray(bin_of_sample, dtype=int)
 		self.n_bins = int(n_bins)
@@ -108,6 +111,12 @@ class Tally(object):
 		if not spectral.is_polychromatic(rays):
 			if spectral_factor:
 				raise ValueError('Spectral factors need polychromatic rays')
+			if self.monochromatic:
+				if spectrum is None:
+					raise ValueError('A monochromatic sensor (wavelength=) measures spectral densities: '
+						'every emitter needs a spectrum')
+				wl, s = spectrum
+				factor = factor*N.interp(rays.get_wavelengths(selector), wl, s, left=0., right=0.)
 			self.score(ids, rays.get_energy(selector)*factor)
 			return
 		grid = rays.spectral_grid

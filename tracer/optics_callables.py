@@ -492,8 +492,18 @@ class Lambertian_directional_axisymmetric_piecewise_spectral(object):
 		self.interpolator = RegularGridInterpolator(points, absorptance)
 
 	def _absorptance(self, thetas, wavelengths):
-		wavelengths = N.clip(wavelengths, self._wavelengths[0], self._wavelengths[-1])
-		return self.interpolator(N.array([thetas, wavelengths]).T)
+		"""Absorptance at pairs (thetas[i], wavelengths[i]): bilinear interpolation in the table."""
+		table = self.interpolator.values
+		th, wl = self.interpolator.grid
+		thetas = N.asarray(thetas, dtype=float)
+		if N.any(thetas < th[0]) or N.any(thetas > th[-1]):
+			raise ValueError('Incidence angles outside the range of the table')
+		wavelengths = N.clip(wavelengths, wl[0], wl[-1])
+		i = N.clip(N.searchsorted(th, thetas, side='right') - 1, 0, len(th) - 2)
+		j = N.clip(N.searchsorted(wl, wavelengths, side='right') - 1, 0, len(wl) - 2)
+		a = (thetas - th[i])/(th[i+1] - th[i])
+		b = (wavelengths - wl[j])/(wl[j+1] - wl[j])
+		return (1. - a)*((1. - b)*table[i, j] + b*table[i, j+1]) + a*((1. - b)*table[i+1, j] + b*table[i+1, j+1])
 
 	def _absorptance_grid(self, thetas, grid):
 		"""

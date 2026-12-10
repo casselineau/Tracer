@@ -28,7 +28,9 @@ render colour: Batch.rgb (linear sRGB, averaged over batches with uncertainties 
 then save_image(encode(mean_rgb), filename). See tracer.backward.color.
 
 Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
-emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin.
+emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin. Monochromatic
+sensors (wavelength=) give the spectral densities at one wavelength, with wavelength-dependent
+optics evaluated there (including dispersive refraction).
 
 Optics are seen by backward tracing through adapters (tracer.backward.bsdf): optics without one
 are treated as delta (correct, no next-event estimation on them). New optics join with
