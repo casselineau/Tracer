@@ -43,7 +43,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	if not nee and any(e.delta for e in emitters):
 		warnings.warn('Delta emitters (points, collimated beams) are only reached with nee=True')
 	start = sensor.generate(nee=nee)
-	bundle, tally = start.bundle, start.tally
+	tally = start.tally
 	surfaces = engine._asm.get_surfaces()
 	by_surface = {}
 	for e in emitters:
@@ -76,7 +76,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 
 	threshold = None
 	if roulette is not None:
-		threshold = roulette*N.amax(bundle.get_energy())
+		threshold = roulette*N.amax(start.bundle.get_energy())
 
 	originals = [s._opt for s in surfaces]
 	try:
@@ -85,8 +85,14 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		if estimator is not None and start.vertex0 is not None:
 			rays, points, f_cos, pdf = start.vertex0
 			estimator.connect(rays, N.arange(rays.get_num_rays()), points, f_cos, pdf)
-		engine.ray_tracer(bundle, reps=reps, min_energy=min_energy, tree=tree, accel=accel,
-			Kd_Tree=Kd_Tree, escape=escape)
+			rays = start.vertex0 = None
+		# Memory: the sensor's bundle is handed over with no reference kept here, so that it is
+		# released once the engine has moved on to the next bundle; keep_last=False likewise
+		# (the engine's last bundle is not used).
+		holder = [start.bundle]
+		start.bundle = None
+		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
+			Kd_Tree=Kd_Tree, escape=escape, keep_last=False)
 	finally:
 		for s, o in zip(surfaces, originals):
 			s._opt = o
