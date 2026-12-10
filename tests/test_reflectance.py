@@ -270,7 +270,7 @@ class TestBRDFTable(BRDFTestCase):
 
 	def test_wavelength_per_ray(self):
 		for interp in ('exact', 'nodes'):
-			tab = self.spectral_table(interpolation=interp)
+			tab = self.spectral_table(interpolation=interp, theta_sampling='newton')
 			for wl in (450e-9, 800e-9):
 				with self.subTest(interpolation=interp, wl=wl):
 					bund, out = run(oc.Reflector(distribution=tab), N.full(self.n, .55), wavelengths=N.full(self.n, wl))
@@ -359,17 +359,26 @@ class TestBSDFTable(BRDFTestCase):
 	def test_lambertian_sheet(self):
 		"""Thin sheet: Lambertian reflection 0.3 and Lambertian transmission 0.5."""
 		ti, tr, ph = N.linspace(0., 1.4, 6), N.linspace(0., N.pi/2., 10), N.linspace(0., N.pi, 7)
-		R = BRDFTable(ti, tr, ph, N.full((6, 10, 7), .3/N.pi))
-		T = BRDFTable(ti, tr, ph, N.full((6, 10, 7), .5/N.pi))
+		R = BRDFTable(ti, tr, ph, N.full((6, 10, 7), .3/N.pi), theta_sampling='newton')
+		T = BRDFTable(ti, tr, ph, N.full((6, 10, 7), .5/N.pi), theta_sampling='newton')
 		bund, out = run(oc.TabulatedBSDF(R, T), N.full(100000, .6))
 		e, d = out.get_energy(), out.get_directions()
 		N.testing.assert_allclose(e, .8, rtol=1e-9) # weight DHR + DHT on every ray
 		self.assertAlmostEqual((d[2] < 0.).mean(), .5/.8, delta=.01)
 		self.assert_mean(N.abs(d[2]), 2./3.) # cosine distribution on both sides
 
+	def test_lambertian_sheet_linear(self):
+		"""Default theta_sampling ('linear'): unbiased, weights within 1% of DHR + DHT for these steps."""
+		ti, tr, ph = N.linspace(0., 1.4, 6), N.linspace(0., N.pi/2., 10), N.linspace(0., N.pi, 7)
+		bund, out = run(oc.TabulatedBSDF(BRDFTable(ti, tr, ph, N.full((6, 10, 7), .3/N.pi)), BRDFTable(ti, tr, ph, N.full((6, 10, 7), .5/N.pi))), N.full(100000, .6))
+		e = out.get_energy()
+		self.assert_mean(e, .8)
+		self.assertLess(e.std()/e.mean(), .01)
+
 	def test_table_of_rough_dielectric(self):
 		m = RoughDielectricBSDF(1., 1.5, alpha=.4)
-		tab = BSDFTable.from_model(m, N.radians(N.arange(0., 85.1, 5.)), N.radians(N.arange(0., 90.1, 2.)), N.radians(N.arange(0., 180.1, 4.)))
+		tab = BSDFTable.from_model(m, N.radians(N.arange(0., 85.1, 5.)), N.radians(N.arange(0., 90.1, 2.)), N.radians(N.arange(0., 180.1, 4.)),
+			theta_sampling='newton')
 		R, T = m.DHR_DHT(.5)
 		self.assertAlmostEqual(tab.DHR(.5), R, delta=.01*R)
 		self.assertAlmostEqual(tab.DHT(.5), T, delta=.005*T)

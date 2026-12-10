@@ -243,16 +243,20 @@ class BRDFTable(object):
 	brdf - values (1/sr), shape (len(thetas_i), len(thetas_r), len(phis)[, len(wavelengths)]).
 	wavelengths - wavelengths of the table (constant extrapolation beyond), None for a grey BRDF.
 
-	Sampling options (to compare accuracy and speed; the defaults are exact):
+	Sampling options (all unbiased; they differ in cost and in the spread of the weights):
 	interpolation - 'exact': the direction is sampled from the table interpolated at the ray's
 		incidence angle (and wavelength for rays with one wavelength each), by blending the
 		precomputed cumulative distributions of the neighbouring nodes. 'nodes': one neighbouring node
 		is picked at random with the interpolation weight as probability (unbiased on average, but
 		each ray follows a node's distribution and weight).
-	theta_sampling - 'newton': theta_r sampled exactly from its marginal (piecewise linear in theta
-		times cos sin) by safeguarded Newton iterations: the weight is the DHR of the (interpolated)
-		table. 'linear': sampled from the piecewise linear interpolation of the marginal between the
-		nodes, corrected by an importance weight.
+	theta_sampling - 'linear' (default): theta_r sampled from the piecewise linear interpolation of
+		its marginal between the nodes (closed-form root), corrected by an importance weight: the
+		weights spread slightly (about 0.1% for 2 degree theta_r steps, 1% for 5 degrees), which is
+		invisible next to the noise of what a detector records, and it is 20-70% faster.
+		'newton': theta_r sampled exactly from its marginal (piecewise linear in theta times cos sin)
+		by safeguarded Newton iterations: the weight is exactly the DHR of the (interpolated) table
+		for grey rays, useful to check a table or the sampler to rounding (see
+		tests/theta_sampling_benchmark.py).
 	proxy - polychromatic rays only: the wavelength-independent BRDF directions are sampled from;
 		the weight at each wavelength is f(lambda)/f_proxy times the DHR of the proxy.
 		'mean': spectral mean of the table (trapezoidal over the table's wavelengths);
@@ -269,11 +273,10 @@ class BRDFTable(object):
 		in m). It gets wavelengths if it is spectral: an object whose attribute spectral is true, or a
 		function with a parameter named wavelength (grid wavelengths for polychromatic rays, the ray's
 		own otherwise). Unbiased wherever the table is positive where f_exact is; the table's
-		resolution then sets only the spread of the weights (theta_sampling='linear' does as well as
-		'newton' here, and is faster).
+		resolution then sets only the spread of the weights ('newton' brings nothing here).
 	"""
 	def __init__(self, thetas_i, thetas_r, phis, brdf, wavelengths=None, interpolation='exact',
-		theta_sampling='newton', proxy='mean', exact_brdf=None):
+		theta_sampling='linear', proxy='mean', exact_brdf=None):
 		ti, tr, ph = [N.asarray(a, dtype=float) for a in (thetas_i, thetas_r, phis)]
 		f = N.asarray(brdf, dtype=float)
 		if f.ndim == 3:
