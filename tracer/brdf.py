@@ -260,9 +260,15 @@ class BRDFTable(object):
 	proxy - polychromatic rays only: the wavelength-independent BRDF directions are sampled from;
 		the weight at each wavelength is f(lambda)/f_proxy times the DHR of the proxy.
 		'mean': spectral mean of the table (trapezoidal over the table's wavelengths);
-		'incident': per ray, the table weighted by the ray's incident spectrum (zero variance of the
-			reflected energy for a BRDF whose shape does not depend on wavelength, at the cost of
-			blending all the table's wavelengths);
+		'incident': per ray, the table weighted by the ray's incident spectrum: each ray's reflected
+			energy, summed over its spectrum, is then the DHR of that blended table (never above 1 for a
+			table that conserves energy) and has no spread for a BRDF whose shape does not depend on
+			wavelength. Rays with identical spectra (e.g. from one source) share one blended table,
+			built once and cached (up to incident_cache spectra); when a call has more distinct
+			spectra than that (e.g. after coloured bounces), all the table's wavelengths are blended
+			per ray, 3-5 times slower than 'mean';
+		(wavelengths, spectrum): a fixed source spectrum (e.g. that of the only source), weighted
+			like 'incident' for rays carrying that spectrum, at the cost of 'mean';
 		array (len(wavelengths),): weights of the table's wavelengths, e.g. one-hot for a single
 			wavelength (biased where the proxy is 0 and the BRDF is not).
 	exact_brdf - None (the table is the BRDF), or the exact BRDF to trace, the table then serving only
@@ -276,7 +282,7 @@ class BRDFTable(object):
 		resolution then sets only the spread of the weights ('newton' brings nothing here).
 	"""
 	def __init__(self, thetas_i, thetas_r, phis, brdf, wavelengths=None, interpolation='exact',
-		theta_sampling='linear', proxy='mean', exact_brdf=None):
+		theta_sampling='linear', proxy='mean', exact_brdf=None, incident_cache=16):
 		ti, tr, ph = [N.asarray(a, dtype=float) for a in (thetas_i, thetas_r, phis)]
 		f = N.asarray(brdf, dtype=float)
 		if f.ndim == 3:
@@ -313,11 +319,19 @@ class BRDFTable(object):
 		self.exact_brdf = exact_brdf
 		self._exact, self._exact_spectral = (None, False) if exact_brdf is None else _brdf_function(exact_brdf)
 		self.proxy = proxy
+		self.incident_cache = incident_cache
+		self._cache = {}
 		if self.wavelengths is not None and not (isinstance(proxy, str) and proxy == 'incident'):
 			if isinstance(proxy, str):
 				if proxy != 'mean':
-					raise ValueError("proxy must be 'mean', 'incident' or weights of the table's wavelengths")
+					raise ValueError("proxy must be 'mean', 'incident', (wavelengths, spectrum) or weights of the table's wavelengths")
 				w = self._trapz_weights(self.wavelengths)
+			elif isinstance(proxy, tuple) and len(proxy) == 2:
+				sw, ss = [N.asarray(a, dtype=float) for a in proxy]
+				w = N.interp(self.wavelengths, sw, ss, left=0., right=0.)*self._trapz_weights(self.wavelengths)
+				if not w.max() > 0.:
+					raise ValueError('The proxy spectrum is 0 over the wavelengths of the table')
+				w = w + 1e-3*w.max() # positive where the BRDF is
 			else:
 				w = N.asarray(proxy, dtype=float)
 				if w.shape != self.wavelengths.shape or (w < 0.).any() or not w.sum() > 0.:
@@ -452,6 +466,26 @@ class BRDFTable(object):
 		w = w + 1e-9*N.max(w, axis=1, keepdims=True) + 1e-300 # keep the proxy positive where the BRDF is
 		return w/N.sum(w, axis=1, keepdims=True)
 
+	def _incident_tables(self, weights):
+		"""Tables of the blends of the table's wavelengths with each row of weights (cached), stacked."""
+		parts = []
+		for w in weights:
+			key = w.tobytes()
+			if key not in self._cache:
+				if len(self._cache) >= self.incident_cache:
+					self._cache.pop(next(iter(self._cache))) # oldest first
+				self._cache[key] = self._tables(N.einsum('l,iltp->itp', w, self.f)[:,None])
+			else:
+				self._cache[key] = self._cache.pop(key) # most recent last
+			parts.append(self._cache[key])
+		if len(parts) == 1:
+			return parts[0]
+		Ni, u = len(self.thetas_i), len(parts)
+		out = {'L': u}
+		for name in ('f', 'F', 'A', 'C', 'm', 'Q'):
+			out[name] = N.stack([q[name] for q in parts], axis=1).reshape((Ni*u,) + parts[0][name].shape[1:])
+		return out
+
 	def _mixture(self, hit, theta_i):
 		"""
 		Tables sampled for these rays and their node mixture: (tab, idx, coef, ki, ci, poly), idx and coef
@@ -463,9 +497,24 @@ class BRDFTable(object):
 		poly = hit.polychromatic and spectral_table
 		ki, ci = self._axis_mixture(theta_i, self.thetas_i, exact)
 		if poly and isinstance(self.proxy, str) and self.proxy == 'incident':
-			tab = self.tables
-			L = tab['L']
-			kl, cl = N.tile(N.arange(L), (nr, 1)), self._incident_weights(hit)
+			sp = hit.spectra
+			if self.incident_cache and nr and (sp == sp[:,:1]).all():
+				# one spectrum for all the rays (e.g. straight from a source): one cached table
+				tab = self._incident_tables(self._incident_weights(hit.subset(N.arange(nr) == 0)))
+				kl, cl = N.zeros((nr, 1), dtype=int), N.ones((nr, 1))
+				uniq = None
+			else:
+				cl = self._incident_weights(hit)
+				uniq, inv = N.unique(cl, axis=0, return_inverse=True)
+			if uniq is None:
+				pass
+			elif len(uniq) <= self.incident_cache:
+				# one blended table per distinct incident spectrum, stacked as the 'wavelengths' of tab
+				tab = self._incident_tables(uniq)
+				kl, cl = N.ravel(inv)[:,None], N.ones((nr, 1))
+			else:
+				tab = self.tables
+				kl = N.tile(N.arange(tab['L']), (nr, 1))
 		elif poly:
 			tab = self.proxy_tables
 			kl, cl = N.zeros((nr, 1), dtype=int), N.ones((nr, 1))
@@ -817,17 +866,142 @@ def merl_lookup(data, theta_i, theta_r, phi, channel='green'):
 	out = out/len(chans)
 	return N.where((theta_i <= N.pi/2.) & (theta_r <= N.pi/2.), out, 0.)
 
-def _from_merl(cls, filename, thetas_i, thetas_r, phis, channel='green', **kwargs):
+class MERLBRDF(object):
 	"""
-	Table of a MERL measured BRDF (Matusik et al. 2003) sampled on the grid given (radians; phis over
-	[0, pi], the MERL BRDFs being isotropic). channel - 'red', 'green', 'blue' or 'mean'. The MERL
-	lookup is nearest-cell: the table nodes take the value of the cell they fall in. The files fold
-	phi_d by reciprocity, not by mirror symmetry about the plane of incidence, and the measured values
-	at phi and -phi differ (by about 1% in reflectance): the table holds their mean.
+	A MERL measured BRDF (Matusik et al. 2003) as an exact BRDF function: evaluate(theta_i, theta_r,
+	phi) is the value of the measured cell the directions fall in (nearest cell, unmeasured = 0), the
+	mean of phi and -phi (the files fold phi_d by reciprocity, not by mirror symmetry about the plane of
+	incidence, and the two differ by about 1% in reflectance). Use it as the exact_brdf of a
+	BRDFTable (BRDFTable.from_merl(..., exact_weights=True)) or through MERLSampler.
+
+	filename - a MERL .binary file, or data - the array read_merl returns. channel - 'red', 'green',
+	'blue' or 'mean'.
 	"""
-	data = read_merl(filename)
+	spectral = False
+	def __init__(self, filename=None, channel='green', data=None):
+		self.data = read_merl(filename) if data is None else data
+		self.channel = channel
+
+	def evaluate(self, theta_i, theta_r, phi):
+		return (merl_lookup(self.data, theta_i, theta_r, phi, self.channel) + merl_lookup(self.data, theta_i, theta_r, -N.asarray(phi), self.channel))/2.
+
+def _from_merl(cls, filename, thetas_i, thetas_r, phis, channel='green', exact_weights=False, **kwargs):
+	"""
+	Table of a MERL measured BRDF (Matusik et al. 2003) on the grid given (radians; phis over [0, pi],
+	the MERL BRDFs being isotropic), with the values of MERLBRDF at the nodes. channel - 'red',
+	'green', 'blue' or 'mean'.
+
+	exact_weights - True: the table only samples the directions and every ray is weighted with the
+	measured value at its own direction (exact_brdf = MERLBRDF): the result is that of the
+	measurement at its native resolution, unbiased whatever the grid, which only sets the noise (the
+	table is floored at 1e-6 of each row's maximum so that it is positive wherever the data is).
+	False: the table interpolated between its nodes is the BRDF, a resampled copy of the measurement
+	whose accuracy depends on the grid (for checks; MERLSampler samples the data directly).
+	"""
+	merl = MERLBRDF(filename, channel)
 	ti, tr, ph = N.meshgrid(thetas_i, thetas_r, phis, indexing='ij')
-	f = (merl_lookup(data, ti, tr, ph, channel) + merl_lookup(data, ti, tr, -ph, channel))/2.
+	f = merl.evaluate(ti, tr, ph)
+	if exact_weights:
+		f = N.maximum(f, 1e-6*N.max(f, axis=(1, 2), keepdims=True) + 1e-300)
+		kwargs['exact_brdf'] = merl
 	return cls(thetas_i, thetas_r, phis, f, **kwargs)
 
 BRDFTable.from_merl = classmethod(_from_merl)
+
+class MERLSampler(object):
+	"""
+	Sampling of a MERL measured BRDF directly from its data, with exact weights (a distribution for
+	optics_callables.Reflector, e.g. TabulatedBRDF(table=MERLSampler(...))).
+
+	The half vector h of the reflection is drawn from a piecewise-constant density on the MERL cells
+	themselves: u = sqrt(theta_h/(pi/2)) in 90*split bins (the data's theta_h bins, each split in
+	'split'), phi_h in 180*split bins over [0, pi] (mirrored), h uniform in solid angle within a cell.
+	For each incidence angle node (step theta_i_step), the probability of a cell is its solid angle
+	times f cos(theta_o) 4 (i.h), with f the measured value, averaged as (mean + maximum)/2 over 3 x 3
+	points reaching the cell's edges: the density follows the data at its own resolution, and cells
+	crossed by the horizon or by the edge of an unmeasured region keep a fair share (a value at the
+	centre alone would starve them, leaving rare, very large weights).
+	Between nodes, a node is picked with its interpolation weight and the density of the mixture is
+	used in the weight. Each ray's weight is w = f(i, o) cos(theta_o)/p(o), with f the measured value at
+	the sampled direction (MERLBRDF) and p(o) = p_h(h)/(4 (o.h)): unbiased; the cell density only sets
+	the spread of the weights. The DHR is the mean weight.
+
+	filename - a MERL .binary file (or data - read_merl's array). channel - 'red', 'green', 'blue' or
+	'mean'. Memory: 2 x (number of nodes) x 90 split x 180 split x 8 bytes (23 MB with the defaults);
+	built in about 9 s.
+	"""
+	wavelengths = None
+
+	def __init__(self, filename=None, channel='green', theta_i_step=N.radians(1.), split=1, data=None):
+		self.merl = MERLBRDF(filename, channel, data)
+		self.split = split
+		self.Nu, self.Np = 90*split, 180*split
+		self.thetas_i = N.linspace(0., N.pi/2. - 1e-6, int(round(N.pi/2./theta_i_step)) + 1)
+		self.du, self.dp = 1./self.Nu, N.pi/self.Np
+		# cells uniform in solid angle: cos(theta_h) between the bin edges
+		self.cos_edges = N.cos(N.pi/2.*(N.arange(self.Nu + 1)*self.du)**2)
+		self.dcos = self.cos_edges[:-1] - self.cos_edges[1:]
+		# each cell is evaluated at 3 x 3 points reaching its edges (in cos theta_h and phi_h), so that a
+		# cell crossed by the horizon or by the edge of a measured region keeps a fair share of the density
+		fr = N.array([.02, .5, .98])
+		cos_s = self.cos_edges[:-1,None] - fr[None,:]*self.dcos[:,None] # (Nu, 3)
+		ph_s = (N.arange(self.Np)[:,None] + fr[None,:])*self.dp # (Np, 3)
+		CS = N.broadcast_to(cos_s[:,None,:,None], (self.Nu, self.Np, 3, 3))
+		PS = N.broadcast_to(ph_s[None,:,None,:], (self.Nu, self.Np, 3, 3))
+		SS = N.sqrt(N.clip(1. - CS**2, 0., None))
+		h = N.array([SS*N.cos(PS), SS*N.sin(PS), CS])
+		omega = (self.dcos[:,None]*self.dp*N.ones(self.Np)[None,:]).ravel() # solid angle of a cell
+		dens = N.zeros((len(self.thetas_i), self.Nu*self.Np))
+		for k, ti in enumerate(self.thetas_i):
+			i = N.array([N.sin(ti), 0., N.cos(ti)])
+			c = N.tensordot(i, h, axes=1)
+			o = 2.*c*h - i[:,None,None,None,None]
+			ok = (c > 0.) & (o[2] > 0.)
+			f = N.where(ok, self.merl.evaluate(N.full(o[2].shape, ti), N.arccos(N.clip(o[2], -1., 1.)), N.arctan2(o[1], o[0])), 0.)
+			g = (f*N.clip(o[2], 0., None)*4.*N.clip(c, 0., None)).reshape(self.Nu*self.Np, 9)
+			mass = (.5*g.mean(axis=1) + .5*g.max(axis=1))*omega
+			mass = mass + 1e-6*mass.max() + 1e-300 # positive wherever the data may be
+			dens[k] = mass/mass.sum()
+		self.cdf = N.cumsum(dens, axis=1)
+		self.cdf[:,-1] = 1.
+		# density per solid angle of h over the full azimuth [0, 2 pi): probability/(cell solid angle)/2
+		self.pdf_h = dens/(N.repeat(self.dcos, self.Np)*self.dp)/2.
+
+	def _node_mixture(self, theta_i):
+		x = N.clip(theta_i, self.thetas_i[0], self.thetas_i[-1])
+		k = N.clip(N.searchsorted(self.thetas_i, x, side='right') - 1, 0, len(self.thetas_i) - 2)
+		s = (x - self.thetas_i[k])/(self.thetas_i[k+1] - self.thetas_i[k])
+		return k, s
+
+	def sample(self, hit, normals):
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		theta_i = N.arccos(cos_i)
+		nr = hit.n
+		k, s = self._node_mixture(theta_i)
+		node = k + (N.random.uniform(size=nr) < s)
+		cell = N.minimum(self._search(node, N.random.uniform(size=nr)), self.Nu*self.Np - 1)
+		iu, ip = cell//self.Np, cell % self.Np
+		cos_h = self.cos_edges[iu] - N.random.uniform(size=nr)*self.dcos[iu]
+		sin_h = N.sqrt(N.clip(1. - cos_h**2, 0., None))
+		ph = (ip + N.random.uniform(size=nr))*self.dp
+		ph = N.where(N.random.uniform(size=nr) < .5, ph, -ph)
+		h = N.array([sin_h*N.cos(ph), sin_h*N.sin(ph), cos_h])
+		i = N.array([N.sin(theta_i), N.zeros(nr), cos_i])
+		c = N.sum(i*h, axis=0)
+		o = 2.*c*h - i
+		ok = (c > 0.) & (o[2] > 0.)
+		# density of the mixture of the two nodes at the sampled cell, per solid angle of o
+		p_h = (1. - s)*self.pdf_h[k, cell] + s*self.pdf_h[k+1, cell]
+		p_o = N.where(ok, p_h/(4.*N.where(ok, c, 1.)), 0.)
+		theta_o = N.arccos(N.clip(o[2], -1., 1.))
+		f = self.merl.evaluate(theta_i, theta_o, N.arctan2(o[1], o[0]))
+		weight = N.where(ok & (p_o > 0.), f*N.clip(o[2], 0., None)/N.where(p_o > 0., p_o, 1.), 0.)
+		return rf.to_global(t, b, n, o), weight
+
+	def _search(self, node, x):
+		"""Cell index of each ray in its node's cumulative (vectorised over the nodes present)."""
+		out = N.empty(len(node), dtype=int)
+		for q in N.unique(node):
+			sel = node == q
+			out[sel] = N.searchsorted(self.cdf[q], x[sel])
+		return out

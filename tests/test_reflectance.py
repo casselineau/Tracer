@@ -10,7 +10,7 @@ from tracer import optics_callables as oc
 from tracer import spectral
 from tracer.reflectance import Angular, Spectral, SlopeError, SpecularDiffuse, Diffuse
 import os, tempfile
-from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable, fresnel_dielectric, read_merl, merl_lookup
+from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable, fresnel_dielectric, read_merl, merl_lookup, MERLBRDF, MERLSampler
 from ray_trace_utils.sampling import BDRF_distribution
 from tests.test_optics_callables import incoming, hit, StubMaterial
 from tests.test_polychromatic import poly
@@ -280,7 +280,7 @@ class TestBRDFTable(BRDFTestCase):
 
 	def test_polychromatic_proxies(self):
 		grid = N.linspace(400e-9, 1000e-9, 13)
-		for proxy in ('mean', 'incident', N.r_[0., 1., 1., 0.]):
+		for proxy in ('mean', 'incident', N.r_[0., 1., 1., 0.], (grid, N.linspace(1., 2., 13))):
 			tab = self.spectral_table(proxy=proxy)
 			with self.subTest(proxy=str(proxy)):
 				bund = poly(N.full(self.n, .55), grid=grid, shape=N.ones(13))[0]
@@ -290,6 +290,25 @@ class TestBRDFTable(BRDFTestCase):
 				incident = spectral.resample(bund.get_spectra(), bund.spectral_grid, out.spectral_grid)
 				for i, wl in enumerate(out.spectral_grid):
 					self.assert_mean(out.get_spectra()[i]/incident[i], tab.DHR(.55, wl))
+
+	def test_incident_cache(self):
+		"""Rays sharing a spectrum use one cached blended table: same samples as blending per ray."""
+		grid = N.linspace(400e-9, 1000e-9, 13)
+		shapes = (N.linspace(1., 3., 13), N.linspace(3., 1., 13))
+		outs = []
+		for cache in (16, 0): # 0: per-ray blending
+			tab = self.spectral_table(proxy='incident', incident_cache=cache)
+			N.random.seed(3)
+			bund = poly(N.full(2000, .55), grid=grid, shape=shapes[0])[0]
+			spectra = bund.get_spectra()
+			spectra[:,1000:] = spectra[:,1000:]*shapes[1][:,None]/shapes[0][:,None]
+			bund.set_spectra(spectra)
+			gm, sel = hit(bund)
+			outs.append(oc.Reflector(distribution=tab)(gm, bund, sel))
+			if cache:
+				self.assertEqual(len(tab._cache), 2)
+		N.testing.assert_allclose(outs[0].get_directions(), outs[1].get_directions(), atol=1e-9)
+		N.testing.assert_allclose(outs[0].get_spectra(), outs[1].get_spectra(), rtol=1e-8)
 
 	def test_from_columns(self):
 		tab = self.lambertian()
@@ -419,6 +438,70 @@ class TestMERL(BRDFTestCase):
 		self.assertEqual(merl_lookup(data, 0., 0., 0.), 0.)
 		tab = BRDFTable.from_merl(fn, N.linspace(0., 1.4, 4), N.linspace(0., N.pi/2., 10), N.linspace(0., N.pi, 7), channel='red')
 		self.assertAlmostEqual(tab.DHR(.7), N.pi*300./1500., delta=1e-3)
+
+	def lobe_file(self):
+		"""A MERL file depending on theta_h only: a peak in the first bins plus a constant part."""
+		uh = (N.arange(90) + .5)/90.
+		raw = 30. + 3e5*N.exp(-(uh/.08)**2)
+		raw = N.broadcast_to(raw[None,:,None,None], (3, 90, 90, 180)).copy()
+		fn = os.path.join(tempfile.mkdtemp(), 'lobe.binary')
+		with open(fn, 'wb') as fh:
+			N.array([90, 90, 180], dtype='<i4').tofile(fh)
+			raw.astype('<f8').tofile(fh)
+		return fn
+
+	def lobe_dhr(self, merl, theta_i):
+		"""DHR by quadrature over half vectors, with Gauss points inside each theta_h bin of the file."""
+		xs, ws = N.polynomial.legendre.leggauss(8)
+		u = (N.arange(90)[:,None] + (xs[None,:] + 1.)/2.).ravel()/90.
+		wu = N.tile(ws/2./90., 90)
+		ph, wph = N.polynomial.legendre.leggauss(400)
+		ph, wph = N.pi/2.*(ph + 1.), N.pi/2.*wph
+		th = N.pi/2.*u**2
+		T, P = N.meshgrid(th, ph, indexing='ij')
+		h = N.array([N.sin(T)*N.cos(P), N.sin(T)*N.sin(P), N.cos(T)])
+		i = N.array([N.sin(theta_i), 0., N.cos(theta_i)])
+		c = N.tensordot(i, h, axes=1)
+		o = 2.*c*h - i[:,None,None]
+		f = merl.evaluate(N.full(T.shape, theta_i), N.arccos(N.clip(o[2], -1., 1.)), N.arctan2(o[1], o[0]))
+		g = N.where((c > 0.) & (o[2] > 0.), f*o[2]*4.*c, 0.)
+		return N.sum(g*(wu*N.sin(th)*N.pi*u)[:,None]*wph[None,:])*2.
+
+	def test_exact_weights(self):
+		"""MERLSampler and tables with exact weights (any grid) give the DHR of the data itself."""
+		fn = self.lobe_file()
+		merl = MERLBRDF(fn)
+		dists = (MERLSampler(fn, theta_i_step=N.radians(5.)),
+			BRDFTable.from_merl(fn, N.radians(N.arange(0., 90., 15.)), N.radians(N.arange(0., 90.1, 10.)), N.radians(N.arange(0., 180.1, 30.)), exact_weights=True))
+		for theta_i in N.radians([0., 22.5, 60., 80.]):
+			ref = self.lobe_dhr(merl, theta_i)
+			for d in dists:
+				bund = incoming(N.full(100000, theta_i))[0]
+				gm, sel = hit(bund)
+				w = oc.TabulatedBRDF(table=d)(gm, bund, sel).get_energy()/bund.get_energy()
+				self.assert_mean(w, ref)
+
+	def test_sampler_follows_data(self):
+		"""The data's own cells as proposal: small weight spread at a node, even for the sharp lobe."""
+		fn = self.lobe_file()
+		bund = incoming(N.full(100000, N.radians(30.)))[0]
+		gm, sel = hit(bund)
+		w = oc.TabulatedBRDF(table=MERLSampler(fn))(gm, bund, sel).get_energy()/bund.get_energy()
+		self.assertLess(N.std(w)/N.mean(w), .05)
+
+	def test_sampler_horizon_cells(self):
+		"""
+		Constant BRDF 1/pi: DHR 1 at grazing incidence, with no large weights. Cells crossed by the horizon
+		must keep their share of the density (evaluated at their centre only, they were starved: weights
+		up to 26 times the mean and a bias of -2e-4).
+		"""
+		smp = MERLSampler(data=N.full((3, 90, 90, 180), 1500./N.pi), channel='red', theta_i_step=N.radians(5.))
+		for theta_i in N.radians([10., 80.]):
+			bund = incoming(N.full(200000, theta_i))[0]
+			gm, sel = hit(bund)
+			w = oc.TabulatedBRDF(table=smp)(gm, bund, sel).get_energy()/bund.get_energy()
+			self.assert_mean(w, 1.)
+			self.assertLess(w.max(), 5.)
 
 class TestBDRFDistribution(BRDFTestCase):
 	def test_lambertian(self):
