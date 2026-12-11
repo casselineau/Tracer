@@ -14,7 +14,6 @@ from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTa
 from ray_trace_utils.sampling import BDRF_distribution
 from tests.test_optics_callables import incoming, hit, StubMaterial
 from tests.test_polychromatic import poly
-from tracer.sources import make_polychromatic
 
 class LinearDispersion(object):
 	"""Material with a refractive index varying linearly with wavelength, absorbing beyond 700 nm."""
@@ -279,81 +278,23 @@ class TestBRDFTable(BRDFTestCase):
 					if interp == 'exact':
 						N.testing.assert_allclose(out.get_energy(), tab.DHR(.55, wl))
 
-	def test_polychromatic_proxies(self):
+	def test_polychromatic_mean(self):
+		"""Polychromatic rays, sampled from the spectral mean of the table: unbiased at every wavelength."""
 		grid = N.linspace(400e-9, 1000e-9, 13)
-		for proxy in ('mean', 'incident', N.r_[0., 1., 1., 0.], (grid, N.linspace(1., 2., 13))):
-			tab = self.spectral_table(proxy=proxy)
-			with self.subTest(proxy=str(proxy)):
-				bund = poly(N.full(self.n, .55), grid=grid, shape=N.ones(13))[0]
-				gm, sel = hit(bund)
-				out = oc.Reflector(distribution=tab)(gm, bund, sel)
-				N.testing.assert_allclose(out.get_energy(), spectral.integrate(out.get_spectra(), out.spectral_grid))
-				incident = spectral.resample(bund.get_spectra(), bund.spectral_grid, out.spectral_grid)
-				for i, wl in enumerate(out.spectral_grid):
-					self.assert_mean(out.get_spectra()[i]/incident[i], tab.DHR(.55, wl))
-
-	def test_incident_cache(self):
-		"""Rays sharing a spectrum use one cached blended table; with more distinct spectra than the cache,
-		each ray samples one table wavelength (mixture): the same proxy, so with 'newton' every ray reflects
-		the DHR of its blend either way."""
-		grid = N.linspace(400e-9, 1000e-9, 13)
-		shapes = (N.linspace(1., 3., 13), N.linspace(3., 1., 13))
-		outs = []
-		for cache in (16, 0): # 0: one table wavelength sampled per ray
-			tab = self.spectral_table(proxy='incident', incident_cache=cache, theta_sampling='newton')
-			N.random.seed(3)
-			bund = poly(N.full(2000, .55), grid=grid, shape=shapes[0])[0]
-			spectra = bund.get_spectra()
-			spectra[:,1000:] = spectra[:,1000:]*shapes[1][:,None]/shapes[0][:,None]
-			bund.set_spectra(spectra)
-			bund.set_energy(spectral.integrate(spectra, grid))
-			gm, sel = hit(bund)
-			outs.append(oc.Reflector(distribution=tab)(gm, bund, sel))
-			if cache:
-				self.assertEqual(len(tab._cache), 2)
-		N.testing.assert_allclose(outs[0].get_energy(), outs[1].get_energy(), rtol=1e-7)
-
-	def test_source_mixture(self):
-		"""Source-mean mixture: unbiased; with eps = 0, rays carrying their source's spectrum are sampled
-		as with proxy=(wavelengths, spectrum)."""
-		grid = N.linspace(400e-9, 1000e-9, 13)
-		shape = N.exp(-.5*((grid - 500e-9)/60e-9)**2) + .05
-		ref = self.spectral_table(proxy='incident', theta_sampling='newton')
-		N.random.seed(4)
-		bund = poly(N.full(4000, .55), grid=grid, shape=shape)[0]
+		tab = self.spectral_table(proxy='mean')
+		bund = poly(N.full(self.n, .55), grid=grid, shape=N.ones(13))[0]
 		gm, sel = hit(bund)
-		expected = oc.Reflector(distribution=ref)(gm, bund, sel).get_energy() # DHR of the blend, every ray
-		for proxy in ({'sources': {7: (grid, shape)}}, {'sources': {7: (grid, shape)}, 'eps': 0.}):
-			with self.subTest(proxy=proxy):
-				tab = self.spectral_table(proxy=proxy, theta_sampling='newton')
-				N.random.seed(5)
-				bund = poly(N.full(self.n, .55), grid=grid, shape=shape)[0]
-				make_polychromatic(bund, grid, shape, source_id=7)
-				gm, sel = hit(bund)
-				out = oc.Reflector(distribution=tab)(gm, bund, sel)
-				self.assert_mean(out.get_energy(), expected[0])
-				if proxy.get('eps') == 0.:
-					self.assertLess(out.get_energy().std()/out.get_energy().mean(), 1e-3)
+		out = oc.Reflector(distribution=tab)(gm, bund, sel)
+		N.testing.assert_allclose(out.get_energy(), spectral.integrate(out.get_spectra(), out.spectral_grid))
+		incident = spectral.resample(bund.get_spectra(), bund.spectral_grid, out.spectral_grid)
+		for i, wl in enumerate(out.spectral_grid):
+			self.assert_mean(out.get_spectra()[i]/incident[i], tab.DHR(.55, wl))
 
-	def test_incident_energy_exact(self):
-		"""'incident': every ray reflects the DHR of its blend whatever the direction drawn (exact with
-		'newton'); 'mean' does not when the lobe changes with wavelength."""
-		ti, tr, ph = N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31)
-		TI, TR, PH = N.meshgrid(ti, tr, ph, indexing='ij')
-		f = N.stack([CookTorranceBRDF(m=.4 + 2.5j, alpha=a).evaluate(TI, TR, PH) for a in (.4, .2, .1, .05)], axis=-1)
-		grid = N.linspace(400e-9, 1000e-9, 13)
-		shape = N.exp(-.5*((grid - 500e-9)/60e-9)**2)
-		for proxy in ('incident', 'mean'):
-			with self.subTest(proxy=proxy):
-				tab = BRDFTable(ti, tr, ph, f, N.linspace(400e-9, 1000e-9, 4), proxy=proxy, theta_sampling='newton')
-				N.random.seed(2)
-				bund = poly(N.full(4000, .55), grid=grid, shape=shape)[0]
-				gm, sel = hit(bund)
-				ratio = oc.Reflector(distribution=tab)(gm, bund, sel).get_energy()/bund.get_energy()
-				if proxy == 'incident':
-					N.testing.assert_allclose(ratio, ratio[0], rtol=1e-6)
-				else:
-					self.assertGreater(ratio.std()/ratio.mean(), .05)
+	def test_only_mean_proxy(self):
+		for proxy in ('incident', N.r_[0., 1., 1., 0.]):
+			with self.subTest(proxy=str(proxy)):
+				with self.assertRaises(ValueError):
+					self.spectral_table(proxy=proxy)
 
 	def test_from_columns(self):
 		tab = self.lambertian()

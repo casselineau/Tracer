@@ -152,7 +152,6 @@ def spectral_benchmark(results):
 	rows = []
 	r = N.radians
 	ti, tr, ph = r(N.arange(0., 85.1, 5.)), r(N.arange(0., 90.1, 2.)), r(N.arange(0., 180.1, 4.))
-	one_hot = (wl_table == wl_table[3]).astype(float)
 	cases = {
 		'Cook-Torrance, gold (shape ~ independent of λ)': CookTorranceBRDF(material=Gold(), alpha=.3, R_lam=.02),
 		'mixed lobes (shape depends on λ)': mixed_lobe_model(wl_table),
@@ -165,8 +164,7 @@ def spectral_benchmark(results):
 		make_polychromatic(bund, grid, shape)
 		incident = bund.get_spectra()[:,0]
 		ref_energy = spectral.integrate((ref*incident)[:,None], grid)[0]
-		methods = [('table proxy=mean', dict(proxy='mean')), ('table proxy=incident', dict(proxy='incident')),
-			('table proxy=one λ (700 nm)', dict(proxy=one_hot)), ('table proxy=mean, nodes/linear', dict(proxy='mean', interpolation='nodes', theta_sampling='linear'))]
+		methods = [('table proxy=mean', dict(proxy='mean')), ('table proxy=mean, nodes/linear', dict(proxy='mean', interpolation='nodes', theta_sampling='linear'))]
 		for mname, kw in methods:
 			tab = BRDFTable(ti, tr, ph, N.moveaxis(base.f, 1, 3), wl_table, **kw)
 			N.random.seed(2)

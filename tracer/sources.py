@@ -813,7 +813,7 @@ def spectral_band_axisymmetrical_thermal_emission_source(positions, normals, are
 	return rayb
 
 
-def make_polychromatic(bundle, grid, spectra, source_id=None):
+def make_polychromatic(bundle, grid, spectra):
 	"""
 	Make a ray bundle polychromatic (see tracer.spectral): set its wavelength grid and the
 	spectrum of each ray, and set the ray energies to the integrals of the spectra.
@@ -824,10 +824,6 @@ def make_polychromatic(bundle, grid, spectra, source_id=None):
 	spectra - spectral power at the grid nodes: 1D (one spectrum, the same shape for every ray,
 		scaled so that each ray keeps its current energy) or 2D (len(grid), n_rays), one
 		spectrum per ray, energy then set to its integral.
-
-	source_id - optional identifier (int) of the source of the rays, one for all or one per ray: the
-		ray property source_id, kept by the rays' descendants (used by brdf.BRDFTable's source
-		mixture proxy).
 
 	Returns the bundle.
 	"""
@@ -844,10 +840,4 @@ def make_polychromatic(bundle, grid, spectra, source_id=None):
 	bundle.spectral_grid = grid
 	bundle.set_spectra(spectra)
 	bundle.set_energy(spectral.integrate(spectra, grid))
-	if source_id is not None:
-		ids = N.array(N.broadcast_to(N.asarray(source_id, dtype=int), (n,)))
-		if bundle.has_property('source_id'):
-			bundle.set_source_id(ids)
-		else:
-			bundle._create_property('source_id', ids)
 	return bundle
