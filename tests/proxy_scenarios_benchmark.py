@@ -242,7 +242,7 @@ def wall_points(name, n, offset=1e-6):
 
 # Tree analysis ------------------------------------------------------------------------------------
 
-def analyse(levels, n, grid, bands, groups, mono, min_energy, open_top):
+def analyse(levels, n, grid, bands, groups, mono, min_energy, open_top, walls_fn=None, escape_fn=None):
 	"""
 	Per source ray: energy absorbed per wall group (total and per band), escaped (open box), dropped;
 	after k bounces: largest energy / emitted energy, and the mean normalised spectrum of the rays.
@@ -274,7 +274,7 @@ def analyse(levels, n, grid, bands, groups, mono, min_energy, open_top):
 		par = child.get_parents()
 		rk = root[par]
 		ep, ec = parent.get_energy()[par], child.get_energy()
-		walls = wall_of(child.get_vertices())
+		walls = (walls_fn or wall_of)(child.get_vertices())
 		bp, bc = band_amounts(parent, par), band_amounts(child)
 		for g, members in groups.items():
 			m = N.isin(walls, members)
@@ -291,7 +291,7 @@ def analyse(levels, n, grid, bands, groups, mono, min_energy, open_top):
 		if k + 1 < len(levels):
 			has_child[levels[k+1].get_parents()] = True
 		leaf = ~has_child
-		esc = leaf & (ec >= min_energy) & open_top & (child.get_directions()[2] > 0.)
+		esc = leaf & (ec >= min_energy) & (escape_fn(child) if escape_fn else open_top & (child.get_directions()[2] > 0.))
 		N.add.at(out['escaped'], rk[esc], ec[esc])
 		bcl = band_amounts(child)
 		for b in bands:
@@ -304,15 +304,18 @@ def analyse(levels, n, grid, bands, groups, mono, min_energy, open_top):
 			del out['escaped %s' % b]
 	return out, after_k, spectra_k, dropped/float(e0.sum())
 
-def run_case(assembly, bund, n, grid, bands, groups, mono, open_top, min_energy=1e-4, reps=300):
+def run_case(assembly, bund, n, grid, bands, groups, mono, open_top, min_energy=1e-4, reps=300, walls_fn=None, escape_fn=None, raw=False):
+	"""raw: return the per-source-ray tallies (out) and the CPU time per source ray instead of statistics."""
 	engine = TracerEngine(assembly)
 	t0 = time.perf_counter()
 	engine.ray_tracer(bund, reps=reps, min_energy=min_energy, tree=True)
 	dt = time.perf_counter() - t0
 	levels = [engine.tree[k] for k in range(engine.tree.num_bunds())]
-	out, after_k, spectra_k, dropped = analyse(levels, n, grid, bands, groups, mono, min_energy, open_top)
+	out, after_k, spectra_k, dropped = analyse(levels, n, grid, bands, groups, mono, min_energy, open_top, walls_fn, escape_fn)
 	us = 1e6*dt/n
 	e_in = float(levels[0].get_energy().sum())
+	if raw:
+		return dict(out=out, us=us, e_in=e_in, max_ratio=max(a['max'] for a in after_k), dropped=dropped)
 	metrics = {q: PB.stats(y, us) for q, y in out.items()}
 	for q, y in out.items():
 		metrics[q]['fraction'] = float(y.sum()/e_in)

@@ -282,7 +282,13 @@ class BRDFTable(object):
 			info.b (n, L: share of the ray's energy per table wavelength), info.a_s (n, L: its
 			source's blend weights), info.a_m (L: the mean's), info.rho (n, L: DHR per table
 			wavelength at its incidence), info.bounces and info.energy_ratio (from the ray properties
-			bounces and source_energy if a study declares them, else None). One of the two
+			bounces and source_energy if a study declares them, else None).
+		{'blend': f}: blend weights from a function of the rays (studies): f(info) returns (keys (n,), W
+			(m, L)), ray i using the blend of the table's wavelengths with weights W[keys[i]]; info.hit,
+			info.table, info.a_m (the spectral mean's weights), info.rho_bar (L: DHR per table
+			wavelength averaged over the incidence angles), info.theta_i (n), info.rho_nodes (DHR at
+			the theta_i nodes, (Ni, L)). Each distinct row is blended once and kept
+			(up to incident_cache rows; beyond, one table wavelength is sampled per ray). One of the two
 			blends is drawn per ray and the weights use the density of the mixture;
 		array (len(wavelengths),): weights of the table's wavelengths, e.g. one-hot for a single
 			wavelength (biased where the proxy is 0 and the BRDF is not).
@@ -412,6 +418,14 @@ class BRDFTable(object):
 	def _init_source_mixture(self, proxy):
 		"""Cached blends of the table with each source spectrum and with the spectral mean (last)."""
 		self.mix_eps = proxy.get('eps', .1)
+		self._blend_fn = proxy.get('blend')
+		self._blend_keys, self._blend_tab = {}, None
+		Ni, L, Nt = len(self.thetas_i), len(self.wavelengths), len(self.thetas_r)
+		C = self.tables['C'][:, Nt - 1].reshape(Ni, L)
+		wt = 2.*N.cos(self.thetas_i)*N.sin(self.thetas_i)
+		# DHR per table wavelength averaged over the incidence angles (cosine weighted)
+		self.rho_nodes = C # DHR (theta_i nodes, table wavelengths)
+		self.rho_bar = N.trapz(C*wt[:,None], self.thetas_i, axis=0)/N.trapz(wt, self.thetas_i) if Ni > 1 else C[0]
 		rows, self._source_index = [], {}
 		for sid, (sw, ss) in proxy.get('sources', {}).items():
 			w = self._energy_projection(N.asarray(sw, dtype=float)).T.dot(N.asarray(ss, dtype=float))
@@ -424,6 +438,29 @@ class BRDFTable(object):
 		rows.append(m/m.sum())
 		self._mix_weights = N.array(rows) # (sources + 1, L)
 		self.mix_tables = self._tables(N.einsum('jl,iltp->ijtp', self._mix_weights, self.f))
+
+	def _blend_tables(self, W):
+		"""Positions of the rows of W (blend weights) in a growing stack of blended tables, each built once."""
+		pos, new = N.empty(len(W), dtype=int), []
+		for r, w in enumerate(W):
+			key = w.tobytes()
+			if key not in self._blend_keys:
+				self._blend_keys[key] = len(self._blend_keys)
+				new.append(w)
+			pos[r] = self._blend_keys[key]
+		if new:
+			add = self._tables(N.einsum('jl,iltp->ijtp', N.array(new), self.f))
+			if self._blend_tab is None:
+				self._blend_tab = add
+			else:
+				Ni, old = len(self.thetas_i), self._blend_tab
+				merged = {'L': old['L'] + add['L']}
+				for name in ('f', 'F', 'A', 'C', 'm', 'Q'):
+					a, b = old[name], add[name]
+					merged[name] = N.concatenate((a.reshape((Ni, old['L']) + a.shape[1:]), b.reshape((Ni, add['L']) + b.shape[1:])),
+						axis=1).reshape((-1,) + a.shape[1:])
+				self._blend_tab = merged
+		return pos
 
 	def _energy_projection(self, grid):
 		"""
@@ -550,7 +587,25 @@ class BRDFTable(object):
 		poly = hit.polychromatic and spectral_table
 		ki, ci = self._axis_mixture(theta_i, self.thetas_i, exact)
 		select = False
-		if poly and isinstance(self.proxy, dict):
+		if poly and isinstance(self.proxy, dict) and self._blend_fn is not None:
+			# blend weights from a function of the rays: one row per key, rays index the rows
+			info = SimpleNamespace(hit=hit, table=self, a_m=self._mix_weights[-1], rho_bar=self.rho_bar,
+				theta_i=theta_i, rho_nodes=self.rho_nodes)
+			keys, W = self._blend_fn(info)
+			keys = N.asarray(keys, dtype=int)
+			W = N.atleast_2d(N.asarray(W, dtype=float))
+			W = W + 1e-9*N.max(W, axis=1, keepdims=True) + 1e-300
+			W = W/N.sum(W, axis=1, keepdims=True)
+			n_new = sum(w.tobytes() not in self._blend_keys for w in W)
+			if len(self._blend_keys) + n_new <= self.incident_cache:
+				pos = self._blend_tables(W)
+				tab = self._blend_tab
+				kl, cl = pos[keys][:,None], N.ones((nr, 1))
+			else: # too many distinct blends: one table wavelength sampled per ray
+				tab = self.tables
+				kl, cl = N.tile(N.arange(tab['L']), (nr, 1)), W[keys]
+				select = True
+		elif poly and isinstance(self.proxy, dict):
 			# each ray: (1 - eps) x the blend of its own source + eps x the spectral mean
 			tab = self.mix_tables
 			J = tab['L']
