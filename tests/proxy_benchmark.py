@@ -114,7 +114,23 @@ def band_energy(spec, grid):
 def stats(y, us):
 	m = float(N.mean(y))
 	v = float(N.var(y)/m**2) if m > 0. else None
-	return dict(mean=m, se=float(N.std(y)/N.sqrt(len(y))), v=v, t1=(v*us*1e-6/1e-4 if v is not None else None))
+	# reliability of the error estimate used as a stopping criterion: relative uncertainty of the
+	# variance estimate, sqrt((m4/m2^2 - 1)/n) (large for heavy-tailed weights)
+	d = y - m
+	m2 = float(N.mean(d**2))
+	v_unc = float(N.sqrt(max(N.mean(d**4)/m2**2 - 1., 0.)/len(y))) if m2 > 0. else None
+	return dict(mean=m, se=float(N.std(y)/N.sqrt(len(y))), v=v, t1=(v*us*1e-6/1e-4 if v is not None else None), v_unc=v_unc)
+
+def running(y, us, checkpoints=40):
+	"""Convergence as monitored during a run: at each checkpoint, CPU time (s), running mean and its
+	estimated relative standard error."""
+	n = len(y)
+	ks = N.unique(N.geomspace(100, n, checkpoints).astype(int))
+	c1, c2 = N.cumsum(y), N.cumsum(y**2)
+	m = c1[ks-1]/ks
+	sd = N.sqrt(N.maximum(c2[ks-1]/ks - m**2, 0.))
+	rel = N.where(m > 0., sd/N.sqrt(ks)/N.where(m > 0., m, 1.), N.nan)
+	return dict(t=(ks*us*1e-6).tolist(), mean=m.tolist(), rel_se=rel.tolist())
 
 # One reflection ---------------------------------------------------------------------------------
 
