@@ -362,8 +362,6 @@ def outgoing(hit, factor, **props):
 	"""
 	factor = N.asarray(factor, dtype=float)
 	rays, selector = hit.rays, hit.selector
-	if rays.has_property('bounces') and 'bounces' not in props:
-		props['bounces'] = rays.get_bounces(selector) + 1 # reflections counted (see sources.make_polychromatic)
 	if hit.polychromatic and (factor.ndim == 2 or hit.refined):
 		spectra = hit.spectra*(factor if factor.ndim == 2 else N.broadcast_to(factor, (hit.n,)))
 		return rays.inherit(selector, energy=spectral.integrate(spectra, hit.grid), spectra=spectra,

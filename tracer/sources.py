@@ -827,8 +827,7 @@ def make_polychromatic(bundle, grid, spectra, source_id=None):
 
 	source_id - optional identifier (int) of the source of the rays, one for all or one per ray: the
 		ray property source_id, kept by the rays' descendants (used by brdf.BRDFTable's source
-		mixture proxy), with the properties bounces (0, incremented at each reflection) and
-		source_energy (the energy of the ray as emitted).
+		mixture proxy).
 
 	Returns the bundle.
 	"""
@@ -847,9 +846,8 @@ def make_polychromatic(bundle, grid, spectra, source_id=None):
 	bundle.set_energy(spectral.integrate(spectra, grid))
 	if source_id is not None:
 		ids = N.array(N.broadcast_to(N.asarray(source_id, dtype=int), (n,)))
-		for name, val in (('source_id', ids), ('bounces', N.zeros(n, dtype=int)), ('source_energy', bundle.get_energy().copy())):
-			if bundle.has_property(name):
-				bundle.__dict__['set_' + name](val)
-			else:
-				bundle._create_property(name, val)
+		if bundle.has_property('source_id'):
+			bundle.set_source_id(ids)
+		else:
+			bundle._create_property('source_id', ids)
 	return bundle

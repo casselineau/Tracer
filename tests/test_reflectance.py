@@ -323,7 +323,7 @@ class TestBRDFTable(BRDFTestCase):
 		bund = poly(N.full(4000, .55), grid=grid, shape=shape)[0]
 		gm, sel = hit(bund)
 		expected = oc.Reflector(distribution=ref)(gm, bund, sel).get_energy() # DHR of the blend, every ray
-		for proxy in ({'sources': {7: (grid, shape)}}, {'sources': {7: (grid, shape)}, 'eps': 0., 'eps_min': 0.}):
+		for proxy in ({'sources': {7: (grid, shape)}}, {'sources': {7: (grid, shape)}, 'eps': 0.}):
 			with self.subTest(proxy=proxy):
 				tab = self.spectral_table(proxy=proxy, theta_sampling='newton')
 				N.random.seed(5)

@@ -6,9 +6,11 @@ Every option samples a polychromatic ray's direction from a blend of the table's
 f_a = sum_l a_l f_l, and gives each wavelength the weight rho_a f_l/f_a (rho_a: DHR of the blend).
 The options differ only in the blend weights a_l: 'mean' (the table's wavelengths equally, trapezoidal
 weights), 'incident' (the ray's own spectrum), 'source' (proxy=(wavelengths, spectrum): a fixed
-spectrum); 'incident + mean 0.2' (80% the ray's spectrum, 20% the mean); 'source-mean fit' and
-'source-mean 0.2' (each ray: its source's blend mixed with the mean, eps fitted to its current
-spectrum or fixed; rays carry the id of their source). 'one wavelength per ray' is the alternative without a proxy: each ray carries a single
+spectrum); 'source-mean <eps>' (each ray: its source's blend mixed with the mean, eps fixed or
+set by a rule of EPS_RULES; rays carry the id of their source, and here their bounce count and
+emitted energy). Part 'eps' compares the rules; a scan of fixed eps runs one (case, eps) per process
+(see the study write-up): eps = 0.1 converged best overall. The study also tried 'incident' mixed with
+20% of the mean (incident_defensive, removed after commit 966605b: no gain). 'one wavelength per ray' is the alternative without a proxy: each ray carries a single
 wavelength drawn from its emission spectrum (weight: the DHR at that wavelength).
 
 Part 'solar': a solar cavity receiver. 1 m cube lined with a spectrally selective absorber (absorbs the
@@ -54,7 +56,7 @@ from tests import proxy_benchmark as PB
 
 r = N.radians
 N_RAYS = 40000
-STRATEGIES = ('mean', 'incident', 'incident + mean 0.2', 'source', 'source-mean fit', 'source-mean 0.2', 'one wavelength per ray')
+STRATEGIES = ('mean', 'incident', 'source', 'source-mean 0.1', 'one wavelength per ray')
 H, C, KB = 6.626e-34, 2.998e8, 1.381e-23
 
 def planck(wl, T):
@@ -117,7 +119,8 @@ def _argmin_eps(cost):
 	return rule
 
 EPS_RULES = {
-	'fit': 'fit',
+	# eps closest to the ray's current spectrum: b ~ (1 - eps) a_s + eps a_m (least squares)
+	'fit': lambda i: N.sum((i.b - i.a_s)*(i.a_m[None,:] - i.a_s), axis=1)/N.maximum(N.sum((i.a_m[None,:] - i.a_s)**2, axis=1), 1e-300),
 	# more mean as the ray is reflected again: 0.1 on the first reflection, +0.15 per reflection
 	'bounces': lambda i: N.clip(.1 + .15*i.bounces, 0., 1.),
 	# total variation distance between the ray's spectrum and its source's
@@ -138,11 +141,10 @@ def build_table(material, strategy, source_spectrum, grid, sources=None):
 		kw = dict(proxy=(grid, source_spectrum))
 	elif strategy.startswith('source-mean'):
 		rule = strategy[len('source-mean '):]
-		eps = EPS_RULES[rule] if rule in EPS_RULES else float(rule) # a number: fixed eps, no floor
-		kw = dict(proxy={'sources': {k: (grid, v) for k, v in sources.items()}, 'eps': eps,
-			'eps_min': 0. if isinstance(eps, float) else .05})
-	elif strategy.startswith('incident + mean'):
-		kw = dict(proxy='incident', incident_defensive=float(strategy.split()[-1]))
+		eps = EPS_RULES[rule] if rule in EPS_RULES else float(rule)
+		if callable(eps):
+			eps = (lambda f: lambda i: N.maximum(f(i), .05))(eps) # adaptive rules: at least 0.05
+		kw = dict(proxy={'sources': {k: (grid, v) for k, v in sources.items()}, 'eps': eps})
 	elif strategy == 'incident':
 		kw = dict(proxy='incident')
 	else:
@@ -210,7 +212,19 @@ def make_rays(v, d, spectra, grid, strategy, source_id=None):
 		energy = spectral.integrate(spectra, grid)
 		wl, factor = one_wavelength(spectra, grid)
 		return RayBundle(vertices=v, directions=d, energy=energy*factor, wavelengths=wl)
-	return make_polychromatic(RayBundle(vertices=v, directions=d, energy=N.ones(v.shape[1])), grid, spectra, source_id=source_id)
+	bund = make_polychromatic(RayBundle(vertices=v, directions=d, energy=N.ones(v.shape[1])), grid, spectra, source_id=source_id)
+	if source_id is not None: # properties used by the adaptive eps rules (see CountingBRDF)
+		bund._create_property('bounces', N.zeros(bund.get_num_rays(), dtype=int))
+		bund._create_property('source_energy', bund.get_energy().copy())
+	return bund
+
+class CountingBRDF(oc.TabulatedBRDF):
+	"""TabulatedBRDF counting the reflections of rays that carry the property bounces."""
+	def __call__(self, geometry, rays, selector):
+		out = oc.TabulatedBRDF.__call__(self, geometry, rays, selector)
+		if rays.has_property('bounces'):
+			out.set_bounces(rays.get_bounces(selector) + 1)
+		return out
 
 def cosine_directions(n, normal):
 	u1, u2 = N.random.uniform(size=(2, n))
@@ -319,7 +333,7 @@ def run_solar(n=N_RAYS, half_angle=r(30.), aperture=.3):
 	for s in STRATEGIES:
 		N.random.seed(11)
 		tab = build_table(mat, s, sun, SOLAR_GRID, sources={0: sun})
-		assembly = box({w: oc.TabulatedBRDF(table=tab) for w in WALLS}, aperture=aperture)
+		assembly = box({w: CountingBRDF(table=tab) for w in WALLS}, aperture=aperture)
 		v = N.vstack((N.random.uniform(-aperture/2., aperture/2., (2, n)), N.full(n, 1. + 1e-4)))
 		ct = N.random.uniform(N.cos(half_angle), 1., n)
 		ph = N.random.uniform(0., 2.*N.pi, n)
@@ -366,7 +380,7 @@ def run_enclosure(n=N_RAYS, groups=None, bands=IR_BANDS, strategies=STRATEGIES):
 		N.random.seed(13)
 		ids = {w: i for i, w in enumerate(TEMPERATURES)}
 		tabs = {k: build_table(m, s, total_spec, IR_GRID, sources={ids[w]: wall_spec[w] for w in TEMPERATURES}) for k, m in mats.items()}
-		optics = {w: oc.TabulatedBRDF(table=tabs[MATERIAL[w]]) for w in WALLS}
+		optics = {w: CountingBRDF(table=tabs[MATERIAL[w]]) for w in WALLS}
 		vs, ds, sps = [], [], []
 		for w, T in TEMPERATURES.items():
 			m = counts[w]
@@ -392,7 +406,7 @@ def run_enclosure(n=N_RAYS, groups=None, bands=IR_BANDS, strategies=STRATEGIES):
 SPECTRAL_EDGES = N.geomspace(1e-6, 40e-6, 21)
 SPECTRAL_STRATEGIES = STRATEGIES
 
-EPS_STRATEGIES = tuple('source-mean ' + k for k in ('0.2',) + tuple(EPS_RULES))
+EPS_STRATEGIES = tuple('source-mean ' + k for k in ('0.1',) + tuple(EPS_RULES))
 
 def run_eps(n=N_RAYS):
 	"""The rules for eps, in the three cases."""
@@ -475,7 +489,7 @@ def run_theory(n=100000):
 					bund = PB.incoming(N.full(n, r(t)))[0]
 					make_polychromatic(bund, PB.GRID, sp)
 					gm, sel = PB.hit(bund)
-					o = oc.TabulatedBRDF(table=tab)(gm, bund, sel)
+					o = CountingBRDF(table=tab)(gm, bund, sel)
 					ratio = o.get_energy()/bund.get_energy()
 					row['proxies'][p] = dict(mean_pred=mean, v_pred=v, mean_meas=float(ratio.mean()),
 						se_meas=float(ratio.std()/N.sqrt(n)), v_meas=float(ratio.var()/ratio.mean()**2))

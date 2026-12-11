@@ -273,21 +273,19 @@ class BRDFTable(object):
 		(wavelengths, spectrum): a fixed source spectrum (e.g. that of the only source), blended
 			like 'incident' for rays carrying that spectrum, at the cost of 'mean' (rays with other
 			spectra, e.g. after coloured reflections, are not bounded);
-		{'sources': {id: (wavelengths, spectrum)}, 'eps': 'fit', a number or a function, 'eps_min': 0.05}: each
-			ray (its source given by the ray property source_id, see sources.make_polychromatic) is
-			sampled from (1 - eps) x the blend with its source's spectrum + eps x the spectral mean,
-			both cached; 'fit': eps closest to the ray's current spectrum (least squares on the blend
-			weights), at least eps_min; a function: eps(info) per ray from info.b (n, L: share of the
-			ray's energy per table wavelength), info.a_s (n, L: its source's blend weights), info.a_m
-			(L: the mean's), info.rho (n, L: DHR per table wavelength at its incidence), info.bounces
-			and info.energy_ratio (energy / emitted energy; None without source_id); rays without a
-			known source use the mean. One of the two
+		{'sources': {id: (wavelengths, spectrum)}, 'eps': 0.1}: source-mean mixture. Each ray (its
+			source given by the ray property source_id, see sources.make_polychromatic) is sampled
+			from (1 - eps) x the blend with its source's spectrum + eps x the spectral mean, both
+			cached, one of the two drawn per ray (weights from the density of the mixture); rays
+			without a known source use the mean. eps: a number (0.1 converged best overall in
+			tests/proxy_scenarios_benchmark.py, 0.05-0.2 alike), or a function eps(info) per ray of
+			info.b (n, L: share of the ray's energy per table wavelength), info.a_s (n, L: its
+			source's blend weights), info.a_m (L: the mean's), info.rho (n, L: DHR per table
+			wavelength at its incidence), info.bounces and info.energy_ratio (from the ray properties
+			bounces and source_energy if a study declares them, else None). One of the two
 			blends is drawn per ray and the weights use the density of the mixture;
 		array (len(wavelengths),): weights of the table's wavelengths, e.g. one-hot for a single
 			wavelength (biased where the proxy is 0 and the BRDF is not).
-	incident_defensive - 'incident' only: fraction eps of the spectral mean mixed into each ray's blend,
-		a = (1 - eps) b + eps a_mean, so that wavelengths carrying little of the ray's energy keep a
-		share of the samples (spectrally resolved results); 0: pure 'incident'.
 	exact_brdf - None (the table is the BRDF), or the exact BRDF to trace, the table then serving only
 		as the sampling density: each ray's weight is w = f_exact cos sin / p_table. Either an object
 		with evaluate(theta_i, theta_r, phi[, wavelength]) (e.g. CookTorranceBRDF, another BRDFTable)
@@ -299,7 +297,7 @@ class BRDFTable(object):
 		resolution then sets only the spread of the weights ('newton' brings nothing here).
 	"""
 	def __init__(self, thetas_i, thetas_r, phis, brdf, wavelengths=None, interpolation='exact',
-		theta_sampling='linear', proxy='mean', exact_brdf=None, incident_cache=16, incident_defensive=0.):
+		theta_sampling='linear', proxy='mean', exact_brdf=None, incident_cache=16):
 		ti, tr, ph = [N.asarray(a, dtype=float) for a in (thetas_i, thetas_r, phis)]
 		f = N.asarray(brdf, dtype=float)
 		if f.ndim == 3:
@@ -337,7 +335,6 @@ class BRDFTable(object):
 		self._exact, self._exact_spectral = (None, False) if exact_brdf is None else _brdf_function(exact_brdf)
 		self.proxy = proxy
 		self.incident_cache = incident_cache
-		self.incident_defensive = incident_defensive
 		self._cache = {}
 		if self.wavelengths is not None and isinstance(proxy, dict):
 			self._init_source_mixture(proxy)
@@ -414,8 +411,7 @@ class BRDFTable(object):
 
 	def _init_source_mixture(self, proxy):
 		"""Cached blends of the table with each source spectrum and with the spectral mean (last)."""
-		self.mix_eps = proxy.get('eps', 'fit')
-		self.mix_eps_min = float(proxy.get('eps_min', .05))
+		self.mix_eps = proxy.get('eps', .1)
 		rows, self._source_index = [], {}
 		for sid, (sw, ss) in proxy.get('sources', {}).items():
 			w = self._energy_projection(N.asarray(sw, dtype=float)).T.dot(N.asarray(ss, dtype=float))
@@ -518,10 +514,6 @@ class BRDFTable(object):
 	def _incident_weights(self, hit):
 		"""Weights (n, L) of the table's wavelengths from the incident spectra (polychromatic rays)."""
 		w = hit.spectra.T.dot(self._energy_projection(hit.grid)) # (n, L): b of each ray
-		if self.incident_defensive:
-			# defensive mixture with the spectral mean: every wavelength keeps a share of the samples
-			m = self._trapz_weights(self.wavelengths)
-			w = (1. - self.incident_defensive)*w/N.sum(w, axis=1, keepdims=True) + self.incident_defensive*m/m.sum()
 		w = w + 1e-9*N.max(w, axis=1, keepdims=True) + 1e-300 # keep the proxy positive where the BRDF is
 		return w/N.sum(w, axis=1, keepdims=True)
 
@@ -577,15 +569,9 @@ class BRDFTable(object):
 					rho=N.einsum('nk,nkl->nl', ci, C[ki]), bounces=get('bounces'),
 					energy_ratio=None if e0 is None else hit.energy/N.where(e0 > 0., e0, 1.))
 				eps = N.broadcast_to(N.asarray(self.mix_eps(info), dtype=float), (nr,))
-			elif isinstance(self.mix_eps, str) and self.mix_eps == 'fit':
-				# eps closest to the ray's current spectrum: b ~ (1 - eps) a_s + eps a_m (least squares)
-				b = self._spectrum_weights(hit)
-				d = a_m[None,:] - a_s
-				dd = N.sum(d**2, axis=1)
-				eps = N.where(dd > 0., N.sum((b - a_s)*d, axis=1)/N.where(dd > 0., dd, 1.), 1.)
 			else:
 				eps = N.full(nr, float(self.mix_eps))
-			eps = N.where(si == J - 1, 1., N.clip(eps, self.mix_eps_min, 1.))
+			eps = N.where(si == J - 1, 1., N.clip(eps, 0., 1.))
 			kl, cl = N.c_[si, N.full(nr, J - 1)], N.c_[1. - eps, eps]
 			select = True
 		elif poly and isinstance(self.proxy, str) and self.proxy == 'incident':
