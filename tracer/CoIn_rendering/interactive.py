@@ -211,6 +211,7 @@ class Explorer(object):
 	attach(viewer) connects the viewer's raw events (Tab, right-click menu, colour bar).
 	"""
 	RESOLUTIONS = (5, 10, 20, 40, 80, 160)
+	MAX_CELLS = 3e6 # set_resolution() refuses more mesh cells than this at once
 	CHAR_PX, LINE_PX = 7., 16. # text metrics of the overlay font, for hit tests and layout
 	FADE_PX = 14. # width of the selection-mode fade along the window frame
 
@@ -504,6 +505,15 @@ class Explorer(object):
 		"""
 		if resolution is not None and N.ndim(resolution):
 			resolution = tuple(int(v) for v in resolution)
+		if resolution is not None:
+			# Rough count of the cells asked for (a sphere has twice as many for a number).
+			cells = len(list(entries))*(resolution[0]*resolution[1] if N.ndim(resolution) else 2*resolution**2)
+			if cells > self.MAX_CELLS:
+				self.message = 'resolution %s refused: about %.3g mesh cells for %i surfaces (limit %.3g); ' \
+					'select fewer surfaces or a lower resolution' % (self.resolution_text(resolution), cells,
+					len(list(entries)), self.MAX_CELLS)
+				self.update()
+				return []
 		if self.scene_root is None:
 			raise RuntimeError('set_resolution() needs the scene_root the geometry is in')
 		entries = list(entries)

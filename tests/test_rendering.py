@@ -511,6 +511,16 @@ class TestExplorerControls(unittest.TestCase):
 		self.assertEqual(p.meshes[0].shape, (5, 5))
 		self.assertEqual(ex.resolution_of(p), 4)
 
+	def test_flux_with_three_hits(self):
+		# Three hits: the energies (length 3) are not taken for the positions (3 x n).
+		plate = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[plate])]))
+		v = N.array([[-.25, .25, .25], [-.25, -.25, .25], [1., 1., 1.]])
+		engine.ray_tracer(RayBundle(v, N.tile(N.c_[[0., 0., -1.]], 3), energy=N.r_[1., 2., 3.], ref_index=N.ones(3)),
+			reps=1, min_energy=1e-6)
+		ex = Renderer(engine, axes=False).explorer(resolution=2)
+		N.testing.assert_allclose(ex.registry[0].meshes[0].flux*.25, [1., 0., 2., 3.])
+
 	def test_surface_own_resolution(self):
 		# Triangles drawn with their own resolution (one face each), whatever the scene's.
 		from tracer.models.triangulated_surface import TriangulatedSurface
@@ -535,6 +545,12 @@ class TestExplorerControls(unittest.TestCase):
 		self.assertEqual([e.meshes[0].shape for e in ex.registry], [(4, 4), (4, 4)])
 		ex.set_resolution(ex.registry, None)
 		self.assertEqual([e.meshes[0].shape for e in ex.registry], [(2, 2), (2, 2)])
+		# Too many cells at once: refused, nothing rebuilt.
+		ex.MAX_CELLS = 1000
+		old = list(ex.registry)
+		self.assertEqual(ex.set_resolution(ex.registry, 40), [])
+		self.assertEqual(ex.registry, old)
+		self.assertIn('refused', ex.message)
 
 class TestExplorerAppearance(unittest.TestCase):
 	"""Colour map, lighting, surface transparency, background and rays of the Explorer."""

@@ -1,0 +1,121 @@
+"""
+Interactive test case for Renderer.explore() with curved and triangulated surfaces.
+
+	cd /home/ael/Tracer/.claude/worktrees/viewer-picking
+	/home/ael/Tracer/.venv/bin/python examples/explore_curved.py
+
+Two set-ups traced together:
+- A parabolic dish (2 m diameter, 1.2 m focal length) under a sun beam (1000 W/m2, 4.65 mrad
+  pillbox) concentrates into a cavity receiver at its focus: a cylinder wall, a spherical dome
+  (a cut sphere) closing its top, and an annular round plate as a lip around the aperture.
+- The Stanford bunny (948 triangles, each with its own receiver) on a floor plate, under a
+  slanted beam: it casts a shadow on the floor. The bunny is downloaded once into
+  ~/.cache/tracer/meshes (Stanford 3D Scanning Repository, Stanford University Computer
+  Graphics Laboratory).
+
+In the viewer (Tab: select mode), pick a surface and show its flux map; the panel's
+Resolution rows change the bins along each direction of the geometry (dish: radius x angle,
+cylinder: height x angle, dome: theta x phi, lip: radius x angle, floor: x x y; triangles: one
+number, 2 = one value per triangle), also from the right-click menu (finer / coarser in a
+direction). Groups 1-5: cavity, dish, bunny, floor, bunny + floor.
+
+	--screenshot FILE   save a picture instead of opening the viewer
+	--rays N            number of rays per beam (default 60000, about 20 s)
+"""
+import argparse
+import logging
+import time
+
+import numpy as N
+
+from tracer.assembly import Assembly
+from tracer.boundary_shape import BoundaryPlane
+from tracer.cylinder import FiniteCylinder
+from tracer.flat_surface import RectPlateGM, RoundPlateGM
+from tracer.models.triangulated_surface import TriangulatedSurface, stanford_bunny
+from tracer.object import AssembledObject
+from tracer.paraboloid import ParabolicDishGM
+from tracer.ray_bundle import RayBundle
+from tracer.sources import disk_bundle
+from tracer.spatial_geometry import rotx, translate
+from tracer.sphere_surface import CutSphereGM
+from tracer.surface import Surface
+from tracer.tracer_engine import TracerEngine
+import tracer.optics_callables as oc
+from tracer.CoIn_rendering.rendering import Renderer
+
+def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3):
+	"""Parabolic dish at the origin (axis +z) and a cavity receiver with its aperture at the focus."""
+	dish = AssembledObject(surfs=[Surface(ParabolicDishGM(diameter, focal_length), oc.ReflectiveReceiver(.05),
+		name='dish')], name='dish')
+	f = focal_length
+	wall = Surface(FiniteCylinder(cavity_d, cavity_h), oc.LambertianReceiver(.85),
+		location=N.r_[0., 0., f + cavity_h/2.], name='wall')
+	top = f + cavity_h
+	# The bounding volume is placed with the surface's frame: the plane z = 0 of the sphere
+	# keeps its upper half.
+	dome = Surface(CutSphereGM(cavity_d/2., BoundaryPlane()), oc.LambertianReceiver(.85),
+		location=N.r_[0., 0., top], name='dome')
+	lip = Surface(RoundPlateGM(cavity_d, cavity_d/2.), oc.LambertianReceiver(.5), location=N.r_[0., 0., f],
+		rotation=rotx(N.pi)[:3, :3], name='lip')
+	cavity = AssembledObject(surfs=[wall, dome, lip], name='cavity')
+	return dish, cavity
+
+def bunny_on_floor(x0=3.5, scale=4., level=4):
+	"""The Stanford bunny standing on a floor plate centred at (x0, 0, 0)."""
+	v, f = stanford_bunny(level)
+	v = v*scale
+	v[:, 1] -= v[:, 1].min() # base on y = 0; y up, turned to z up below
+	v[:, [0, 2]] -= v[:, [0, 2]].mean(axis=0)
+	bunny = TriangulatedSurface(v, f, oc.LambertianReceiver(.7), transform=N.dot(translate(x0, 0., 0.), rotx(N.pi/2)),
+		copy_optics=True, name='bunny')
+	floor = AssembledObject(surfs=[Surface(RectPlateGM(1.6, 1.6), oc.LambertianReceiver(.9), name='floor')],
+		transform=translate(x0, 0., 0.), name='floor')
+	return bunny, floor
+
+def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000.):
+	"""Sun beam over the dish and a slanted beam over the bunny, as one bundle."""
+	sun = disk_bundle(n, N.c_[[0., 0., focal_length + 1.]], N.r_[0., 0., -1.], diameter/2., 4.65e-3, flux=flux)
+	side = 1.4
+	d = N.r_[.45, .3, -1.]
+	d /= N.linalg.norm(d)
+	# Start 2 m up, so that the beam's footprint on z = 0 is the square.
+	pos = N.vstack((N.random.uniform(-side/2., side/2., (2, n)), N.zeros(n))) - N.outer(d, 2./abs(d[2]))
+	pos[0] += x0
+	dirs = N.tile(d[:, None], (1, n))
+	energy = N.full(n, flux*side**2*abs(d[2])/n)
+	v = N.hstack((sun.get_vertices(), pos))
+	return RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=N.r_[sun.get_energy(), energy],
+		ref_index=N.ones(v.shape[1]))
+
+def main():
+	p = argparse.ArgumentParser(description=__doc__.split('\n')[1])
+	p.add_argument('--screenshot')
+	p.add_argument('--rays', type=int, default=60000)
+	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
+	args = p.parse_args()
+	logging.disable(logging.WARNING)
+	N.random.seed(1)
+
+	dish, cavity = dish_and_cavity()
+	bunny, floor = bunny_on_floor(level=args.level)
+	scene = Assembly(objects=[dish, cavity, bunny, floor])
+	engine = TracerEngine(scene)
+	print('tracing %i rays per beam ...' % args.rays)
+	t = time.time()
+	engine.ray_tracer(beams(args.rays), reps=20, min_energy=1e-9, tree=True)
+	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
+
+	groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor], 'bunny + floor': [bunny, floor]}
+	r = Renderer(engine, axes=True)
+	kw = dict(groups=groups, resolution=24, rays=True, max_rays=300, label='Absorbed flux (W/m2)')
+	if args.screenshot:
+		ex = r.explorer(**kw)
+		ex.select_group(4)
+		r.set_camera(position=(1.5, -6.5, 3.5), target=(1.8, 0., .7))
+		r.screenshot(args.screenshot, size=(1200, 700))
+	else:
+		r.explore(title='Tracer: curved and triangulated surfaces', size=(1300, 850), **kw)
+
+if __name__ == '__main__':
+	main()
