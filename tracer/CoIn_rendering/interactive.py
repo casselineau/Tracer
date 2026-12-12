@@ -442,17 +442,72 @@ class Explorer(object):
 	# Resolution
 
 	def resolution_of(self, entry):
-		return self.resolutions.get(id(entry.surface), self.default_resolution)
+		"""
+		Resolution entry's surface is drawn with: set from the viewer, else the surface's own
+		(Surface.resolution), else the scene's (None: the geometry's default).
+		"""
+		r = self.resolutions.get(id(entry.surface))
+		if r is None:
+			r = getattr(entry.surface, 'resolution', None)
+		return self.default_resolution if r is None else r
 
-	def set_resolution(self, entries, resolution):
+	@staticmethod
+	def resolution_text(r):
+		if r is None:
+			return 'default'
+		if N.ndim(r):
+			return '%i x %i' % tuple(r)
+		return '%g' % r
+
+	@staticmethod
+	def axes_of(entries):
+		"""Names of the two resolution directions shared by the entries' geometries, or None."""
+		axes = set(getattr(e.surface.get_geometry_manager(), 'resolution_axes', None) for e in entries)
+		return axes.pop() if len(axes) == 1 else None
+
+	def refine(self, entries, axis, factor):
+		"""
+		Multiply the number of bins of entries along one resolution direction (axis 0 or 1;
+		None: both) by factor (e.g. 2 or 0.5), from the bins they are drawn with. Geometries
+		without resolution_axes change their single number.
+		"""
+		groups = {}
+		for e in entries:
+			gm = e.surface.get_geometry_manager()
+			shape = e.meshes[0].shape if e.meshes and getattr(e.meshes[0], 'shape', None) else None
+			if getattr(gm, 'resolution_axes', None) and shape is not None and len(e.meshes) == 1:
+				n = [shape[0] - 1, shape[1] - 1]
+				for k in ((0, 1) if axis is None else (axis,)):
+					n[k] = max(int(round(n[k]*factor)), 1)
+				r = tuple(n)
+			else:
+				cur = self.resolution_of(e)
+				if cur is None:
+					cur = 40
+				cur = max(cur) if N.ndim(cur) else cur
+				r = max(int(round(cur*factor)), 2)
+			groups.setdefault(r, []).append(e)
+		changed = []
+		for r, es in groups.items():
+			changed += self.set_resolution(es, r, quiet=True)
+		self.message = 'resolution: %s' % ', '.join(sorted(set(self.resolution_text(self.resolution_of(e))
+			for e in changed))) if changed else 'resolution unchanged'
+		self.update()
+
+	def set_resolution(self, entries, resolution, quiet=False):
 		"""
 		Rebuild the meshes and fluxmaps of entries with a new resolution (passed to the
-		geometry managers' mesh and get_fluxmap), keeping the selection, group and limits
-		(limits follow the data range if they were not set by hand).
+		geometry managers' mesh and get_fluxmap): a number, a pair of bin counts along the two
+		directions of geometries with resolution_axes, or None for each surface's default.
+		Keeps the selection, group and limits (limits follow the data range if they were not
+		set by hand). Returns the new entries.
 		"""
+		if resolution is not None and N.ndim(resolution):
+			resolution = tuple(int(v) for v in resolution)
 		if self.scene_root is None:
 			raise RuntimeError('set_resolution() needs the scene_root the geometry is in')
 		entries = list(entries)
+		changed = []
 		for old in entries:
 			k = self.registry.index(old)
 			search = coin.SoSearchAction()
@@ -463,7 +518,12 @@ class Explorer(object):
 				continue
 			parent = path.getNodeFromTail(1)
 			tmp = []
-			node = old.surface.get_scene_graph(resolution, False, self.build_trans, None, None, self.infinite_size,
+			res = resolution
+			if res is None:
+				res = getattr(old.surface, 'resolution', None)
+				if res is None:
+					res = self.default_resolution
+			node = old.surface.get_scene_graph(res, False, self.build_trans, None, None, self.infinite_size,
 				registry=tmp, parents=old.parents, index=old.index)
 			if not tmp: # nothing drawn at this resolution: keep the old mesh
 				continue
@@ -471,7 +531,11 @@ class Explorer(object):
 			node.setName('tracer_sfc_%i' % k)
 			parent.replaceChild(parent.findChild(old.node), node)
 			self.registry[k] = new
-			self.resolutions[id(old.surface)] = resolution
+			changed.append(new)
+			if resolution is None:
+				self.resolutions.pop(id(old.surface), None)
+			else:
+				self.resolutions[id(old.surface)] = resolution
 			for lst in [self.selection, self.group] + [g for name, g in self.groups]:
 				for i, e in enumerate(lst):
 					if e is old:
@@ -487,9 +551,11 @@ class Explorer(object):
 			self.vmin, self.vmax = self.data_range()
 			if self.vmax <= self.vmin:
 				self.vmax = self.vmin + (abs(self.vmin) or 1.)*1e-6
-		n = len(entries)
-		self.message = 'resolution %s: %i surface%s' % (resolution, n, 's' if n != 1 else '')
-		self.update()
+		if not quiet:
+			n = len(changed)
+			self.message = 'resolution %s: %i surface%s' % (self.resolution_text(resolution), n, 's' if n != 1 else '')
+			self.update()
+		return changed
 
 	# Keys
 
@@ -686,7 +752,15 @@ class Explorer(object):
 		what = 'surface' if len(targets) == 1 else '%i surfaces' % len(targets)
 		sub = [('%i%s' % (r, '   <' if r == cur else ''), lambda r=r, t=targets: self.set_resolution(t, r))
 			for r in self.RESOLUTIONS]
-		items.append(('  Resolution of %s (now %s)' % (what, 'default' if cur is None else cur), sub))
+		sub.append(('default%s' % ('   <' if cur is None else ''), lambda t=targets: self.set_resolution(t, None)))
+		axes = self.axes_of(targets)
+		names = axes if axes else (None,)
+		for k, name in enumerate(names):
+			where = ' in %s' % name if name else ''
+			ax = k if name else None
+			sub.append(('finer%s (x2)' % where, lambda t=targets, ax=ax: self.refine(t, ax, 2.)))
+			sub.append(('coarser%s (/2)' % where, lambda t=targets, ax=ax: self.refine(t, ax, .5)))
+		items.append(('  Resolution of %s (now %s)' % (what, self.resolution_text(cur) if cur != 'mixed' else cur), sub))
 		items.append(('Close', self.close_menu))
 		return items
 
@@ -1150,7 +1224,11 @@ class Explorer(object):
 			return []
 		lines = surface_info(self.current)
 		res = self.resolution_of(self.current)
-		lines.insert(1, '  resolution: %s' % ('default' if res is None else res))
+		cells = ', '.join('%i x %i' % (m.shape[0] - 1, m.shape[1] - 1) for m in self.current.meshes
+			if getattr(m, 'shape', None))
+		axes = getattr(self.current.surface.get_geometry_manager(), 'resolution_axes', None)
+		lines.insert(1, '  resolution: %s; cells %s%s' % (self.resolution_text(res), cells,
+			' (%s x %s)' % axes if axes else ''))
 		if len(self.selection) > 1:
 			lines = ['%i surfaces selected; last clicked:' % len(self.selection)] + lines
 		return lines

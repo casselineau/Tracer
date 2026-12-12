@@ -191,13 +191,40 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.trans_label.setMinimumWidth(self.trans_label.fontMetrics().horizontalAdvance('100 %') + 4)
 		self.trans_slider.valueChanged.connect(lambda i: self._guard(ex.set_transparency, ex.selection, i/100.))
 		bl.addWidget(_row('Transparency', self.trans_slider, self.trans_label, stretch_last=True))
-		self.res_spin = QtWidgets.QSpinBox()
-		self.res_spin.setRange(0, 2000)
-		self.res_spin.setSpecialValueText('default')
-		self.res_spin.setToolTip('Mesh and fluxmap resolution, passed to the geometry managers (0: their default)')
+		# Resolution: one spin box per direction of the geometry (resolution_axes), x2 and /2
+		# buttons applied at once, Apply for typed values, Default for the surfaces' own.
+		self.res_cells = QtWidgets.QLabel()
+		self.res_cells.setWordWrap(True)
+		bl.addWidget(_row('Resolution', self.res_cells, stretch_last=True))
+		self.res_spins, self.res_labels, self.res_rows = [], [], []
+		for k in (0, 1):
+			spin = QtWidgets.QSpinBox()
+			spin.setRange(0, 2000)
+			spin.setSpecialValueText('default')
+			label = QtWidgets.QLabel()
+			label.setMinimumWidth(label.fontMetrics().horizontalAdvance('strips') + 8)
+			finer = QtWidgets.QPushButton('\u00d72')
+			coarser = QtWidgets.QPushButton('\u00f72')
+			for b, f, tip in ((finer, 2., 'Twice as many bins'), (coarser, .5, 'Half as many bins')):
+				b.setMaximumWidth(b.fontMetrics().horizontalAdvance('\u00d72') + 24)
+				b.setToolTip(tip + ' along this direction, applied now')
+				b.clicked.connect(lambda checked=False, k=k, f=f: self._refine(k, f))
+			row = _row(label, spin, finer, coarser)
+			bl.addWidget(row)
+			self.res_spins.append(spin)
+			self.res_labels.append(label)
+			self.res_rows.append(row)
+		self.res_spins[0].valueChanged.connect(self._res_linked_value)
+		self.res_link = QtWidgets.QCheckBox('Linked')
+		self.res_link.setToolTip('One number for both directions (a sphere then has n x 2n bins)')
+		self.res_link.toggled.connect(self._res_link_toggled)
+		b_default = QtWidgets.QPushButton('Default')
+		b_default.setToolTip("Back to each surface's own resolution, or the scene's")
+		b_default.clicked.connect(lambda: self.ex.set_resolution(self.ex.selection, None))
 		b_res = QtWidgets.QPushButton('Apply')
 		b_res.clicked.connect(self._apply_resolution)
-		bl.addWidget(_row('Resolution', self.res_spin, b_res))
+		bl.addWidget(_row(self.res_link, b_default, b_res))
+		self.res_spin = self.res_spins[0] # the first (or only) direction
 		lay.addWidget(box)
 		self.surf_box = box
 
@@ -284,11 +311,69 @@ class ExplorerPanel(QtWidgets.QWidget):
 			ex.group = []
 			ex.update()
 
+	def _res_axes(self):
+		return self.ex.axes_of(self.ex.selection) if self.ex.selection else None
+
+	def _res_link_toggled(self, on):
+		self.res_spins[1].setEnabled(not on)
+		if on:
+			self.res_spins[1].setValue(self.res_spins[0].value())
+
+	def _res_linked_value(self, v):
+		if self.res_link.isChecked():
+			self.res_spins[1].setValue(v)
+
+	def _refine(self, k, factor):
+		ex = self.ex
+		targets = ex.selection or list(ex.registry)
+		axes = self._res_axes()
+		ex.refine(targets, None if (axes is None or self.res_link.isChecked()) else k, factor)
+
 	def _apply_resolution(self):
 		ex = self.ex
 		targets = ex.selection or list(ex.registry)
-		r = self.res_spin.value()
+		r = self.res_spins[0].value()
+		if self._res_axes() is not None and not self.res_link.isChecked():
+			r2 = self.res_spins[1].value()
+			if r and r2:
+				ex.set_resolution(targets, (r, r2))
+				return
 		ex.set_resolution(targets, None if r == 0 else r)
+
+	def _sync_resolution(self):
+		"""Direction names, bins drawn and the resolution of the last selected surface."""
+		ex = self.ex
+		e = ex.selection[-1]
+		axes = self._res_axes()
+		r = ex.resolution_of(e)
+		shape = e.meshes[0].shape if e.meshes and e.meshes[0].shape else None
+		cells = ', '.join('%i x %i' % (m.shape[0] - 1, m.shape[1] - 1) for m in e.meshes if m.shape)
+		two = axes is not None
+		self.res_rows[1].setVisible(two)
+		self.res_link.setVisible(two)
+		if two:
+			for label, name in zip(self.res_labels, axes):
+				label.setText(name)
+			self.res_cells.setText('%s cells (%s x %s)' % (cells, axes[0], axes[1]))
+			linked = not N.ndim(r)
+			self.res_link.setChecked(linked)
+			self.res_spins[1].setEnabled(not linked)
+			if linked:
+				self.res_spins[0].setValue(0 if r is None else int(r))
+				self.res_spins[1].setValue(self.res_spins[0].value())
+			else:
+				self.res_spins[0].setValue(int(r[0]))
+				self.res_spins[1].setValue(int(r[1]))
+		else:
+			self.res_labels[0].setText('number')
+			self.res_cells.setText('%s cells' % cells if cells else '')
+			self.res_link.setChecked(True)
+			self.res_spins[0].setValue(0 if r is None else int(max(r) if N.ndim(r) else r))
+		tip = 'Mesh and fluxmap resolution passed to the geometry managers (default: their own)'
+		if len(set(ex.axes_of([x]) for x in ex.selection)) > 1:
+			tip += '; the selected surfaces have different directions: one number for all'
+		for spin in self.res_spins:
+			spin.setToolTip(tip)
 
 	def _ray_color_mode(self, i):
 		if self._syncing:
@@ -330,8 +415,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 				t = ex.transparency_of(ex.selection[-1])
 				self.trans_slider.setValue(int(round(100*t)))
 				self.trans_label.setText('%i %%' % round(100*t))
-				r = ex.resolution_of(ex.selection[-1])
-				self.res_spin.setValue(0 if r is None else int(r))
+				self._sync_resolution()
 
 			self.bg_button.set_color(ex.background)
 

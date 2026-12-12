@@ -285,7 +285,7 @@ class Surface(HasFrame):
 			ifs.coordIndex.setValues(0, len(idx), idx)
 			n.addChild(ifs)
 			n0.addChild(n)
-			entry_meshes.append(MeshEntry(n, mat, bind, idx, face_flux, base, plain_rgb, plain_alpha))
+			entry_meshes.append(MeshEntry(n, mat, bind, idx, face_flux, base, plain_rgb, plain_alpha, shape=(nr, nc)))
 
 		if registry is not None and entry_meshes:
 			n0.setName('tracer_sfc_%i' % len(registry))
@@ -298,10 +298,13 @@ class MeshEntry(object):
 	One mesh of a surface drawn by Surface.get_scene_graph() with a registry: its separator,
 	material, material binding, face indices (coordIndex values), the flux on each drawn face
 	(None if the surface has no fluxmap), and the plain material it is restored to (base
-	material values, and per-face colours and transparencies or None).
+	material values, and per-face colours and transparencies or None). shape: the mesh's
+	(rows, columns) of points, i.e. its cells plus one along each direction.
 	"""
-	def __init__(self, sep, material, binding, coord_index, flux, base, plain_rgb=None, plain_alpha=None):
+	def __init__(self, sep, material, binding, coord_index, flux, base, plain_rgb=None, plain_alpha=None,
+			shape=None):
 		self.sep, self.material, self.binding = sep, material, binding
+		self.shape = shape
 		self.coord_index = coord_index
 		self.flux = flux
 		self.base, self.plain_rgb, self.plain_alpha = base, plain_rgb, plain_alpha

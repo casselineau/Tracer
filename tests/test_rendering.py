@@ -464,7 +464,7 @@ class TestExplorerControls(unittest.TestCase):
 		self.assertEqual((ex.vmin, ex.vmax), ex.data_range()) # limits followed (not set by hand)
 		self.assertEqual(ex.resolution_of(new), 10)
 		ex.click(new)
-		self.assertIn('  resolution: 10', ex.info_lines())
+		self.assertIn('  resolution: 10; cells 10 x 10 (x x y)', ex.info_lines())
 		ex.click(s, shift=True)
 		# From the menu: the selection, since the surface is in it.
 		ex.open_menu(new, (0., 0.))
@@ -474,6 +474,67 @@ class TestExplorerControls(unittest.TestCase):
 		ex.menu_choose(texts.index('    20'))
 		self.assertEqual([len(e.meshes[0].flux) for e in ex.selection], [400, 400])
 		self.assertEqual(ex.vmin, 1.) # set by hand: kept
+
+	def test_resolution_pairs(self):
+		ex = self.ex
+		p, s = self.entry(self.plate), self.entry(self.side)
+		ex.click(p); ex.key('f')
+		power = N.sum(p.meshes[0].flux)*(2./4)**2
+		k = ex.registry.index(p)
+		ex.set_resolution([p], (8, 2))
+		p = ex.registry[k]
+		self.assertEqual(p.meshes[0].shape, (9, 3))
+		self.assertEqual(len(p.meshes[0].flux), 16)
+		N.testing.assert_allclose(N.sum(p.meshes[0].flux)*(2./8)*(2./2), power)
+		self.assertEqual(ex.resolution_of(p), (8, 2))
+		self.assertEqual(ex.axes_of([p, s]), ('x', 'y'))
+		ex.click(p)
+		self.assertIn('  resolution: 8 x 2; cells 8 x 2 (x x y)', ex.info_lines())
+		# Finer along y, coarser along x, both: from the cells drawn.
+		ex.refine([p], 1, 2.); p = ex.registry[k]
+		self.assertEqual(ex.resolution_of(p), (8, 4))
+		ex.refine([p], 0, .5); p = ex.registry[k]
+		self.assertEqual(ex.resolution_of(p), (4, 4))
+		ex.refine([p], None, 2.); p = ex.registry[k]
+		self.assertEqual(ex.resolution_of(p), (8, 8))
+		self.assertEqual(ex.selection, [p])
+		# The menu offers both directions and the default.
+		ex.open_menu(p, (0., 0.))
+		texts = [t for t, a in ex.menu['items']]
+		for t in ('    finer in x (x2)', '    coarser in y (/2)', '    default'):
+			self.assertIn(t, texts)
+		ex.menu_choose(texts.index('    finer in y (x2)'))
+		p = ex.registry[k]
+		self.assertEqual(p.meshes[0].shape, (9, 17))
+		ex.set_resolution([p], None) # back to the scene's (4)
+		p = ex.registry[k]
+		self.assertEqual(p.meshes[0].shape, (5, 5))
+		self.assertEqual(ex.resolution_of(p), 4)
+
+	def test_surface_own_resolution(self):
+		# Triangles drawn with their own resolution (one face each), whatever the scene's.
+		from tracer.models.triangulated_surface import TriangulatedSurface
+		verts = N.array([[-.5, -.5, 0.], [.5, -.5, 0.], [.5, .5, 0.], [-.5, .5, 0.]])
+		tris = TriangulatedSurface(verts, [[0, 1, 2], [0, 2, 3]], oc.LambertianReceiver(1.), copy_optics=True,
+			name='tris')
+		engine = TracerEngine(Assembly(objects=[tris]))
+		n = 200
+		v = N.vstack((N.random.uniform(-.4, .4, (2, n)), N.ones(n)))
+		engine.ray_tracer(RayBundle(v, N.tile(N.c_[[0., 0., -1.]], n), energy=N.ones(n), ref_index=N.ones(n)),
+			reps=1, min_energy=1e-6)
+		ex = Renderer(engine, axes=False).explorer(resolution=20)
+		self.assertEqual(len(ex.registry), 2)
+		for e in ex.registry:
+			self.assertEqual(e.meshes[0].shape, (2, 2))
+			self.assertTrue(e.has_flux())
+			self.assertEqual(ex.resolution_of(e), 2)
+		self.assertIsNone(ex.axes_of(ex.registry))
+		# Total power back from the two triangles (area 0.5 each).
+		N.testing.assert_allclose(sum(e.meshes[0].flux[0]*.5 for e in ex.registry), n)
+		ex.refine(ex.registry, None, 2.)
+		self.assertEqual([e.meshes[0].shape for e in ex.registry], [(4, 4), (4, 4)])
+		ex.set_resolution(ex.registry, None)
+		self.assertEqual([e.meshes[0].shape for e in ex.registry], [(2, 2), (2, 2)])
 
 class TestExplorerAppearance(unittest.TestCase):
 	"""Colour map, lighting, surface transparency, background and rays of the Explorer."""
@@ -645,6 +706,27 @@ class TestQtPanel(unittest.TestCase):
 		self.assertEqual(ex.background, (0., 0., 0.))
 		p.flux_check.setChecked(False)
 		self.assertEqual(ex.group, [])
+
+	def test_resolution_controls(self):
+		p, ex = self.panel, self.ex
+		ex.click(self.entry(self.plate))
+		self.assertEqual([l.text() for l in p.res_labels], ['x', 'y'])
+		self.assertFalse(p.res_rows[1].isHidden())
+		self.assertTrue(p.res_link.isChecked())
+		self.assertIn('4 x 4 cells (x x y)', p.res_cells.text())
+		p.res_link.setChecked(False)
+		p.res_spins[0].setValue(6)
+		p.res_spins[1].setValue(3)
+		p._apply_resolution()
+		self.assertEqual(ex.current.meshes[0].shape, (7, 4))
+		self.assertFalse(p.res_link.isChecked()) # synced from the pair
+		self.assertEqual((p.res_spins[0].value(), p.res_spins[1].value()), (6, 3))
+		p._refine(1, 2.)
+		self.assertEqual(ex.current.meshes[0].shape, (7, 7))
+		self.assertIn('6 x 6 cells', p.res_cells.text())
+		p.res_link.setChecked(True)
+		p._refine(0, .5) # linked: both
+		self.assertEqual(ex.current.meshes[0].shape, (4, 4))
 
 	def test_qt_events(self):
 		# The GL widget's event filter: keys and mouse straight from Qt events (no pivy
