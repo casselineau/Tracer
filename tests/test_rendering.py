@@ -155,5 +155,182 @@ class TestSceneGraph(unittest.TestCase):
 		with self.assertRaises(ValueError):
 			Renderer(self.engine, axes=False).rays(color='energy')
 
+class TestExplorer(unittest.TestCase):
+	"""Interactive viewer state (tracer.CoIn_rendering.interactive), without a window."""
+	def setUp(self):
+		logging.disable(logging.CRITICAL)
+		N.random.seed(0)
+		self.plate = Surface(RectPlateGM(2., 2.), oc.LambertianReceiver(.9), name='plate')
+		self.side = Surface(RectPlateGM(.5, .5), oc.LambertianReceiver(1.), location=N.r_[2., 0., 0.])
+		self.dark = Surface(RectPlateGM(.5, .5), oc.LambertianReceiver(1.), location=N.r_[-2., 0., 0.])
+		self.box = AssembledObject(surfs=[self.plate, self.side], name='box')
+		self.sub = Assembly(objects=[AssembledObject(surfs=[self.dark])])
+		self.engine = TracerEngine(Assembly(objects=[self.box], subassemblies=[self.sub]))
+		n = 400
+		# Rays on the plate (x in [-.9, .9]) and on the side plate (x in [1.8, 2.2]).
+		x = N.r_[N.random.uniform(-.9, .9, n), N.random.uniform(1.8, 2.2, n//4)]
+		y = N.random.uniform(-.2, .2, len(x))
+		v = N.vstack((x, y, N.ones(len(x))))
+		d = N.tile(N.c_[[0., 0., -1.]], len(x))
+		self.engine.ray_tracer(RayBundle(v, d, energy=N.ones(len(x)), ref_index=N.ones(len(x))), reps=2,
+			min_energy=1e-6, tree=True)
+		self.r = Renderer(self.engine, axes=False)
+		self.ex = self.r.explorer(groups={'receivers': [self.box]}, resolution=4, rays=True)
+		self.by_surface = {id(e.surface): e for e in self.ex.registry}
+
+	def tearDown(self):
+		logging.disable(logging.NOTSET)
+
+	def entry(self, s):
+		return self.by_surface[id(s)]
+
+	def test_registry(self):
+		reg = self.ex.registry
+		self.assertEqual(len(reg), 3)
+		self.assertEqual([n.node.getName().getString() for n in reg], ['tracer_sfc_0', 'tracer_sfc_1', 'tracer_sfc_2'])
+		e = self.entry(self.side)
+		self.assertIs(e.parents[-1][0], self.box)
+		self.assertEqual((e.parents[-1][1], e.index), (0, 1))
+		e = self.entry(self.dark)
+		self.assertEqual([type(c).__name__ for c, k in e.parents], ['Assembly', 'Assembly', 'AssembledObject'])
+		self.assertTrue(self.entry(self.plate).has_flux() and self.entry(self.side).has_flux())
+		self.assertFalse(self.entry(self.dark).has_flux()) # no hits
+
+	def test_plain_graph_unchanged(self):
+		# Without a registry, nothing is named and the fluxmap is not computed.
+		g = self.engine._asm.get_scene_graph(4, False, False, None, None, False)
+		search = coin.SoSearchAction()
+		search.setName(coin.SbName('tracer_sfc_0'))
+		search.apply(g)
+		self.assertIsNone(search.getPath())
+
+	def test_pick(self):
+		from tracer.CoIn_rendering.interactive import entry_for_path
+		root = coin.SoSeparator()
+		cam = coin.SoOrthographicCamera()
+		cam.position = (0., 0., 5.)
+		cam.height = 6.
+		root.addChild(cam)
+		root.addChild(self.r.r)
+		vp = coin.SbViewportRegion(600, 600)
+		for x, surface in ((0., self.plate), (2., self.side), (-2., self.dark)):
+			pa = coin.SoRayPickAction(vp)
+			pa.setPoint(coin.SbVec2s(int(300 + x*100), 300)) # rays are not pickable
+			pa.apply(root)
+			self.assertIs(entry_for_path(self.ex.registry, pa.getPickedPoint().getPath()).surface, surface)
+		pa = coin.SoRayPickAction(vp)
+		pa.setPoint(coin.SbVec2s(300, 20))
+		pa.apply(root)
+		self.assertIsNone(pa.getPickedPoint())
+
+	def test_info(self):
+		ex = self.ex
+		ex.click(self.entry(self.plate))
+		text = '\n'.join(ex.info_lines())
+		for s in ("Surface 'plate'", "AssembledObject 0 'box' / surface 0", 'Geometry: RectPlateGM',
+				'width = 2', 'Optics: LambertianReceiver', 'abs = 0.9', 'accountants[0]: AbsorptionAccountant'):
+			self.assertIn(s, text)
+		ex.click(self.entry(self.side))
+		self.assertIn('position = [2., 0., 0.]', '\n'.join(ex.info_lines()))
+		ex.click(None)
+		self.assertEqual(ex.info_lines(), [])
+
+	def test_selection(self):
+		ex = self.ex
+		p, s, d = self.entry(self.plate), self.entry(self.side), self.entry(self.dark)
+		ex.click(p)
+		ex.click(s, shift=True)
+		self.assertEqual(ex.selection, [p, s])
+		ex.click(s, shift=True)
+		self.assertEqual(ex.selection, [p])
+		ex.key('o')
+		self.assertEqual(ex.selection, [p, s])
+		ex.click(d)
+		ex.key('a')
+		self.assertEqual(ex.selection, [d]) # its sub-assembly
+		ex.key('a')
+		self.assertEqual(len(ex.selection), 3) # the top assembly
+		ex.key('c')
+		self.assertEqual(ex.selection, [])
+		# Outlines follow the selection.
+		ex.click(p)
+		on = [sw.whichChild.getValue() for sw in ex._outline(p)]
+		off = [sw.whichChild.getValue() for sw in ex._outline(s)]
+		self.assertEqual((on, off), ([coin.SO_SWITCH_ALL], [coin.SO_SWITCH_NONE]))
+
+	def test_fluxmap_colours(self):
+		import matplotlib
+		ex = self.ex
+		p, s = self.entry(self.plate), self.entry(self.side)
+		ex.click(p)
+		ex.key('f')
+		self.assertEqual(ex.group, [p])
+		lo, hi = N.amin(p.meshes[0].flux), N.amax(p.meshes[0].flux)
+		self.assertEqual((ex.vmin, ex.vmax), (lo, hi))
+		ex.set_limits(vmin=lo + 1., vmax=hi - 1.)
+		m = p.meshes[0]
+		self.assertEqual(m.binding.value.getValue(), coin.SoMaterialBinding.PER_FACE)
+		got = N.array([tuple(c) for c in m.material.diffuseColor.getValues()])
+		want = matplotlib.colormaps['viridis'](N.clip((m.flux - lo - 1.)/(hi - lo - 2.), 0., 1.))[:, :3]
+		N.testing.assert_allclose(got, want, atol=1e-6)
+		self.assertEqual(ex._unlit(m).whichChild.getValue(), coin.SO_SWITCH_ALL)
+		# The side plate is coloured on the same scale when it joins the group; leaving it
+		# restores the plain material.
+		ex.key('1')
+		self.assertEqual(ex.group, [p, s])
+		self.assertEqual(s.meshes[0].binding.value.getValue(), coin.SoMaterialBinding.PER_FACE)
+		ex.click(p)
+		ex.key('f')
+		self.assertEqual(s.meshes[0].binding.value.getValue(), coin.SoMaterialBinding.OVERALL)
+		self.assertEqual(s.meshes[0].material.diffuseColor.getNum(), 1)
+		self.assertEqual(ex._unlit(s.meshes[0]).whichChild.getValue(), coin.SO_SWITCH_NONE)
+		ex.key('f') # same selection as the group: hidden
+		self.assertEqual(ex.group, [])
+		self.assertEqual(m.binding.value.getValue(), coin.SoMaterialBinding.OVERALL)
+
+	def test_limit_keys(self):
+		ex = self.ex
+		ex.key('[')
+		self.assertIn('no fluxmap', ex.message)
+		ex.click(self.entry(self.plate))
+		ex.key('f')
+		lo, hi = ex.vmin, ex.vmax
+		step = .05*(hi - lo)
+		ex.key(']'); ex.key(']')
+		self.assertAlmostEqual(ex.vmin, lo + 2*step)
+		ex.key('-')
+		self.assertAlmostEqual(ex.vmax, hi - step)
+		ex.key('=')
+		self.assertAlmostEqual(ex.vmax, hi)
+		for ch in 'v12.5Backspace'.replace('Backspace', '\b'):
+			ex.key('Backspace' if ch == '\b' else ch)
+		self.assertEqual(ex.typing, ['vmin', '12.'])
+		ex.key('Enter')
+		self.assertEqual(ex.vmin, 12.)
+		for ch in ('V', '1', 'Enter'): # vmax 1 < vmin: refused
+			ex.key(ch)
+		self.assertEqual(ex.vmax, hi)
+		self.assertIn('refused', ex.message)
+		ex.key('V'); ex.key('x') # other key: cancelled
+		self.assertIsNone(ex.typing)
+		ex.key('r')
+		self.assertEqual((ex.vmin, ex.vmax), (lo, hi))
+		self.assertFalse(ex.key('z'))
+		# Colour bar labels follow the limits.
+		labels = [t.string[0] for t in ex.bar_labels]
+		self.assertEqual(labels[0], '%.4g' % lo)
+		self.assertEqual(labels[2], '%.4g' % hi)
+		self.assertEqual(ex.bar_switch.whichChild.getValue(), coin.SO_SWITCH_ALL)
+
+	def test_initial_limits_and_groups(self):
+		r = Renderer(self.engine, axes=False)
+		ex = r.explorer(groups={'all': [self.engine._asm]}, resolution=4, vmin=0., vmax=500.)
+		ex.key('1')
+		self.assertEqual(len(ex.group), 3)
+		self.assertEqual((ex.vmin, ex.vmax), (0., 500.))
+		self.assertIn('1 of 3 surfaces without fluxmap', ex.message)
+		ex.key('2')
+		self.assertEqual(ex.message, 'no group 2')
+
 if __name__ == '__main__':
 	unittest.main()

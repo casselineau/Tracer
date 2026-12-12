@@ -14,7 +14,7 @@ class Surface(HasFrame):
 	"""
 	Defines the base of surfaces that interact with rays.
 	"""
-	def __init__(self, geometry, optics, location=None, rotation=None, fixed_color=False):
+	def __init__(self, geometry, optics, location=None, rotation=None, fixed_color=False, name=None):
 		"""
 		Arguments:
 		geometry - a GeometryManager object responsible for finding ray 
@@ -25,8 +25,10 @@ class Surface(HasFrame):
 		location, rotation - passed directly to the HasFrame constructor.
 		fixed_color - For rendering purposed. If a tuple of normalised RGB or RGBa is given, 
 			the geometry will be of that color in the rendering.
+		name - optional label, shown by the interactive viewer (Renderer.explore()).
 		"""
 		HasFrame.__init__(self, location, rotation)
+		self.name = name
 		self._geom = geometry
 		self._opt = optics
 		self._fixed_color = fixed_color
@@ -176,7 +178,8 @@ class Surface(HasFrame):
 			return None
 		return flux
 
-	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, infinite_size=None):
+	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, infinite_size=None, registry=None,
+			parents=(), index=None):
 		"""
 		Coin3D scene graph of the surface: its mesh, in local coordinates, under the surface
 		transform.
@@ -192,10 +195,15 @@ class Surface(HasFrame):
 		vmin, vmax - limits of the fluxmap colour scale (None: those of this surface's flux).
 		infinite_size - side of the square patch drawn for infinite flat surfaces, centred on
 			their local origin. None: infinite surfaces are not drawn.
+		registry - None, or a list: if the surface is drawn, a SurfaceEntry is appended to it
+			and the surface's separator is named 'tracer_sfc_<index in registry>'. In this
+			mode the flux is computed even without fluxmap, so that the interactive viewer
+			can colour the faces later (see Renderer.explore()).
+		parents, index - the containers of the surface, outermost first, as (container,
+			index in its parent) pairs, and the surface's index in its object: recorded in
+			the registry entry.
 		"""
 		from pivy import coin
-		import matplotlib.cm as cm
-		from matplotlib import colors
 
 		n0 = self.get_scene_graph_transform()
 		meshes = self._geom.get_scene_graph(resolution, frame=self._temp_frame)
@@ -207,8 +215,9 @@ class Surface(HasFrame):
 			return n0
 
 		face_counts = [(X.shape[0] - 1)*(X.shape[1] - 1) for X, Y, Z in meshes]
-		flux = self._render_flux(resolution, face_counts) if fluxmap else None
+		flux = self._render_flux(resolution, face_counts) if (fluxmap or registry is not None) else None
 		base = self._render_material()
+		entry_meshes = []
 
 		for m, (X, Y, Z) in enumerate(meshes):
 			nr, nc = X.shape
@@ -242,19 +251,18 @@ class Surface(HasFrame):
 				setattr(mat, key, value)
 			bind.value = coin.SoMaterialBinding.OVERALL
 
-			per_face_rgb, per_face_alpha = None, None
-			if flux is not None:
-				face_flux = flux[m][face_ok]
-				norm = colors.Normalize(vmin=vmin, vmax=vmax)
-				per_face_rgb = cm.ScalarMappable(norm=norm, cmap=cm.viridis).to_rgba(face_flux)[:, :3]
-				if trans == True:
-					peak = N.amax(face_flux)
-					per_face_alpha = 1. - face_flux/peak if peak > 0. else N.zeros(nfaces)
+			face_flux = flux[m][face_ok] if flux is not None else None
+			plain_rgb, plain_alpha = None, None
 			if trans == 'quarter':
 				Xc = .25*(X[:-1, :-1] + X[:-1, 1:] + X[1:, :-1] + X[1:, 1:]).ravel()[face_ok]
-				per_face_alpha = N.where(Xc >= 0., 1., base.get('transparency', 0.))
-				if per_face_rgb is None:
-					per_face_rgb = N.tile(base['diffuseColor'], (nfaces, 1))
+				plain_alpha = N.where(Xc >= 0., 1., base.get('transparency', 0.))
+				plain_rgb = N.tile(base['diffuseColor'], (nfaces, 1))
+
+			per_face_rgb, per_face_alpha = plain_rgb, plain_alpha
+			if fluxmap and face_flux is not None:
+				per_face_rgb, alpha = face_colors(face_flux, vmin, vmax, trans)
+				if alpha is not None:
+					per_face_alpha = alpha
 
 			if per_face_rgb is not None:
 				mat.diffuseColor.setValues(0, nfaces, N.asarray(per_face_rgb, dtype=float).tolist())
@@ -269,5 +277,53 @@ class Surface(HasFrame):
 			ifs.coordIndex.setValues(0, len(idx), idx)
 			n.addChild(ifs)
 			n0.addChild(n)
+			entry_meshes.append(MeshEntry(n, mat, bind, idx, face_flux, base, plain_rgb, plain_alpha))
 
+		if registry is not None and entry_meshes:
+			n0.setName('tracer_sfc_%i' % len(registry))
+			registry.append(SurfaceEntry(self, tuple(parents), n0, entry_meshes, index))
 		return n0
+
+
+class MeshEntry(object):
+	"""
+	One mesh of a surface drawn by Surface.get_scene_graph() with a registry: its separator,
+	material, material binding, face indices (coordIndex values), the flux on each drawn face
+	(None if the surface has no fluxmap), and the plain material it is restored to (base
+	material values, and per-face colours and transparencies or None).
+	"""
+	def __init__(self, sep, material, binding, coord_index, flux, base, plain_rgb=None, plain_alpha=None):
+		self.sep, self.material, self.binding = sep, material, binding
+		self.coord_index = coord_index
+		self.flux = flux
+		self.base, self.plain_rgb, self.plain_alpha = base, plain_rgb, plain_alpha
+
+class SurfaceEntry(object):
+	"""
+	A surface drawn by Surface.get_scene_graph() with a registry: the Surface, its containers
+	(outermost first, as (container, index in its parent) pairs; index None for the top one),
+	its scene graph node, its MeshEntry list and its index in its object.
+	"""
+	def __init__(self, surface, parents, node, meshes, index=None):
+		self.surface, self.parents, self.node, self.meshes = surface, parents, node, meshes
+		self.index = index
+
+	def has_flux(self):
+		return any(m.flux is not None for m in self.meshes)
+
+def face_colors(face_flux, vmin, vmax, trans=False, cmap='viridis'):
+	"""
+	Fluxmap colours of faces: (n, 3) RGB from the colour map over [vmin, vmax] (None: the
+	limits of face_flux), and (n,) transparencies if trans is True (more transparent where
+	the flux is lower), else None.
+	"""
+	import matplotlib
+	from matplotlib import colors
+	face_flux = N.asarray(face_flux, dtype=float)
+	norm = colors.Normalize(vmin=vmin, vmax=vmax)
+	rgb = matplotlib.colormaps[cmap](norm(face_flux))[:, :3]
+	alpha = None
+	if trans is True:
+		peak = N.amax(face_flux) if len(face_flux) else 0.
+		alpha = 1. - face_flux/peak if peak > 0. else N.zeros(len(face_flux))
+	return rgb, alpha

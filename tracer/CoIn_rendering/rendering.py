@@ -3,6 +3,7 @@ Coin3D (pivy) rendering of Tracer scenes and traces.
 
 	r = Renderer(engine)                 # engine traced with ray_tracer(..., tree=True)
 	r.show_rays(max_rays=100)            # interactive viewer: geometry and rays
+	r.explore(groups={'receiver': [rec]}) # pick surfaces, fluxmaps with colour bar (see interactive)
 
 	r = Renderer(engine, axes=False, background=(1., 1., 1.))
 	r.geom(infinite_size=2.)             # scene graph of the geometry
@@ -468,6 +469,68 @@ class Renderer(object):
 			raise RuntimeError('No image captured within %g s: the window may not fit %i x %i pixels on '
 				'the screen (reduce size or supersampling).' % (timeout, w, h))
 		return state['image']
+
+	def explorer(self, groups=None, resolution=None, trans=False, vmin=None, vmax=None, rays=False,
+			max_rays=None, label='Flux', bounding_boxes=None, light_intensity=.35, infinite_size=None,
+			cmap='viridis', lit=False, **ray_kw):
+		"""
+		Build the scene for interactive exploration, without opening a window (see explore()).
+		Adds the geometry (with a registry of the drawn surfaces), optionally the rays (not
+		pickable), and the event and overlay nodes. Returns the Explorer.
+		"""
+		from tracer.CoIn_rendering.interactive import Explorer
+		if rays:
+			sep = self.rays(max_rays=max_rays, **ray_kw)
+			ps = coin.SoPickStyle()
+			ps.style = coin.SoPickStyle.UNPICKABLE
+			sep.insertChild(ps, 0)
+		registry = []
+		sep = coin.SoSeparator()
+		for d in ((0,0,1), (0,1,0), (1,0,0), (0,0,-1), (0,-1,0), (-1,0,0)):
+			li = coin.SoDirectionalLight()
+			li.direction = d
+			li.intensity = light_intensity
+			sep.addChild(li)
+		sep.addChild(self.sim._asm.get_scene_graph(resolution, False, trans, vmin, vmax, bounding_boxes,
+			infinite_size, registry=registry))
+		self.r.addChild(sep)
+		ex = Explorer(registry, groups=groups, vmin=vmin, vmax=vmax, trans=trans is True, label=label,
+			background=self.background, cmap=cmap, lit=lit)
+		self.r.insertChild(ex.events, 0)
+		self.r.addChild(ex.overlay_node)
+		self.registry, self.explorer_state = registry, ex
+		return ex
+
+	def explore(self, groups=None, resolution=None, trans=False, vmin=None, vmax=None, rays=False,
+			max_rays=None, label='Flux', title='Tracer', size=None, **kw):
+		"""
+		Open an interactive viewer to inspect surfaces and their fluxmaps (blocks until closed).
+
+		Esc switches the viewer between orbiting and selecting. In selection mode a click on a
+		surface shows its information (place in the assembly, position and rotation, geometry
+		manager and optics callable with their parameters); shift+click adds or removes
+		surfaces; o and a widen the selection to the object or assembly; f shows the fluxmap of
+		the selection on one colour scale, with a colour bar; [ ] and - = step vmin and vmax,
+		v and V take typed values, r resets them; h lists the keys. See
+		tracer.CoIn_rendering.interactive.
+
+		Arguments:
+		groups - None or a dict {name: list of Surface, AssembledObject or Assembly}: keys 1
+			to 9 select these groups and show their fluxmap.
+		resolution, trans, infinite_size, bounding_boxes - as in geom(); trans: False, True
+			(fluxmap transparency) or 'quarter'.
+		vmin, vmax - colour scale limits of the first fluxmap shown (None: its data range).
+		rays - also draw the rays of the last trace (max_rays and other rays() arguments).
+		label - title of the colour bar.
+		title, size - window title and size.
+		Other arguments go to explorer(): cmap (colour map name), lit (shade fluxmap faces
+		with the scene lights; default False: unlit, colours exactly those of the colour bar),
+		light_intensity, infinite_size, bounding_boxes, and rays() arguments.
+		Returns the Explorer, whose state (selection, group, vmin, vmax) is kept after closing.
+		"""
+		ex = self.explorer(groups, resolution, trans, vmin, vmax, rays, max_rays, label, **kw)
+		self.show(title=title, size=size)
+		return ex
 
 	def show_geom(self, resolution=None, fluxmap=False, trans=False, vmin=None, vmax=None, bounding_boxes=None,
 			infinite_size=None):

@@ -12,7 +12,7 @@ class AssembledObject(Assembly):
 	The object also tracks refractive indices as a ray bundle leaves or enters a new
 	material.
 	"""
-	def __init__(self, surfs=None, bounds=None, location=None, rotation=None, transform=None):
+	def __init__(self, surfs=None, bounds=None, location=None, rotation=None, transform=None, name=None):
 		"""
 		Attributes:
 		surfaces - a list of Surface objects
@@ -23,7 +23,9 @@ class AssembledObject(Assembly):
 		transform - a 4x4 array representing the homogenous transformation 
 			matrix of this object relative to the coordinate system of its 
 			container (this can be overridden in the Assembly.add_object method). Transform overrides the location and rotation arguments.
+		name - optional label, shown by the interactive viewer (Renderer.explore()).
 		"""
+		self.name = name
 		# Use the supplied values or some defaults:
 		if surfs is None:
 			self.surfaces = []
@@ -111,12 +113,24 @@ class AssembledObject(Assembly):
 		"""
 		return N.ones((len(self.surfaces), rays.get_num_rays()), dtype=bool)
 
-	def get_scene_graph(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, infinite_size=None):
-		"""Coin3D scene graph of the object's surfaces; arguments as in Surface.get_scene_graph()."""
+	def get_scene_graph(self, resolution=None, fluxmap=None, trans=False, vmin=None, vmax=None, infinite_size=None,
+			registry=None, parents=()):
+		"""
+		Coin3D scene graph of the object's surfaces; arguments as in Surface.get_scene_graph().
+		parents - the containers of this object, outermost first, as (container, index) pairs,
+			ending with this object (added if missing, with index None).
+		"""
 		n = self.get_scene_graph_transform()
+		parents = tuple(parents)
+		if not parents or parents[-1][0] is not self:
+			parents += ((self, None),)
 		if self.surfaces is not None:
-			for sfc in self.surfaces:
-				n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
+			for k, sfc in enumerate(self.surfaces):
+				if registry is None:
+					n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
+				else:
+					n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size,
+						registry=registry, parents=parents, index=k))
 
 		return n
 
