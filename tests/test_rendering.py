@@ -153,7 +153,7 @@ class TestSceneGraph(unittest.TestCase):
 
 	def test_bad_color(self):
 		with self.assertRaises(ValueError):
-			Renderer(self.engine, axes=False).rays(color='energy')
+			Renderer(self.engine, axes=False).rays(color='bogus')
 
 class TestExplorer(unittest.TestCase):
 	"""Interactive viewer state (tracer.CoIn_rendering.interactive), without a window."""
@@ -411,8 +411,8 @@ class TestExplorerControls(unittest.TestCase):
 		self.assertIn('  Select object AssembledObject 0', texts)
 		self.assertIn('  Select assembly Assembly 0', texts)
 		self.assertIn('  Select assembly top Assembly', texts)
-		self.assertIn('Resolution of surface (now 4)', texts)
-		self.assertIn('  4' if 4 in ex.RESOLUTIONS else '  5', texts)
+		self.assertIn('  Resolution of surface (now 4)', texts)
+		self.assertIn('    5', texts)
 		# Hover and choose 'Select assembly top Assembly' with the mouse.
 		i = texts.index('  Select assembly top Assembly')
 		x0, y0 = ex.menu['origin']
@@ -431,7 +431,7 @@ class TestExplorerControls(unittest.TestCase):
 		ex.open_menu(None, (.9, -.9)) # kept inside the window
 		x0, y0 = ex.menu['origin']
 		self.assertLessEqual(x0 + ex.menu['width'], 1.)
-		self.assertIn('Resolution of 3 surfaces (now 4)', [t for t, a in ex.menu['items']])
+		self.assertIn('  Resolution of 3 surfaces (now 4)', [t for t, a in ex.menu['items']])
 		self.assertTrue(ex.key('x'))
 		self.assertIsNone(ex.menu)
 
@@ -469,11 +469,189 @@ class TestExplorerControls(unittest.TestCase):
 		# From the menu: the selection, since the surface is in it.
 		ex.open_menu(new, (0., 0.))
 		texts = [t for t, a in ex.menu['items']]
-		self.assertIn('Resolution of 2 surfaces (now mixed)', texts)
+		self.assertIn('  Resolution of 2 surfaces (now mixed)', texts)
 		ex.set_limits(vmin=1.)
-		ex.menu_choose(texts.index('  20'))
+		ex.menu_choose(texts.index('    20'))
 		self.assertEqual([len(e.meshes[0].flux) for e in ex.selection], [400, 400])
 		self.assertEqual(ex.vmin, 1.) # set by hand: kept
+
+class TestExplorerAppearance(unittest.TestCase):
+	"""Colour map, lighting, surface transparency, background and rays of the Explorer."""
+	setUp, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
+
+	def test_cmap_and_lit(self):
+		import matplotlib
+		ex = self.ex
+		p = self.entry(self.plate)
+		ex.click(p)
+		ex.key('f')
+		ex.set_cmap('inferno')
+		m = p.meshes[0]
+		got = N.array([tuple(c) for c in m.material.diffuseColor.getValues()])
+		norm = (m.flux - ex.vmin)/(ex.vmax - ex.vmin)
+		N.testing.assert_allclose(got, matplotlib.colormaps['inferno'](norm)[:, :3], atol=1e-6)
+		top = tuple(ex._bar_material.diffuseColor[ex._bar_material.diffuseColor.getNum() - 1])
+		N.testing.assert_allclose(top, matplotlib.colormaps['inferno'](1.)[:3], atol=1e-6)
+		with self.assertRaises(KeyError):
+			ex.set_cmap('no such map')
+		self.assertEqual(ex._unlit(m).whichChild.getValue(), coin.SO_SWITCH_ALL)
+		ex.set_lit(True)
+		self.assertEqual(ex._unlit(m).whichChild.getValue(), coin.SO_SWITCH_NONE)
+
+	def test_transparency(self):
+		ex = self.ex
+		p, s = self.entry(self.plate), self.entry(self.side)
+		ex.set_transparency([s], .6)
+		self.assertAlmostEqual(s.meshes[0].material.transparency[0], .6, places=6)
+		self.assertAlmostEqual(ex.transparency_of(s), .6)
+		# With its fluxmap shown, and after leaving the group, it stays transparent.
+		ex.click(s); ex.key('f')
+		self.assertAlmostEqual(s.meshes[0].material.transparency[0], .6, places=6)
+		ex.key('f')
+		self.assertAlmostEqual(s.meshes[0].material.transparency[0], .6, places=6)
+		# Kept when the surface is rebuilt with another resolution.
+		ex.set_resolution([s], 6)
+		new = ex.registry[ex.registry.index(ex.current)]
+		self.assertAlmostEqual(new.meshes[0].material.transparency[0], .6, places=6)
+		self.assertAlmostEqual(p.meshes[0].material.transparency[0], 0.)
+
+	def test_background(self):
+		ex = self.ex
+		got = []
+		ex.hooks['background'] = got.append # Renderer.explorer() puts its own here
+		ex.set_background((.05, .05, .1))
+		self.assertEqual(got, [(.05, .05, .1)])
+		self.assertEqual(ex.text_rgb, (1., 1., 1.)) # white text on a dark background
+		N.testing.assert_allclose(tuple(ex._text_material.diffuseColor[0]), (1., 1., 1.))
+		r = Renderer(self.engine, axes=False)
+		ex2 = r.explorer(resolution=4)
+		ex2.set_background((1., 1., 1.))
+		self.assertEqual(r.background, (1., 1., 1.))
+		self.assertEqual(ex2.text_rgb, (0., 0., 0.))
+
+	def ray_nodes(self, cls):
+		search = coin.SoSearchAction()
+		search.setType(cls.getClassTypeId())
+		search.setInterest(coin.SoSearchAction.ALL)
+		search.apply(self.r.r)
+		return [search.getPaths()[k].getTail() for k in range(search.getPaths().getLength())]
+
+	def test_rays(self):
+		ex = self.ex
+		self.assertTrue(ex.rays_shown) # explorer(rays=True)
+		self.assertEqual(ex.n_source_rays, 500)
+		n0 = self.ray_nodes(coin.SoLineSet)[0].numVertices.getNum()
+		ex.set_rays(max_rays=50)
+		lines = self.ray_nodes(coin.SoLineSet)
+		self.assertEqual(len(lines), 1) # rebuilt, not added
+		self.assertLess(lines[0].numVertices.getNum(), n0)
+		ex.set_rays(max_rays=50) # same seed: same subset
+		self.assertEqual(self.ray_nodes(coin.SoLineSet)[0].numVertices.getNum(), lines[0].numVertices.getNum())
+		ex.set_rays(color='energy', transparency=.5, style='points', point_size=4.)
+		styles = [d for d in self.ray_nodes(coin.SoDrawStyle) if d.style.getValue() == coin.SoDrawStyle.POINTS]
+		self.assertEqual(len(styles), 1)
+		self.assertEqual(styles[0].pointSize.getValue(), 4.)
+		mats = [m for m in self.ray_nodes(coin.SoMaterial) if m.transparency.getNum() > 1]
+		self.assertEqual(len(mats), 1)
+		self.assertAlmostEqual(mats[0].transparency[0], .5, places=6)
+		ex.set_rays(color=(0., 1., 0.))
+		ex.set_rays(show=False)
+		self.assertEqual(self.ray_nodes(coin.SoLineSet), [])
+		with self.assertRaises(TypeError):
+			ex.set_rays(colour='red')
+		# Rays stay out of picking (see test_pick) when shown again.
+		ex.set_rays(show=True)
+		picks = [p for p in self.ray_nodes(coin.SoPickStyle) if p.style.getValue() == coin.SoPickStyle.UNPICKABLE]
+		self.assertTrue(picks)
+
+	def test_native_menu_hook(self):
+		ex = self.ex
+		got = []
+		ex.hooks['menu'] = got.append
+		ex.mouse_press((0., 0.), button=2, entry=self.entry(self.plate))
+		self.assertIsNone(ex.menu) # no overlay menu
+		items = got[0]
+		sub = [a for t, a in items if isinstance(a, list)]
+		self.assertEqual(len(sub), 1) # resolution submenu
+		self.assertEqual([t.strip() for t, a in sub[0]][:2], ['5', '10'])
+		sub[0][1][1]()
+		self.assertEqual(ex.resolution_of(ex.entries_of([self.plate])[0]), 10)
+
+	def test_panel_key(self):
+		ex = self.ex
+		self.assertFalse(ex.key('p')) # no panel
+		calls = []
+		ex.hooks['panel'] = lambda: calls.append(1)
+		self.assertTrue(ex.key('p'))
+		self.assertEqual(calls, [1])
+
+HAS_PYSIDE2 = importlib.util.find_spec('PySide2') is not None
+
+@unittest.skipUnless(HAS_PYSIDE2, 'PySide2 not installed')
+class TestQtPanel(unittest.TestCase):
+	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
+	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
+
+	@classmethod
+	def setUpClass(cls):
+		import os
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			cls.app = QtWidgets.QApplication([])
+
+	def setUp(self):
+		self.setUp_scene()
+		from tracer.CoIn_rendering.qt_panel import ExplorerPanel
+		self.panel = ExplorerPanel(self.ex)
+
+	def test_follows_explorer(self):
+		p, ex = self.panel, self.ex
+		self.assertEqual(p.sel_label.text(), 'No surface selected')
+		self.assertFalse(p.surf_box.isEnabled())
+		ex.click(self.entry(self.plate))
+		ex.key('f')
+		self.assertTrue(p.flux_check.isChecked())
+		self.assertIn("Surface 'plate'", p.info.toPlainText())
+		self.assertEqual(float(p.vmax_ctl.field.text()), float('%.5g' % ex.vmax))
+		ex.set_rays(style='points')
+		self.assertEqual(p.ray_style_combo.currentText(), 'Points')
+
+	def test_controls(self):
+		p, ex = self.panel, self.ex
+		ex.click(self.entry(self.plate))
+		p.flux_check.setChecked(True)
+		self.assertEqual(ex.group, ex.selection)
+		lo, hi = ex.vmin, ex.vmax
+		p.vmax_ctl.slider.setValue(500)
+		self.assertAlmostEqual(ex.vmax, lo + .5*(hi - lo))
+		p.vmin_ctl.field.setText('2.5')
+		p.vmin_ctl.field.editingFinished.emit()
+		self.assertEqual(ex.vmin, 2.5)
+		p.trans_slider.setValue(30)
+		self.assertAlmostEqual(ex.transparency_of(ex.current), .3)
+		p.res_spin.setValue(8)
+		p._apply_resolution()
+		self.assertEqual(len(ex.current.meshes[0].flux), 64)
+		p.cmap_combo.setCurrentText('magma')
+		self.assertEqual(ex.cmap, 'magma')
+		p.ray_color_combo.setCurrentIndex(1)
+		self.assertEqual(ex.ray_settings['color'], 'energy')
+		p.ray_count.setValue(20)
+		self.assertEqual(ex.ray_settings['max_rays'], 20)
+		p.rays_check.setChecked(False)
+		self.assertFalse(ex.rays_shown)
+		p.bg_button.changed.emit((0., 0., 0.))
+		self.assertEqual(ex.background, (0., 0., 0.))
+		p.flux_check.setChecked(False)
+		self.assertEqual(ex.group, [])
+
+	def test_info_html(self):
+		from tracer.CoIn_rendering.qt_panel import info_html
+		h = info_html(['Surface <a>', '  x = 1', '    y'])
+		self.assertIn('<b>Surface &lt;a&gt;</b>', h)
+		self.assertIn('margin-left:12px">x = 1', h)
+		self.assertIn('margin-left:24px">y', h)
 
 if __name__ == '__main__':
 	unittest.main()

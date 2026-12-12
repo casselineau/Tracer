@@ -51,6 +51,7 @@ HELP = [
 	'v / V or click a limit: type it, Enter',
 	'drag the colour bar to move it',
 	'r: reset limits, c: clear, h: help',
+	'p: show / hide the side panel (Qt)',
 ]
 
 def entry_for_path(registry, path):
@@ -230,6 +231,18 @@ class Explorer(object):
 		self.viewer = None
 		self._viewing = True   # without a viewer (tests, screenshots)
 		self.fade_without_viewer = False
+		self.background = tuple(background)
+		self.transparency = {} # id(surface): transparency set from the viewer
+		self.listeners = []    # functions called after each update (e.g. the Qt panel)
+		self.hooks = {}        # 'menu': f(items) shows a native menu; 'panel': f() shows/hides
+		                       # a panel; 'background': f(rgb) applies a background colour
+		self.overlay_info = True   # info panel and status line in the overlay (False: shown
+		self.overlay_status = True # elsewhere, e.g. by the Qt panel)
+		self.rays_shown = False
+		self.ray_settings = dict(max_rays=200, color='level', line_width=1., point_size=3., fade=False,
+			transparency=0., style='lines', cmap='plasma', seed=0)
+		self.n_source_rays = 0 # rays of the source bundle, for the ray count control
+		self._rays_builder = None # f(show, settings), set by Renderer.explorer()
 		self.menu = None       # None, or dict(items=[(text, action)], origin=(x, y), hover=index)
 		self.bar_offset = N.zeros(2)
 		self._drag = None      # None, or (start position, start offset) of a colour bar drag
@@ -450,6 +463,7 @@ class Explorer(object):
 						lst[i] = new
 			if self.current is old:
 				self.current = new
+			self._apply_transparency(new)
 			self._colored.discard(id(old))
 			self._outlines.pop(id(old), None)
 			for m in old.meshes:
@@ -523,6 +537,8 @@ class Explorer(object):
 		elif ch == 'h':
 			self.show_help = not self.show_help
 			self.update()
+		elif ch == 'p' and 'panel' in self.hooks:
+			self.hooks['panel']()
 		elif len(ch) == 1 and ch in '123456789':
 			self.select_group(int(ch) - 1)
 		else:
@@ -653,15 +669,33 @@ class Explorer(object):
 		res = set(self.resolution_of(e) for e in targets)
 		cur = res.pop() if len(res) == 1 else 'mixed'
 		what = 'surface' if len(targets) == 1 else '%i surfaces' % len(targets)
-		items.append(('Resolution of %s (now %s)' % (what, 'default' if cur is None else cur), None))
-		for r in self.RESOLUTIONS:
-			items.append(('  %i%s' % (r, '   <' if r == cur else ''), lambda r=r, t=targets: self.set_resolution(t, r)))
+		sub = [('%i%s' % (r, '   <' if r == cur else ''), lambda r=r, t=targets: self.set_resolution(t, r))
+			for r in self.RESOLUTIONS]
+		items.append(('  Resolution of %s (now %s)' % (what, 'default' if cur is None else cur), sub))
 		items.append(('Close', self.close_menu))
 		return items
 
+	@staticmethod
+	def flat_menu(items):
+		"""Menu lines with submenus expanded in place, for the overlay menu: (text, action or None)."""
+		out = []
+		for text, action in items:
+			if isinstance(action, list):
+				out.append((text, None))
+				out.extend(('    ' + t, a) for t, a in action)
+			else:
+				out.append((text, action))
+		return out
+
 	def open_menu(self, entry, pos):
+		"""Context menu for entry (None: empty space): native if hooks['menu'] is set, else in the overlay."""
 		self.typing = None
 		items = self.menu_items(entry)
+		if 'menu' in self.hooks:
+			self.update()
+			self.hooks['menu'](items)
+			return
+		items = self.flat_menu(items)
 		px, py = self._px()
 		w = (max(len(t) for t, a in items) + 2)*self.CHAR_PX*px
 		h = len(items)*self.LINE_PX*py
@@ -689,10 +723,82 @@ class Explorer(object):
 	# Scene updates
 
 	def update(self):
-		"""Apply the state to the scene: fluxmap colours, highlights and overlays."""
+		"""Apply the state to the scene: fluxmap colours, highlights and overlays; tell the listeners."""
 		self._apply_colors()
 		self._apply_highlight()
 		self._update_overlay()
+		for f in list(getattr(self, 'listeners', [])):
+			f()
+
+	# Appearance
+
+	def set_cmap(self, name):
+		"""Colour map of the fluxmaps and colour bar (a matplotlib colour map name)."""
+		import matplotlib
+		cm = matplotlib.colormaps[name] # KeyError for an unknown name
+		self.cmap = name
+		n = self._bar_material.diffuseColor.getNum()
+		rgb = cm(N.repeat(N.linspace(0., 1., n//2), 2))[:, :3]
+		self._bar_material.diffuseColor.setValues(0, len(rgb), rgb.tolist())
+		self.update()
+
+	def set_lit(self, lit):
+		"""Shade fluxmap faces with the scene lights (True) or draw their colours unlit (False)."""
+		self.lit = bool(lit)
+		for e in self.registry:
+			if id(e) in self._colored:
+				for m in e.meshes:
+					if m.flux is not None:
+						self._unlit(m).whichChild = coin.SO_SWITCH_NONE if self.lit else coin.SO_SWITCH_ALL
+		self.update()
+
+	def transparency_of(self, entry):
+		return self.transparency.get(id(entry.surface), entry.meshes[0].base.get('transparency', 0.))
+
+	def set_transparency(self, entries, transparency):
+		"""Transparency of surfaces (in [0, 1]), with or without their fluxmap; kept when rebuilt."""
+		t = float(N.clip(transparency, 0., 1.))
+		for e in entries:
+			self.transparency[id(e.surface)] = t
+			self._apply_transparency(e)
+		self.update()
+
+	def _apply_transparency(self, entry):
+		t = self.transparency.get(id(entry.surface))
+		if t is None:
+			return
+		for m in entry.meshes:
+			m.base['transparency'] = t
+			if id(entry) not in self._colored:
+				self._restore(m)
+
+	def set_background(self, rgb):
+		"""Background colour (RGB in [0, 1]); the overlay text turns black or white to stay readable."""
+		self.background = tuple(float(c) for c in rgb[:3])
+		lum = .2126*self.background[0] + .7152*self.background[1] + .0722*self.background[2]
+		self.text_rgb = (0., 0., 0.) if lum > .5 else (1., 1., 1.)
+		self._text_material.diffuseColor = self.text_rgb
+		if 'background' in self.hooks:
+			self.hooks['background'](self.background)
+		self.update()
+
+	def set_rays(self, show=None, **settings):
+		"""
+		Show or hide the rays and change how they are drawn: settings of Renderer.rays()
+		(max_rays, color ('level', 'energy' or an RGB tuple), line_width, fade, transparency,
+		style ('lines' or 'points'), cmap, seed). The rays are rebuilt.
+		"""
+		if self._rays_builder is None:
+			self.message = 'no rays: trace with tree=True'
+			return self.update()
+		unknown = set(settings) - set(self.ray_settings)
+		if unknown:
+			raise TypeError('unknown ray settings: %s' % ', '.join(sorted(unknown)))
+		self.ray_settings.update(settings)
+		if show is not None:
+			self.rays_shown = bool(show)
+		self._rays_builder(self.rays_shown, dict(self.ray_settings))
+		self.update()
 
 	def _apply_colors(self):
 		shown = set(id(e) for e in self.group if e.has_flux())
@@ -872,6 +978,7 @@ class Explorer(object):
 		mat = coin.SoMaterial()
 		mat.diffuseColor = self.text_rgb
 		self.overlay.addChild(mat)
+		self._text_material = mat
 		self.info_text = self._text(-.98, .95)
 		self.status_text = self._text(-.98, -.95)
 		self.help_text = self._text(.98, -.70, coin.SoText2.RIGHT)
@@ -894,6 +1001,7 @@ class Explorer(object):
 		bmat = coin.SoMaterial()
 		bmat.diffuseColor.setValues(0, len(rgb), rgb.tolist())
 		bar.addChild(bmat)
+		self._bar_material = bmat
 		bb = coin.SoMaterialBinding()
 		bb.value = coin.SoMaterialBinding.PER_VERTEX
 		bar.addChild(bb)
@@ -1052,8 +1160,8 @@ class Explorer(object):
 		# The fade tells a live viewer is in selection mode: not drawn without one (screenshots).
 		fade = not self.viewing and (self.viewer is not None or self.fade_without_viewer)
 		self.fade_switch.whichChild = coin.SO_SWITCH_ALL if fade else coin.SO_SWITCH_NONE
-		self._set_lines(self.info_text, self.info_lines())
-		self._set_lines(self.status_text, [self.status_line()])
+		self._set_lines(self.info_text, self.info_lines() if self.overlay_info else [''])
+		self._set_lines(self.status_text, [self.status_line()] if self.overlay_status else [''])
 		self._set_lines(self.help_text, HELP if self.show_help else [''])
 		on = self._bar_on()
 		self.bar_switch.whichChild = coin.SO_SWITCH_ALL if on else coin.SO_SWITCH_NONE
@@ -1126,6 +1234,16 @@ class Explorer(object):
 		self.viewer = viewer
 		viewer.setPopupMenuEnabled(False)
 		self._devices = (soqt.SoQtKeyboard(), soqt.SoQtMouse())
+		# With PySide2, pivy tries the events it is given as PySide2 objects first and prints
+		# an error for its own SWIG ones (twice per event): wrap them as PySide2 QEvents.
+		self._wrap_event = None
+		try:
+			import shiboken2
+			from PySide2 import QtCore
+			self._wrap_event = lambda q: q if isinstance(q, QtCore.QEvent) else \
+				shiboken2.wrapInstance(int(q.this), QtCore.QEvent)
+		except ImportError:
+			pass
 		viewer.setEventCallback(self._on_raw_event, None)
 		self.update()
 
@@ -1143,6 +1261,8 @@ class Explorer(object):
 			size = tuple(vp.getViewportSizePixels())
 			if size != self.size:
 				self._layout(size)
+			if self._wrap_event is not None:
+				qevent = self._wrap_event(qevent)
 			ev = None
 			for dev in self._devices:
 				# Unattached devices do not know the window: without its size, the y of mouse

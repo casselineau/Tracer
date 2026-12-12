@@ -153,7 +153,16 @@ _gui = {}
 def _gui_window():
 	from pivy.sogui import SoGui
 	if 'window' not in _gui:
-		_gui['window'] = SoGui.init(sys.argv[0] if sys.argv and sys.argv[0] else 'Tracer')
+		win = SoGui.init(sys.argv[0] if sys.argv and sys.argv[0] else 'Tracer')
+		# With PySide2 (shiboken2) installed, pivy first tries to convert the widgets passed to
+		# it as PySide2 objects, and prints an error for its own SWIG ones: give it PySide2.
+		try:
+			import shiboken2
+			from PySide2 import QtWidgets
+			win = shiboken2.wrapInstance(int(win.this), QtWidgets.QWidget)
+		except (ImportError, AttributeError):
+			pass
+		_gui['window'] = win
 	return _gui['window']
 
 def _libgl():
@@ -217,7 +226,7 @@ class Renderer(object):
 		return sep
 
 	def rays(self, escaping_len=.02, max_rays=None, resolution=None, color='level', line_width=1., fade=False,
-			clip=None):
+			clip=None, transparency=0., style='lines', point_size=3., cmap='plasma', seed=None, parent=None):
 		"""
 		Add the rays of the last trace to the scene graph. Needs a trace with tree=True.
 
@@ -225,52 +234,77 @@ class Renderer(object):
 		escaping_len - length drawn for rays that leave the scene.
 		max_rays - number of source rays drawn (random subset), with their descendants.
 		resolution - unused, kept for compatibility.
-		color - 'level': red, darker at each tree level; an RGB tuple: one colour; or a
-			function f(starts, ends, energy, level) of the segments' arrays (see
+		color - 'level': red, darker at each tree level; 'energy': colour map cmap over the
+			ray energy relative to the highest source ray energy; an RGB tuple: one colour;
+			or a function f(starts, ends, energy, level) of the segments' arrays (see
 			ray_segments()) returning (n, 3) RGB colours.
 		line_width - line width in pixels.
 		fade - if True, colours fade towards the background as the ray energy drops,
 			relative to the highest source ray energy.
 		clip - None, or a box ((xmin, ymin, zmin), (xmax, ymax, zmax)) the segments are
 			clipped to.
+		transparency - of the rays, in [0, 1].
+		style - 'lines': segments; 'points': their end points (ray vertices and hits).
+		point_size - size of the points in pixels (style 'points').
+		cmap - matplotlib colour map name for color='energy'.
+		seed - random seed for the subset of max_rays (None: the global random state), so
+			that rebuilt rays are the same subset.
+		parent - group node the rays are added to (default: the scene graph self.r).
 		"""
 		tree = self.sim.tree
-		seg = ray_segments(tree, max_rays, getattr(self.sim, 'minener', 0.), escaping_len)
+		if seed is not None:
+			state = N.random.get_state()
+			N.random.seed(seed)
+		try:
+			seg = ray_segments(tree, max_rays, getattr(self.sim, 'minener', 0.), escaping_len)
+		finally:
+			if seed is not None:
+				N.random.set_state(state)
 		starts, ends, energy, level = seg['starts'], seg['ends'], seg['energy'], seg['level']
 		if clip is not None:
 			starts, ends, keep = clip_segments(starts, ends, clip)
 			energy, level = energy[keep], level[keep]
+		parent = self.r if parent is None else parent
 		sep = coin.SoSeparator()
 		if not len(starts):
-			self.r.addChild(sep)
+			parent.addChild(sep)
 			return sep
 
+		e0 = N.amax(tree[0].get_energy()) if tree.num_bunds() else 1.
 		if isinstance(color, str):
-			if color != 'level':
-				raise ValueError("color must be 'level', an RGB tuple or a function, not %r" % color)
-			nlev = max(tree.num_bunds(), 1)
-			rgb = N.c_[1. - .8*level/nlev, N.zeros(len(level)), N.zeros(len(level))]
+			if color == 'level':
+				nlev = max(tree.num_bunds(), 1)
+				rgb = N.c_[1. - .8*level/nlev, N.zeros(len(level)), N.zeros(len(level))]
+			elif color == 'energy':
+				import matplotlib
+				rgb = matplotlib.colormaps[cmap](N.clip(energy/e0, 0., 1.))[:, :3]
+			else:
+				raise ValueError("color must be 'level', 'energy', an RGB tuple or a function, not %r" % color)
 		elif callable(color):
 			rgb = N.asarray(color(starts, ends, energy, level), dtype=float)
 		else:
 			rgb = N.tile(N.asarray(color, dtype=float), (len(starts), 1))
 		if fade:
-			e0 = N.amax(tree[0].get_energy()) if tree.num_bunds() else 1.
 			f = (.2 + .8*N.clip(energy/e0, 0., 1.))[:, None]
 			rgb = f*rgb + (1. - f)*N.asarray(self.background)
 			# Strongest rays last, on top.
 			order = N.argsort(energy, kind='stable')
 			starts, ends, rgb = starts[order], ends[order], rgb[order]
+		if style not in ('lines', 'points'):
+			raise ValueError("style must be 'lines' or 'points', not %r" % style)
 
 		lm = coin.SoLightModel()
 		lm.model = coin.SoLightModel.BASE_COLOR # lines are not lit
 		sep.addChild(lm)
 		ds = coin.SoDrawStyle()
-		ds.style = coin.SoDrawStyle.LINES
+		ds.style = coin.SoDrawStyle.LINES if style == 'lines' else coin.SoDrawStyle.POINTS
 		ds.lineWidth = line_width
+		ds.pointSize = point_size
 		sep.addChild(ds)
 		mat = coin.SoMaterial()
 		mat.diffuseColor.setValues(0, len(rgb), rgb.tolist())
+		if transparency:
+			mat.transparency.setValues(0, len(rgb), [float(transparency)]*len(rgb))
 		sep.addChild(mat)
 		bind = coin.SoMaterialBinding()
 		bind.value = coin.SoMaterialBinding.PER_PART
@@ -282,7 +316,7 @@ class Renderer(object):
 		ls = coin.SoLineSet()
 		ls.numVertices.setValues(0, len(starts), [2]*len(starts))
 		sep.addChild(ls)
-		self.r.addChild(sep)
+		parent.addChild(sep)
 		return sep
 
 	def set_camera(self, position, target, up=(0., 0., 1.), height_angle=None, orthographic=False, height=None):
@@ -484,11 +518,17 @@ class Renderer(object):
 		pickable), and the event and overlay nodes. Returns the Explorer.
 		"""
 		from tracer.CoIn_rendering.interactive import Explorer
-		if rays:
-			sep = self.rays(max_rays=max_rays, **ray_kw)
-			ps = coin.SoPickStyle()
-			ps.style = coin.SoPickStyle.UNPICKABLE
-			sep.insertChild(ps, 0)
+		# Rays in their own holder, rebuilt by the Explorer (set_rays()); not pickable.
+		holder = coin.SoSwitch()
+		holder.whichChild = coin.SO_SWITCH_ALL
+		self.r.addChild(holder)
+		def build_rays(show, settings):
+			holder.removeAllChildren()
+			if show:
+				sep = self.rays(parent=holder, **settings)
+				ps = coin.SoPickStyle()
+				ps.style = coin.SoPickStyle.UNPICKABLE
+				sep.insertChild(ps, 0)
 		registry = []
 		sep = coin.SoSeparator()
 		for d in ((0,0,1), (0,1,0), (1,0,0), (0,0,-1), (0,-1,0), (-1,0,0)):
@@ -504,11 +544,27 @@ class Renderer(object):
 			infinite_size=infinite_size)
 		self.r.insertChild(ex.events, 0)
 		self.r.addChild(ex.overlay_node)
+		def background(rgb):
+			self.background = tuple(rgb)
+			if ex.viewer is not None:
+				ex.viewer.setBackgroundColor(coin.SbColor(*rgb))
+		ex.hooks['background'] = background
+		if getattr(self.sim, 'tree', None) is not None and self.sim.tree.num_bunds():
+			ex._rays_builder = build_rays
+			ex.n_source_rays = len(self.sim.tree[0].get_energy())
+			ray_kw = dict(ray_kw)
+			if max_rays is not None:
+				ray_kw['max_rays'] = max_rays
+			ex.ray_settings.update({k: v for k, v in ray_kw.items() if k in ex.ray_settings})
+			if rays:
+				ex.set_rays(show=True)
+		elif rays:
+			raise ValueError('rays=True needs a trace with tree=True')
 		self.registry, self.explorer_state = registry, ex
 		return ex
 
 	def explore(self, groups=None, resolution=None, trans=False, vmin=None, vmax=None, rays=False,
-			max_rays=None, label='Flux', title='Tracer', size=None, **kw):
+			max_rays=None, label='Flux', title='Tracer', size=None, panel=True, **kw):
 		"""
 		Open an interactive viewer to inspect surfaces and their fluxmaps (blocks until closed).
 
@@ -530,14 +586,23 @@ class Renderer(object):
 		vmin, vmax - colour scale limits of the first fluxmap shown (None: its data range).
 		rays - also draw the rays of the last trace (max_rays and other rays() arguments).
 		label - title of the colour bar.
-		title, size - window title and size.
+		title, size - window title and size (of the 3D view).
+		panel - with PySide2: show the side panel at start (View > Explorer panel or p shows
+			and hides it). Without PySide2 the viewer opens alone, controlled from the keyboard
+			and the overlay menu.
 		Other arguments go to explorer(): cmap (colour map name), lit (shade fluxmap faces
 		with the scene lights; default False: unlit, colours exactly those of the colour bar),
 		light_intensity, infinite_size, bounding_boxes, and rays() arguments.
 		Returns the Explorer, whose state (selection, group, vmin, vmax) is kept after closing.
 		"""
 		ex = self.explorer(groups, resolution, trans, vmin, vmax, rays, max_rays, label, **kw)
-		self.show(title=title, size=size, explorer=ex)
+		try:
+			from tracer.CoIn_rendering.qt_panel import ExplorerWindow
+		except ImportError: # no PySide2
+			self.show(title=title, size=size, explorer=ex)
+		else:
+			self.window = ExplorerWindow(self, ex, title=title, size=size, panel=panel)
+			self.window.show()
 		return ex
 
 	def show_geom(self, resolution=None, fluxmap=False, trans=False, vmin=None, vmax=None, bounding_boxes=None,
