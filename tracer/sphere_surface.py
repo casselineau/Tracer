@@ -77,7 +77,9 @@ class SphericalGM(QuadricGM):
 		'''
 		Polar mesh for spherical surfaces
 		'''
-
+		if resolution is None:
+			resolution = 40 # as mesh()
+		resolution = int(resolution)
 		ths_bin = N.linspace(0., N.pi, resolution+1)
 		phis_bin = N.linspace(0., 2.*N.pi, resolution*2+1)
 		ths = N.arccos(local_coords[2]/self._rad)

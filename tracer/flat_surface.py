@@ -407,7 +407,8 @@ class RoundPlateGM(FiniteFlatGM):
 		if resolution == None:
 			resolution = 40
 		local_rads = N.sqrt(N.sum(local_coords[:2]**2, axis=0))
-		local_angs = N.arctan2(local_coords[0], local_coords[1])
+		# Angle from +x towards +y, as in mesh() (x = r cos, y = r sin).
+		local_angs = N.arctan2(local_coords[1], local_coords[0])
 		local_angs[local_angs<0.] = local_angs[local_angs<0.]+2.*N.pi
 
 		angs = N.r_[0.:2.*N.pi+2.*N.pi/resolution:2.*N.pi/resolution]

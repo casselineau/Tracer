@@ -114,7 +114,8 @@ class ParabolicDishGM(Paraboloid):
 		eners = N.histogram2d(rads, angs, bins=[r, ang], weights=eners)[0]
 		rs = N.tile(r,(len(ang)-1,1)).T
 		dangs = N.repeat(N.vstack(ang[1:]-ang[:-1]), len(r)-1, axis=1)
-		areas = dangs*((4.*self.a**2*rs[1:]**2+1.)**(3./2.)-(4.*self.a**2*rs[:-1]**2+1.)**(3./2.))
+		# Area of z = a r^2 over [r0, r1] x dang: dang [(1 + 4a^2 r^2)^(3/2)]_r0^r1 / (12 a^2).
+		areas = dangs*((4.*self.a**2*rs[1:]**2+1.)**(3./2.)-(4.*self.a**2*rs[:-1]**2+1.)**(3./2.))/(12.*self.a**2)
 		flux = eners/areas
 		return N.hstack(flux)
 		
