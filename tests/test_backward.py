@@ -258,6 +258,13 @@ class TestForwardBackward(unittest.TestCase):
 		(f, cf), (b, cb) = self.lamp_floor(oc.Lambertian(.3), guide=.5)
 		agree(self, f, cf, b, cb)
 
+	def test_cook_torrance_floor(self):
+		"""Rough metal floor (Cook-Torrance, no adapter yet: traced as delta): forward and backward agree."""
+		N.random.seed(37)
+		(f, cf), (b, cb) = self.lamp_floor(oc.CookTorrance(m=.5+3j, alpha=.4))
+		self.assertGreater(f, 0.)
+		agree(self, f, cf, b, cb)
+
 	def test_guiding_reduces_variance(self):
 		N.random.seed(6)
 		engine, lamp, floor, receiver = reflector_scene(oc.Lambertian(.3))

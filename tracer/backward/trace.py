@@ -70,7 +70,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 			if hasattr(opts[0], 'OpticsCallable_front'):
 				opts = [opts[0].OpticsCallable_front, opts[0].OpticsCallable_back]
 			for o in map(bare_optics, opts):
-				if hasattr(o, '_diffuse_directions') and o.guide is None:
+				if getattr(o, 'guide', False) is None: # optics with guidable diffuse reflections
 					o.guide = g
 					guided.append(o)
 

@@ -1,30 +1,37 @@
 # Backward tracing: rendering roadmap
 
-What still needs doing for better rendering with `tracer.backward`, as of 2026-12-10
-(`backward-tracing` at 74bc3c2). Review it when `backward-tracing`, `reflectance-brdf` and
-`polychromatic-spectra` are merged: several items change with that merge.
+What still needs doing for better rendering with `tracer.backward`. Updated 2026-12-12, after
+merging `reflectance-brdf` (composable reflective optics, BRDFs/BSDFs, polychromatic proxies) into
+`backward-tracing`. Both branches already contained `polychromatic-spectra`.
 
 Doc with renders and measurements: "Backward tracing in Tracer"
 (https://claude.ai/artifact/9zb2rwEYi1BqRbeTLXYudn). Render script:
 `~/tracer-doc-figures/backward_renders.py`, kept outside the repository.
 
-## Depends on the merge
+## BRDF/BSDF optics in backward tracing
 
-`backward-tracing` and `reflectance-brdf` both start from `polychromatic-spectra` (37bb49f).
-
-- [ ] **Backward adapters for the new optics** (`tracer/backward/bsdf.py`, `register_adapter`).
-  Until they exist, these optics are treated as delta: the result is correct, but there's no NEE on them.
-  - `CookTorrance`, `TabulatedBRDF`: `f_cos`, `pdf` (the BRDF tables already sample with known
-    densities and exact weights), `adjoint_ratio` (reciprocal BRDFs: 1), and `sampled_delta` false.
-  - `TabulatedBSDF`, `RoughRefractiveHomogenous`: the same for both reflection and transmission,
+- [x] **Merge (2026-12-12).** All reflective optics are now `Reflector(absorptance, distribution,
+  normals)`. A single `ReflectorAdapter` reads those parts: NEE on the `Diffuse`, `SpecularDiffuse`
+  and `SemiDiffuse` distributions, with the adjoint correction for angle-dependent absorptances.
+  Spectral `f_cos` for `Spectral`, `AngularSpectral` and `FresnelConductor` with a material.
+  Guiding is now `distribution.guide` (`Reflector.guide`), and the fast spectral lookups moved
+  into `reflectance.AngularSpectral`.
+- [x] Cook-Torrance traced as delta agrees with forward tracing (`test_cook_torrance_floor`: 0.273 ±
+  0.014 forward, 0.281 ± 0.083 backward), so the delta fallback is correct for reciprocal BRDFs.
+- [ ] **NEE for the BRDFs** (the backward interval above is 6× the forward one without it).
+  Until then these optics are treated as delta: the result is correct, but there's no NEE on them.
+  - `CookTorranceBRDF`, `BRDFTable`, `MERLBRDF`: an evaluation of f and of the sampling density for a
+    given pair of directions. The tables already sample with known densities and exact weights.
+    `adjoint_ratio` is 1 for reciprocal BRDFs. Add them to `ReflectorAdapter` by distribution type.
+  - `BSDFTable` (`TabulatedBSDF`), `RoughRefractiveHomogenous` (not a Reflector): the same for both reflection and transmission,
     with the radiance scaling by (n_i/n_t)^2 on transmission. Check it against the
     `test_sky_into_glass` reference.
   - Tests: forward against backward for each, as `TestForwardBackward` does; NEE against plain paths.
-- [ ] **Polychromatic rays on these optics.** Cook-Torrance and dispersive refraction reject
-  polychromatic rays (75d59b1). Decide between per-wavelength evaluation and the BRDFTable
-  polychromatic proxies ('mean', 'incident', source-spectrum weights, 6b37e18). Then make
-  spectral NEE (adapters returning a spectral `f_cos`) use the same choice.
-- [ ] **Gallery scene after the merge:** add a rough metal (Cook-Torrance), a MERL material and
+- [ ] **Polychromatic rays on these optics.** `reflectance-brdf` settled on the 'mean' proxy for
+  BRDFTable (13e4c46). Make spectral NEE use the same choice once the BRDFs have an adapter
+  (adapters returning a spectral `f_cos`). Check how Cook-Torrance with a dispersive material
+  handles polychromatic rays after the merge.
+- [ ] **Gallery scene:** add a rough metal (Cook-Torrance), a MERL material and
   rough glass to the colour room, to show and check the new adapters.
 
 ## Caustics (speckles in renders)
@@ -71,5 +78,5 @@ The machine has 7.8 GB, shared with other jobs.
 
 ## Known non-reciprocal optics
 
-`SemiLambertian`, and `LambertianSpecular` with a specularity table, warn that backward results
-differ from forward ones. Review this if the BRDF branch replaces them with composable optics.
+`SemiDiffuse` (SemiLambertian), and `SpecularDiffuse` with a specularity table, still warn that
+backward results differ from forward ones (ReflectorAdapter).

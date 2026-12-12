@@ -82,66 +82,30 @@ an Absorbing Medium.
 
 def polarised_reflections(ray_dirs, normals, R_p, R_s, E_p, E_s):
 	'''
-	not verified yet
+	Polarisation state of reflected rays. Not implemented: the draft implementation was incomplete
+	(undefined variables) and has been removed.
 	'''
-
-	s_i = ray_dirs
-	s_r = reflections(ray_dirs, normals) # reflection directions
-
-	z = N.vstack([0.,0.,1.])
-
-	c_i = N.cross(z.T, s_i.T).T
-	h_i = c_i/N.linalg.norm(c_i,axis=0)
-	c_r = N.cross(z.T, s_r.T).T
-	h_r = c_r/N.linalg.norm(c_r,axis=0)
-
-	v_i = N.cross(h_i.T, s_i.T).T
-	v_r = N.cross(h_r.T, s_r.T).T
-
-	hrsi = N.matmul(h_r, s_i)
-	hisr = N.matmul(h_i, s_r)
-	vrsi = N.matmul(v_r, s_i)
-	visr = N.matmul(v_i, s_r)
-	sisr4 = N.linalg.norm(N.cross(si.T, sr.T).T, axis=0)**4
-
-	rho_ss = N.linalg.norm(vrsi*visr*R_s + hrsi*hisr*R_p, axis=0)**2/sisr4
-	rho_ps = N.linalg.norm(hrsi*visr*R_s - vrsi*hisr*R_p, axis=0)**2/sisr4
-	rho_sp = N.linalg.norm(vrsi*hisr*R_s - hrsi*vsr*R_p, axis=0)**2/sisr4
-	rho_pp = N.linalg.norm(hrsi*hisr*R_s + vrsi*visr*R_p, axis=0)**2/sisr4
-
-	in_pol = N.vstack([E_s, E_p])
-	pol_mat = N.array([[rhoss, rho_ps],[rho_sp, rho_pp]])
-	E_r_s, E_r_p = N.dot(pol_mat, in_pol)
-	return E_r_p, E_r_s, s_r
+	raise NotImplementedError('polarised_reflections is not implemented yet')
 
 def apparent_NK(m, alpha):
 	'''
+	Apparent refractive and absorption indices (N, K) of an absorbing medium of complex index m for a
+	wave at angle alpha.
 	https://www-sciencedirect-com.virtual.anu.edu.au/science/article/pii/S002240730500066X
 	'''
-	n2_k2 = m.real**2-m.imag**2
-	N = N.sqrt(0.5*(n2_k2+N.sqrt(n2_k2**2+4.*(m.real*m.imag/N.cos(alpha))**2)))
-	K = N.sqrt(N**2-n2_k2)
-	return N, K
+	n2_k2 = m.real**2 - m.imag**2
+	N_app = N.sqrt(0.5*(n2_k2 + N.sqrt(n2_k2**2 + 4.*(m.real*m.imag/N.cos(alpha))**2)))
+	K_app = N.sqrt(N_app**2 - n2_k2)
+	return N_app, K_app
 
 def generalised_fresnel(ray_dirs, normals, lambdas, material1, material2):
 	'''
+	Fresnel reflectance between two absorbing media (generalised Fresnel equations).
 	https://www-sciencedirect-com.virtual.anu.edu.au/science/article/pii/S002240730500066X
-	INCOMPLETE
+	Not implemented yet (see apparent_NK).
 	'''
+	raise NotImplementedError('generalised_fresnel is not implemented yet')
 
-	# if k/n <0.07: standard Fresnel
-	# otherwise more
-	logging.error("WIP")
-	stop
-	m1, m2 = material1.m(lambdas), material2.m(lambdas)
-	N1, K1 = apparent_NK(m1, alpha1)
-	N2, K2 = apparent_NK(m2, alpha2)
-
-	theta_in = N.arccos(N.abs((normals*ray_dirs).sum(axis=0)))
-	#R_p, R_s, theta2 = fresnel(m1, m2, theta_in)
-	return R_p, R_s, theta2
-	
-			   
 def reflections(ray_dirs, normals):  
 	"""
 	Generate directions of rays reflecting according to the reflection law.
