@@ -512,8 +512,8 @@ class Renderer(object):
 		"""
 		Open an interactive viewer to inspect surfaces and their fluxmaps (blocks until closed).
 
-		Tab switches the viewer between viewing (camera; a faint fade along the window frame)
-		and selection. In selection mode a click on a surface shows its information (place in
+		Tab switches the viewer between viewing (camera) and selection (a thin white fade along
+		the window frame). In selection mode a click on a surface shows its information (place in
 		the assembly, position and rotation, geometry manager and optics callable with their
 		parameters); shift+click adds or removes surfaces; o and a widen the selection to the
 		object or assembly. Right-click, in both modes, opens a menu to select the surface, its

@@ -3,8 +3,8 @@ Interactive exploration of a scene in the Coin3D viewer: surface picking with in
 and fluxmaps of a surface or a group of surfaces on one colour scale, with a colour bar and
 limits changed from the keyboard. Opened by Renderer.explore().
 
-Tab switches the viewer between viewing (the mouse moves the camera; a faint blue fade
-along the window frame shows this mode) and selection. Esc no longer switches modes.
+Tab switches the viewer between viewing (the mouse moves the camera) and selection (a thin
+white fade along the window frame shows this mode). Esc no longer switches modes.
 
 	click           select the surface under the pointer and show its information (selection mode)
 	shift+click     add or remove a surface (selection mode)
@@ -196,6 +196,7 @@ class Explorer(object):
 	"""
 	RESOLUTIONS = (5, 10, 20, 40, 80, 160)
 	CHAR_PX, LINE_PX = 7., 16. # text metrics of the overlay font, for hit tests and layout
+	FADE_PX = 14. # width of the selection-mode fade along the window frame
 
 	def __init__(self, registry, groups=None, vmin=None, vmax=None, trans=False, label='Flux',
 			background=(.9, .9, .8), cmap='viridis', lit=False, scene_root=None, resolution=None,
@@ -861,7 +862,7 @@ class Explorer(object):
 		font.size = 13.
 		self.overlay.addChild(font)
 
-		# Viewing-mode fade: bands along the window frame, from translucent to transparent.
+		# Selection-mode fade: white bands along the window frame, from translucent to transparent.
 		self.fade_switch = coin.SoSwitch()
 		fade = coin.SoSeparator()
 		self._fade_nodes = self._quads(fade)
@@ -926,12 +927,12 @@ class Explorer(object):
 		self._layout()
 
 	def _layout(self, size=None):
-		"""Geometry that depends on the viewport size in pixels: the viewing-mode fade."""
+		"""Geometry that depends on the viewport size in pixels: the selection-mode fade."""
 		if size is not None:
 			self.size = tuple(int(s) for s in size)
 		px, py = self._px()
-		wx, wy = 28*px, 28*py
-		edge, inner = self._rgba((.15, .35, .85), .32), self._rgba((.15, .35, .85), 0.)
+		wx, wy = self.FADE_PX*px, self.FADE_PX*py
+		edge, inner = self._rgba((1., 1., 1.), .75), self._rgba((1., 1., 1.), 0.)
 		quads = [
 			[(-1, -1), (1, -1), (1 - wx, -1 + wy), (-1 + wx, -1 + wy)],  # bottom
 			[(1, -1), (1, 1), (1 - wx, 1 - wy), (1 - wx, -1 + wy)],      # right
@@ -1048,8 +1049,8 @@ class Explorer(object):
 		return bool(self.group) and any(e.has_flux() for e in self.group)
 
 	def _update_overlay(self):
-		# The fade tells the mode of a live viewer: not drawn without one (e.g. in screenshots).
-		fade = self.viewing and (self.viewer is not None or self.fade_without_viewer)
+		# The fade tells a live viewer is in selection mode: not drawn without one (screenshots).
+		fade = not self.viewing and (self.viewer is not None or self.fade_without_viewer)
 		self.fade_switch.whichChild = coin.SO_SWITCH_ALL if fade else coin.SO_SWITCH_NONE
 		self._set_lines(self.info_text, self.info_lines())
 		self._set_lines(self.status_text, [self.status_line()])
@@ -1138,17 +1139,20 @@ class Explorer(object):
 
 	def _on_raw_event(self, userdata, qevent):
 		try:
+			vp = self.viewer.getViewportRegion()
+			size = tuple(vp.getViewportSizePixels())
+			if size != self.size:
+				self._layout(size)
 			ev = None
 			for dev in self._devices:
+				# Unattached devices do not know the window: without its size, the y of mouse
+				# positions (flipped from Qt's top-down pixels) is wrong.
+				dev.setWindowSize(coin.SbVec2s(int(size[0]), int(size[1])))
 				ev = dev.translateEvent(qevent)
 				if ev is not None:
 					break
 			if ev is None:
 				return False
-			vp = self.viewer.getViewportRegion()
-			size = tuple(vp.getViewportSizePixels())
-			if size != self.size:
-				self._layout(size)
 			if ev.isOfType(coin.SoKeyboardEvent.getClassTypeId()):
 				ch = self._key_name(ev)
 				if ch is None:

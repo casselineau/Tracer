@@ -339,14 +339,16 @@ class TestExplorerControls(unittest.TestCase):
 	def test_tab_and_fade(self):
 		ex = self.ex
 		self.assertTrue(ex.viewing) # no viewer: starts in viewing mode, as the examiner viewer
+		ex.key('Tab')
 		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_NONE) # no fade without a viewer
+		ex.key('Tab')
 		ex.fade_without_viewer = True
 		ex.update()
-		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_ALL)
+		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_NONE) # viewing: no fade
 		self.assertTrue(ex.status_line().startswith('VIEW'))
 		self.assertTrue(ex.key('Tab'))
 		self.assertFalse(ex.viewing)
-		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_NONE)
+		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_ALL) # selection: fade
 		self.assertTrue(ex.status_line().startswith('SELECT'))
 		self.assertTrue(ex.key('Escape')) # used, so that the viewer does not switch modes
 		self.assertFalse(ex.viewing)
@@ -354,7 +356,7 @@ class TestExplorerControls(unittest.TestCase):
 		ex._layout((1000, 500))
 		pts = N.array([tuple(p) for p in ex._fade_nodes[0].vertex.getValues()])
 		self.assertEqual(len(pts), 16)
-		N.testing.assert_allclose(pts[2, :2], (1. - 28*2./1000, -1. + 28*2./500))
+		N.testing.assert_allclose(pts[2, :2], (1. - ex.FADE_PX*2./1000, -1. + ex.FADE_PX*2./500))
 
 	def show_plate(self):
 		self.ex._layout((800, 600))
