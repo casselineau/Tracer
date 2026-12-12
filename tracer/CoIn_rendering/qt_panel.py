@@ -384,7 +384,7 @@ class ExplorerWindow(object):
 			root.addChild(renderer.camera)
 		root.addChild(renderer.r)
 		viewer.setSceneGraph(root)
-		ex.attach(viewer)
+		ex.attach(viewer, window=mw)
 
 		self.panel = ExplorerPanel(ex)
 		scroll = QtWidgets.QScrollArea()

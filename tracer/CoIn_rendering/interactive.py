@@ -167,6 +167,21 @@ def surface_info(entry, max_lines=45):
 		lines = lines[:max_lines - 1] + ['  ... (%i more lines)' % (len(lines) - max_lines + 1)]
 	return lines
 
+_QT_FILTER = []
+
+def _qt_filter_class():
+	"""A QObject event filter calling a Python function f(obj, event) -> bool (PySide2, made once)."""
+	if not _QT_FILTER:
+		from PySide2 import QtCore
+		class EventFilter(QtCore.QObject):
+			def __init__(self, f):
+				QtCore.QObject.__init__(self)
+				self.f = f
+			def eventFilter(self, obj, ev):
+				return bool(self.f(obj, ev))
+		_QT_FILTER.append(EventFilter)
+	return _QT_FILTER[0]
+
 # Explorer
 
 class Explorer(object):
@@ -1224,28 +1239,115 @@ class Explorer(object):
 
 	# Viewer events (raw, before the viewer: both modes)
 
-	def attach(self, viewer):
+	def attach(self, viewer, window=None):
 		"""
 		Take the viewer's events before it does: Tab switches viewing and selection (Esc no
 		longer does), right-click opens the context menu, the colour bar can be dragged and
 		its vmin and vmax labels clicked to type a value, and keys work in both modes.
+
+		With PySide2, Qt event filters do this: one on the viewer's GL widget, and one on the
+		application for Tab, which then switches modes wherever the focus is in window (the
+		viewer's top-level window by default), except in text fields. (pivy's own event
+		callback crashes on key events once shiboken2 is importable.) Without PySide2, the
+		viewer's event callback is used.
 		"""
-		from pivy.gui import soqt
 		self.viewer = viewer
 		viewer.setPopupMenuEnabled(False)
-		self._devices = (soqt.SoQtKeyboard(), soqt.SoQtMouse())
-		# With PySide2, pivy tries the events it is given as PySide2 objects first and prints
-		# an error for its own SWIG ones (twice per event): wrap them as PySide2 QEvents.
-		self._wrap_event = None
 		try:
 			import shiboken2
-			from PySide2 import QtCore
-			self._wrap_event = lambda q: q if isinstance(q, QtCore.QEvent) else \
-				shiboken2.wrapInstance(int(q.this), QtCore.QEvent)
+			from PySide2 import QtCore, QtWidgets
 		except ImportError:
-			pass
-		viewer.setEventCallback(self._on_raw_event, None)
+			from pivy.gui import soqt
+			self._devices = (soqt.SoQtKeyboard(), soqt.SoQtMouse())
+			self._wrap_event = None
+			viewer.setEventCallback(self._on_raw_event, None)
+		else:
+			self._qt = (QtCore, QtWidgets)
+			self._gl_widget = shiboken2.wrapInstance(int(viewer.getGLWidget().this), QtWidgets.QWidget)
+			self._window = window if window is not None else self._gl_widget.window()
+			cls = _qt_filter_class()
+			self._gl_filter = cls(self._on_qt_event)
+			self._gl_widget.installEventFilter(self._gl_filter)
+			self._tab_filter = cls(self._on_app_event)
+			QtWidgets.QApplication.instance().installEventFilter(self._tab_filter)
 		self.update()
+
+	# Qt events (with PySide2)
+
+	def _qt_key_name(self, ev):
+		Qt = self._qt[0].Qt
+		special = {Qt.Key_Tab: 'Tab', Qt.Key_Backtab: 'Tab', Qt.Key_Return: 'Enter', Qt.Key_Enter: 'Enter',
+			Qt.Key_Backspace: 'Backspace', Qt.Key_Escape: 'Escape'}
+		ch = special.get(ev.key())
+		if ch is None:
+			text = ev.text()
+			ch = text if text and text.isprintable() else None
+		return ch
+
+	def _qt_size(self):
+		"""Viewport size in pixels and the ratio of viewport pixels to the widget's Qt units."""
+		size = tuple(self.viewer.getViewportRegion().getViewportSizePixels())
+		ratio = size[0]/max(self._gl_widget.width(), 1)
+		return size, ratio
+
+	def _on_app_event(self, obj, ev):
+		"""Tab anywhere in the window, but not in text fields: switch modes."""
+		QtCore, QtWidgets = self._qt
+		t = ev.type()
+		if t not in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease, QtCore.QEvent.ShortcutOverride):
+			return False
+		if ev.key() not in (QtCore.Qt.Key_Tab, QtCore.Qt.Key_Backtab):
+			return False
+		if QtWidgets.QApplication.activeWindow() is not self._window:
+			return False
+		focus = QtWidgets.QApplication.focusWidget()
+		if isinstance(focus, (QtWidgets.QLineEdit, QtWidgets.QAbstractSpinBox, QtWidgets.QTextEdit)) \
+				and not (isinstance(focus, QtWidgets.QTextEdit) and focus.isReadOnly()):
+			return False
+		if t == QtCore.QEvent.ShortcutOverride:
+			ev.accept() # a key event, not a shortcut or focus move
+			return True
+		if t == QtCore.QEvent.KeyPress and not ev.isAutoRepeat():
+			self.toggle_viewing()
+		return True
+
+	def _on_qt_event(self, obj, ev):
+		"""Events of the viewer's GL widget, before the viewer: True if used."""
+		QtCore, QtWidgets = self._qt
+		E = QtCore.QEvent
+		try:
+			t = ev.type()
+			if t == E.KeyPress:
+				ch = self._qt_key_name(ev)
+				return bool(ch) and self.key(ch)
+			if t == E.KeyRelease:
+				return self._qt_key_name(ev) in ('Tab', 'Escape')
+			if t not in (E.MouseButtonPress, E.MouseButtonRelease, E.MouseMove, E.MouseButtonDblClick):
+				return False
+			size, ratio = self._qt_size()
+			if size != self.size:
+				self._layout(size)
+			p = ev.pos()
+			pixel = (p.x()*ratio, size[1] - 1 - p.y()*ratio)
+			pos = (2.*pixel[0]/max(size[0], 1) - 1., 2.*pixel[1]/max(size[1], 1) - 1.)
+			if t == E.MouseMove:
+				return self.mouse_move(pos)
+			button = {QtCore.Qt.LeftButton: 1, QtCore.Qt.RightButton: 2}.get(ev.button())
+			if button is None:
+				return False
+			if t == E.MouseButtonRelease:
+				return self.mouse_release(pos, button)
+			if t == E.MouseButtonDblClick and button == 1:
+				return self.overlay_hit(pos) is not None
+			entry = self._pick(pixel) if button == 2 else None
+			shift = bool(ev.modifiers() & QtCore.Qt.ShiftModifier)
+			return self.mouse_press(pos, button, entry, shift)
+		except Exception as e: # never let an error escape into the Qt event loop
+			import traceback
+			traceback.print_exc()
+			self.message = 'error: %s' % e
+			self.update()
+		return False
 
 	def _pick(self, pixel):
 		"""Registry entry of the surface at a viewport pixel, picked in the viewer's scene."""

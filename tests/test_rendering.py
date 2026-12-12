@@ -646,6 +646,40 @@ class TestQtPanel(unittest.TestCase):
 		p.flux_check.setChecked(False)
 		self.assertEqual(ex.group, [])
 
+	def test_qt_events(self):
+		# The GL widget's event filter: keys and mouse straight from Qt events (no pivy
+		# conversion, which crashes on key events with shiboken2), with a stub viewer.
+		from PySide2 import QtCore, QtGui, QtWidgets
+		ex = self.ex
+		class Viewport(object):
+			def getViewportSizePixels(self): return (800, 600)
+		class Viewer(object):
+			viewing = True
+			def getViewportRegion(self): return Viewport()
+			def isViewing(self): return self.viewing
+			def setViewing(self, v): self.viewing = v
+		ex.viewer = Viewer()
+		ex._qt = (QtCore, QtWidgets)
+		ex._gl_widget = QtWidgets.QWidget()
+		ex._gl_widget.resize(800, 600)
+		ex._pick = lambda pixel: self.entry(self.plate)
+		key = lambda k, text='': QtGui.QKeyEvent(QtCore.QEvent.KeyPress, k, QtCore.Qt.NoModifier, text)
+		self.assertTrue(ex._on_qt_event(None, key(QtCore.Qt.Key_Tab)))
+		self.assertFalse(ex.viewing)
+		self.assertTrue(ex._on_qt_event(None, key(QtCore.Qt.Key_Escape)))
+		self.assertFalse(ex._on_qt_event(None, key(QtCore.Qt.Key_Z, 'z')))
+		mouse = lambda t, x, y, b: QtGui.QMouseEvent(t, QtCore.QPointF(x, y), b, b, QtCore.Qt.NoModifier)
+		menus = []
+		ex.hooks['menu'] = menus.append
+		self.assertTrue(ex._on_qt_event(None, mouse(QtCore.QEvent.MouseButtonPress, 400, 300, QtCore.Qt.RightButton)))
+		self.assertTrue(menus and "Surface 'plate'" in menus[0][0][0])
+		# Qt's top-down pixels to normalised coordinates: the colour bar at the right edge.
+		ex.click(self.entry(self.plate)); ex.key('f')
+		x = (.88 + 1.)/2.*800
+		self.assertTrue(ex._on_qt_event(None, mouse(QtCore.QEvent.MouseButtonPress, x, 300, QtCore.Qt.LeftButton)))
+		self.assertTrue(ex._on_qt_event(None, mouse(QtCore.QEvent.MouseMove, x - 80, 240, QtCore.Qt.LeftButton)))
+		N.testing.assert_allclose(ex.bar_offset, (-.2, .2), atol=.01)
+
 	def test_info_html(self):
 		from tracer.CoIn_rendering.qt_panel import info_html
 		h = info_html(['Surface <a>', '  x = 1', '    y'])
