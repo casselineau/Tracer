@@ -323,8 +323,11 @@ class Renderer(object):
 		root.addChild(self.r)
 		return root
 
-	def show(self, title='Tracer', size=None):
-		"""Open the scene graph in an interactive examiner viewer (blocks until it is closed)."""
+	def show(self, title='Tracer', size=None, explorer=None):
+		"""
+		Open the scene graph in an interactive examiner viewer (blocks until it is closed).
+		explorer - an Explorer (see explorer()) to attach to the viewer's events.
+		"""
 		from pivy.sogui import SoGui, SoGuiExaminerViewer
 		win = _gui_window()
 		viewer = SoGuiExaminerViewer(win)
@@ -334,6 +337,8 @@ class Renderer(object):
 			root.addChild(self.camera) # the viewer uses the first camera of the graph
 		root.addChild(self.r)
 		viewer.setSceneGraph(root)
+		if explorer is not None:
+			explorer.attach(viewer)
 		viewer.setTitle(title)
 		if size is not None:
 			viewer.setSize(coin.SbVec2s(*map(int, size)))
@@ -494,8 +499,9 @@ class Renderer(object):
 		sep.addChild(self.sim._asm.get_scene_graph(resolution, False, trans, vmin, vmax, bounding_boxes,
 			infinite_size, registry=registry))
 		self.r.addChild(sep)
-		ex = Explorer(registry, groups=groups, vmin=vmin, vmax=vmax, trans=trans is True, label=label,
-			background=self.background, cmap=cmap, lit=lit)
+		ex = Explorer(registry, groups=groups, vmin=vmin, vmax=vmax, trans=trans, label=label,
+			background=self.background, cmap=cmap, lit=lit, scene_root=self.r, resolution=resolution,
+			infinite_size=infinite_size)
 		self.r.insertChild(ex.events, 0)
 		self.r.addChild(ex.overlay_node)
 		self.registry, self.explorer_state = registry, ex
@@ -506,13 +512,15 @@ class Renderer(object):
 		"""
 		Open an interactive viewer to inspect surfaces and their fluxmaps (blocks until closed).
 
-		Esc switches the viewer between orbiting and selecting. In selection mode a click on a
-		surface shows its information (place in the assembly, position and rotation, geometry
-		manager and optics callable with their parameters); shift+click adds or removes
-		surfaces; o and a widen the selection to the object or assembly; f shows the fluxmap of
-		the selection on one colour scale, with a colour bar; [ ] and - = step vmin and vmax,
-		v and V take typed values, r resets them; h lists the keys. See
-		tracer.CoIn_rendering.interactive.
+		Tab switches the viewer between viewing (camera; a faint fade along the window frame)
+		and selection. In selection mode a click on a surface shows its information (place in
+		the assembly, position and rotation, geometry manager and optics callable with their
+		parameters); shift+click adds or removes surfaces; o and a widen the selection to the
+		object or assembly. Right-click, in both modes, opens a menu to select the surface, its
+		object or assemblies, and to change the mesh and fluxmap resolution and re-render. f
+		shows the fluxmap of the selection on one colour scale, with a colour bar that can be
+		dragged; [ ] and - = step vmin and vmax, v and V or a click on a limit's label take
+		typed values, r resets them; h lists the keys. See tracer.CoIn_rendering.interactive.
 
 		Arguments:
 		groups - None or a dict {name: list of Surface, AssembledObject or Assembly}: keys 1
@@ -529,7 +537,7 @@ class Renderer(object):
 		Returns the Explorer, whose state (selection, group, vmin, vmax) is kept after closing.
 		"""
 		ex = self.explorer(groups, resolution, trans, vmin, vmax, rays, max_rays, label, **kw)
-		self.show(title=title, size=size)
+		self.show(title=title, size=size, explorer=ex)
 		return ex
 
 	def show_geom(self, resolution=None, fluxmap=False, trans=False, vmin=None, vmax=None, bounding_boxes=None,

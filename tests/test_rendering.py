@@ -332,5 +332,146 @@ class TestExplorer(unittest.TestCase):
 		ex.key('2')
 		self.assertEqual(ex.message, 'no group 2')
 
+class TestExplorerControls(unittest.TestCase):
+	"""Viewing mode, colour bar dragging and label typing, context menu and resolution."""
+	setUp, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
+
+	def test_tab_and_fade(self):
+		ex = self.ex
+		self.assertTrue(ex.viewing) # no viewer: starts in viewing mode, as the examiner viewer
+		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_NONE) # no fade without a viewer
+		ex.fade_without_viewer = True
+		ex.update()
+		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_ALL)
+		self.assertTrue(ex.status_line().startswith('VIEW'))
+		self.assertTrue(ex.key('Tab'))
+		self.assertFalse(ex.viewing)
+		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_NONE)
+		self.assertTrue(ex.status_line().startswith('SELECT'))
+		self.assertTrue(ex.key('Escape')) # used, so that the viewer does not switch modes
+		self.assertFalse(ex.viewing)
+		# The fade bands follow the viewport size.
+		ex._layout((1000, 500))
+		pts = N.array([tuple(p) for p in ex._fade_nodes[0].vertex.getValues()])
+		self.assertEqual(len(pts), 16)
+		N.testing.assert_allclose(pts[2, :2], (1. - 28*2./1000, -1. + 28*2./500))
+
+	def show_plate(self):
+		self.ex._layout((800, 600))
+		self.ex.click(self.entry(self.plate))
+		self.ex.key('f')
+
+	def test_drag_bar(self):
+		ex = self.ex
+		self.assertFalse(ex.mouse_press((.88, 0.)), 'no bar shown yet')
+		self.show_plate()
+		self.assertEqual(ex.overlay_hit((.88, 0.)), ('bar',))
+		self.assertTrue(ex.mouse_press((.88, 0.)))
+		self.assertTrue(ex.mouse_move((.5, .1)))
+		self.assertTrue(ex.mouse_release((.4, .2)))
+		N.testing.assert_allclose(ex.bar_offset, (-.48, .2))
+		N.testing.assert_allclose(tuple(ex.bar_translation.translation.getValue()), (-.48, .2, 0.), atol=1e-6)
+		self.assertEqual(ex.overlay_hit((.88 - .48, .2)), ('bar',))
+		self.assertIsNone(ex.overlay_hit((.88, 0.)))
+		self.assertFalse(ex.mouse_move((0., 0.))) # drag over
+
+	def test_click_limit_labels(self):
+		ex = self.ex
+		self.show_plate()
+		lo, hi = ex.vmin, ex.vmax
+		x, y = ex._label_pos[0]
+		px, py = ex._px()
+		self.assertEqual(ex.overlay_hit((x - 2*px, y + 3*py)), ('label', 'vmin'))
+		x, y = ex._label_pos[2]
+		self.assertTrue(ex.mouse_press((x - 2*px, y + 3*py)))
+		self.assertEqual(ex.typing, ['vmax', ''])
+		for ch in '250':
+			ex.key(ch)
+		self.assertEqual(ex.bar_labels[2].string[0].getString(), '250_') # typed in place
+		N.testing.assert_allclose(tuple(ex.bar_label_materials[2].diffuseColor[0]), ex.HIGHLIGHT, atol=1e-6)
+		ex.key('Enter')
+		self.assertEqual((ex.vmin, ex.vmax), (lo, 250.))
+		self.assertEqual(ex.bar_labels[2].string[0].getString(), '250')
+		# Escape and a click elsewhere cancel.
+		ex.start_typing('vmin'); ex.key('1'); ex.key('Escape')
+		self.assertIsNone(ex.typing)
+		ex.start_typing('vmin')
+		self.assertFalse(ex.mouse_press((0., 0.)))
+		self.assertIsNone(ex.typing)
+		self.assertEqual(ex.vmin, lo)
+
+	def test_menu(self):
+		ex = self.ex
+		ex._layout((800, 600))
+		d = self.entry(self.dark)
+		self.assertTrue(ex.mouse_press((0., 0.), button=2, entry=d))
+		texts = [t for t, a in ex.menu['items']]
+		self.assertIn('  Select object AssembledObject 0', texts)
+		self.assertIn('  Select assembly Assembly 0', texts)
+		self.assertIn('  Select assembly top Assembly', texts)
+		self.assertIn('Resolution of surface (now 4)', texts)
+		self.assertIn('  4' if 4 in ex.RESOLUTIONS else '  5', texts)
+		# Hover and choose 'Select assembly top Assembly' with the mouse.
+		i = texts.index('  Select assembly top Assembly')
+		x0, y0 = ex.menu['origin']
+		pos = (x0 + .02, y0 - (i + .5)*ex.LINE_PX*ex._px()[1])
+		self.assertTrue(ex.mouse_move(pos))
+		self.assertEqual(ex.menu['hover'], i)
+		self.assertTrue(ex.mouse_press(pos))
+		self.assertIsNone(ex.menu)
+		self.assertEqual(len(ex.selection), 3)
+		# Title lines do nothing; a click outside or a key closes the menu.
+		ex.open_menu(d, (0., 0.))
+		ex.menu_choose(0)
+		self.assertIsNotNone(ex.menu)
+		self.assertTrue(ex.mouse_press((-.99, -.99)))
+		self.assertIsNone(ex.menu)
+		ex.open_menu(None, (.9, -.9)) # kept inside the window
+		x0, y0 = ex.menu['origin']
+		self.assertLessEqual(x0 + ex.menu['width'], 1.)
+		self.assertIn('Resolution of 3 surfaces (now 4)', [t for t, a in ex.menu['items']])
+		self.assertTrue(ex.key('x'))
+		self.assertIsNone(ex.menu)
+
+	def test_resolution(self):
+		ex = self.ex
+		p, s = self.entry(self.plate), self.entry(self.side)
+		ex.click(p); ex.click(s, shift=True)
+		ex.key('f')
+		old_flux = N.sum(p.meshes[0].flux*(2./4)**2) # flux density x face area: absorbed power
+		k = ex.registry.index(p)
+		ex.set_resolution([p], 10)
+		new = ex.registry[k]
+		self.assertIsNot(new, p)
+		self.assertIs(new.surface, self.plate)
+		self.assertEqual(len(new.meshes[0].flux), 100)
+		N.testing.assert_allclose(N.sum(new.meshes[0].flux*(2./10)**2), old_flux)
+		self.assertEqual(new.node.getName().getString(), 'tracer_sfc_%i' % k)
+		self.assertEqual(ex.selection, [new, s])
+		self.assertEqual(ex.group, [new, s])
+		self.assertIs(ex.groups[0][1][0], new)
+		# The new node replaced the old one in the scene and is coloured.
+		search = coin.SoSearchAction()
+		search.setNode(p.node)
+		search.apply(self.r.r)
+		self.assertIsNone(search.getPath())
+		search.setNode(new.node)
+		search.apply(self.r.r)
+		self.assertIsNotNone(search.getPath())
+		self.assertEqual(new.meshes[0].material.diffuseColor.getNum(), 100)
+		self.assertEqual((ex.vmin, ex.vmax), ex.data_range()) # limits followed (not set by hand)
+		self.assertEqual(ex.resolution_of(new), 10)
+		ex.click(new)
+		self.assertIn('  resolution: 10', ex.info_lines())
+		ex.click(s, shift=True)
+		# From the menu: the selection, since the surface is in it.
+		ex.open_menu(new, (0., 0.))
+		texts = [t for t, a in ex.menu['items']]
+		self.assertIn('Resolution of 2 surfaces (now mixed)', texts)
+		ex.set_limits(vmin=1.)
+		ex.menu_choose(texts.index('  20'))
+		self.assertEqual([len(e.meshes[0].flux) for e in ex.selection], [400, 400])
+		self.assertEqual(ex.vmin, 1.) # set by hand: kept
+
 if __name__ == '__main__':
 	unittest.main()

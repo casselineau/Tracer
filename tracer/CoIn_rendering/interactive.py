@@ -3,27 +3,35 @@ Interactive exploration of a scene in the Coin3D viewer: surface picking with in
 and fluxmaps of a surface or a group of surfaces on one colour scale, with a colour bar and
 limits changed from the keyboard. Opened by Renderer.explore().
 
-In the examiner viewer, Esc switches between orbiting (mouse moves the camera) and selecting
-(mouse and keys go to the scene). In selection mode:
+Tab switches the viewer between viewing (the mouse moves the camera; a faint blue fade
+along the window frame shows this mode) and selection. Esc no longer switches modes.
 
-	click           select the surface under the pointer and show its information
-	shift+click     add or remove a surface
+	click           select the surface under the pointer and show its information (selection mode)
+	shift+click     add or remove a surface (selection mode)
+	right-click     context menu, in both modes: select the surface, its object or one of its
+	                assemblies; show the fluxmap; change the mesh and fluxmap resolution of the
+	                surface (or of the selection, if the surface is in it) and re-render
 	o / a           widen the selection to the object / the assembly of the last clicked
 	                surface (a again: one assembly up)
 	1 .. 9          select a group given in Python, and show its fluxmap
 	f               show or hide the fluxmap of the selection (it becomes the group)
 	[ / ]           vmin down / up by 5 % of the group's flux range
 	- / = (+)       vmax down / up
-	v / V           type vmin / vmax, Enter applies, any other key cancels
+	v / V           type vmin / vmax (also: click the vmin or vmax label of the colour bar);
+	                Enter applies, Esc or another key cancels
+	drag the bar    move the colour bar
 	r               reset vmin and vmax to the group's flux range
 	c               clear the selection
 	h               show or hide this help
 
+Keys and the colour bar work in both modes once the viewer is attached (Renderer.explore()).
+
 Fluxmap faces are drawn unlit by default, so that their colours are exactly those of the
 colour bar (Renderer.explore(lit=True) shades them with the scene lights).
 
-Explorer holds the state and is driven through click() and key(), which take no Coin events:
-the Coin callbacks only translate events into these calls.
+Explorer holds the state and is driven through click(), key(), mouse_press(), mouse_move(),
+mouse_release() and menu_choose(), which take no Coin events: the callbacks only translate
+events into these calls.
 """
 import numpy as N
 from pivy import coin
@@ -34,12 +42,14 @@ from tracer.object import AssembledObject
 __all__ = ['Explorer', 'surface_info', 'entry_for_path']
 
 HELP = [
-	'Esc: orbit / select mode',
+	'Tab: view / select mode',
 	'click: select, shift+click: add/remove',
+	'right-click: menu (selection, resolution)',
 	'o / a: widen to object / assembly',
 	'1-9: groups, f: fluxmap of selection',
 	'[ ]: vmin -/+,  - =: vmax -/+',
-	'v / V: type vmin / vmax, Enter',
+	'v / V or click a limit: type it, Enter',
+	'drag the colour bar to move it',
 	'r: reset limits, c: clear, h: help',
 ]
 
@@ -167,25 +177,40 @@ class Explorer(object):
 	groups - None or a dict {name: list of Surface, AssembledObject or Assembly}, bound to
 		keys 1..9 in order.
 	vmin, vmax - colour scale limits for the first fluxmap shown (None: its data range).
-	trans - fluxmap transparency, as in Surface.get_scene_graph() (True or False).
+	trans - transparency mode the geometry was built with (False, True or 'quarter'); True:
+		fluxmap faces are more transparent where the flux is lower.
 	label - title of the colour bar.
 	background - RGB background colour, for the text colour.
 	cmap - matplotlib colour map name.
 	lit - shade fluxmap faces with the scene lights. False (default): unlit, so that face
 		colours are exactly those of the colour bar.
+	scene_root - the scene graph holding the geometry, where surfaces are rebuilt when their
+		resolution changes (set_resolution()).
+	resolution - resolution the geometry was built with (None: each geometry's default).
+	infinite_size - as in Surface.get_scene_graph(), for rebuilt surfaces.
 
 	Nodes: self.events (an SoEventCallback, to put in the scene graph) and self.overlay
-	(screen overlays: info panel, colour bar, status line, help), drawn by self.overlay_node,
-	a node to put at the end of the scene graph.
+	(screen overlays: info panel, colour bar, status line, help, context menu, viewing-mode
+	fade), drawn by self.overlay_node, a node to put at the end of the scene graph.
+	attach(viewer) connects the viewer's raw events (Tab, right-click menu, colour bar).
 	"""
+	RESOLUTIONS = (5, 10, 20, 40, 80, 160)
+	CHAR_PX, LINE_PX = 7., 16. # text metrics of the overlay font, for hit tests and layout
+
 	def __init__(self, registry, groups=None, vmin=None, vmax=None, trans=False, label='Flux',
-			background=(.9, .9, .8), cmap='viridis', lit=False):
+			background=(.9, .9, .8), cmap='viridis', lit=False, scene_root=None, resolution=None,
+			infinite_size=None):
 		self.registry = registry
 		self.lit = lit
 		self._unlit_switches = {}
-		self.trans = trans
+		self.build_trans = trans
+		self.trans = trans is True
 		self.label = label
 		self.cmap = cmap
+		self.scene_root = scene_root
+		self.default_resolution = resolution
+		self.infinite_size = infinite_size
+		self.resolutions = {} # id(surface): resolution set from the viewer
 		self.groups = []
 		for name, members in (groups or {}).items():
 			self.groups.append((name, self.entries_of(members)))
@@ -197,9 +222,17 @@ class Explorer(object):
 		self.group = []        # entries whose fluxmap is shown
 		self.vmin, self.vmax = vmin, vmax
 		self._initial_limits = (vmin, vmax)
+		self._auto_limits = vmin is None and vmax is None
 		self.typing = None     # None, or ['vmin' | 'vmax', text]
 		self.message = ''
 		self.show_help = False
+		self.viewer = None
+		self._viewing = True   # without a viewer (tests, screenshots)
+		self.fade_without_viewer = False
+		self.menu = None       # None, or dict(items=[(text, action)], origin=(x, y), hover=index)
+		self.bar_offset = N.zeros(2)
+		self._drag = None      # None, or (start position, start offset) of a colour bar drag
+		self.size = (800, 600) # viewport size in pixels, updated when drawn
 		self._colored = set()
 		self._outlines = {}
 		lum = .2126*background[0] + .7152*background[1] + .0722*background[2]
@@ -239,6 +272,22 @@ class Explorer(object):
 			self.selection, self.current = [entry], entry
 		self.update()
 
+	@staticmethod
+	def _container_label(kind, c, index=False):
+		"""e.g. "object AssembledObject 2 'dish'"; index: its index in its parent, None for the top one."""
+		label = type(c).__name__
+		if index is None:
+			label = 'top ' + label
+		elif index is not False:
+			label += ' %i' % index
+		return '%s %s%s' % (kind, label, " '%s'" % c.name if getattr(c, 'name', None) else '')
+
+	def select_container(self, container, kind='assembly'):
+		self.selection = self.entries_in(container)
+		n = len(self.selection)
+		self.message = '%s: %i surface%s' % (self._container_label(kind, container), n, 's' if n != 1 else '')
+		self.update()
+
 	def widen(self, kind):
 		"""Select every surface of the object ('object') or assembly ('assembly') of the last clicked surface."""
 		if self.current is None:
@@ -258,12 +307,8 @@ class Explorer(object):
 				container = asms[-self.asm_level]
 		if container is None:
 			self.message = 'no %s' % kind
-		else:
-			self.selection = self.entries_in(container)
-			n = len(self.selection)
-			self.message = '%s %s%s: %i surface%s' % (kind, type(container).__name__,
-				" '%s'" % container.name if getattr(container, 'name', None) else '', n, 's' if n != 1 else '')
-		self.update()
+			return self.update()
+		self.select_container(container, kind)
 
 	def select_group(self, k):
 		if k >= len(self.groups):
@@ -294,6 +339,7 @@ class Explorer(object):
 			dr = self.data_range() or (0., 1.)
 			self.vmin = dr[0] if lo is None else lo
 			self.vmax = dr[1] if hi is None else hi
+			self._auto_limits = lo is None and hi is None
 			if self.vmax <= self.vmin:
 				self.vmax = self.vmin + (abs(self.vmin) or 1.)*1e-6
 		nflux = sum(e.has_flux() for e in self.group)
@@ -329,6 +375,7 @@ class Explorer(object):
 			self.update()
 			return False
 		self.vmin, self.vmax = lo, hi
+		self._auto_limits = False
 		self.message = ''
 		self.update()
 		return True
@@ -351,16 +398,82 @@ class Explorer(object):
 		self.vmin, self.vmax = dr
 		if self.vmax <= self.vmin:
 			self.vmax = self.vmin + (abs(self.vmin) or 1.)*1e-6
+		self._auto_limits = True
 		self.message = ''
+		self.update()
+
+	def start_typing(self, which):
+		if not self.group:
+			self.message = 'no fluxmap shown (f)'
+		else:
+			self.typing = [which, '']
+			self.message = ''
+		self.update()
+
+	# Resolution
+
+	def resolution_of(self, entry):
+		return self.resolutions.get(id(entry.surface), self.default_resolution)
+
+	def set_resolution(self, entries, resolution):
+		"""
+		Rebuild the meshes and fluxmaps of entries with a new resolution (passed to the
+		geometry managers' mesh and get_fluxmap), keeping the selection, group and limits
+		(limits follow the data range if they were not set by hand).
+		"""
+		if self.scene_root is None:
+			raise RuntimeError('set_resolution() needs the scene_root the geometry is in')
+		entries = list(entries)
+		for old in entries:
+			k = self.registry.index(old)
+			search = coin.SoSearchAction()
+			search.setNode(old.node)
+			search.apply(self.scene_root)
+			path = search.getPath()
+			if path is None:
+				continue
+			parent = path.getNodeFromTail(1)
+			tmp = []
+			node = old.surface.get_scene_graph(resolution, False, self.build_trans, None, None, self.infinite_size,
+				registry=tmp, parents=old.parents, index=old.index)
+			if not tmp: # nothing drawn at this resolution: keep the old mesh
+				continue
+			new = tmp[0]
+			node.setName('tracer_sfc_%i' % k)
+			parent.replaceChild(parent.findChild(old.node), node)
+			self.registry[k] = new
+			self.resolutions[id(old.surface)] = resolution
+			for lst in [self.selection, self.group] + [g for name, g in self.groups]:
+				for i, e in enumerate(lst):
+					if e is old:
+						lst[i] = new
+			if self.current is old:
+				self.current = new
+			self._colored.discard(id(old))
+			self._outlines.pop(id(old), None)
+			for m in old.meshes:
+				self._unlit_switches.pop(id(m), None)
+		if self._auto_limits and self.group and self.data_range():
+			self.vmin, self.vmax = self.data_range()
+			if self.vmax <= self.vmin:
+				self.vmax = self.vmin + (abs(self.vmin) or 1.)*1e-6
+		n = len(entries)
+		self.message = 'resolution %s: %i surface%s' % (resolution, n, 's' if n != 1 else '')
 		self.update()
 
 	# Keys
 
 	def key(self, ch):
 		"""
-		A key press: ch is the printable character, or 'Enter', 'Backspace', 'Escape'.
+		A key press: ch is the printable character, or 'Enter', 'Backspace', 'Escape', 'Tab'.
 		Returns True if the key was used (the viewer should then not act on it).
 		"""
+		if ch == 'Tab':
+			self.toggle_viewing()
+			return True
+		if self.menu is not None:
+			self.close_menu()
+			return True
 		if self.typing is not None:
 			which, text = self.typing
 			if ch == 'Enter':
@@ -383,14 +496,10 @@ class Explorer(object):
 				self.message = 'cancelled'
 				self.update()
 			return True
+		if ch == 'Escape':
+			return True # used: the viewer's own Esc mode switch is replaced by Tab
 		if ch in ('v', 'V'):
-			if not self.group:
-				self.message = 'no fluxmap shown (f)'
-				self.update()
-			else:
-				self.typing = ['vmin' if ch == 'v' else 'vmax', '']
-				self.message = ''
-				self.update()
+			self.start_typing('vmin' if ch == 'v' else 'vmax')
 		elif ch == '[':
 			self.step('vmin', -1)
 		elif ch == ']':
@@ -418,6 +527,163 @@ class Explorer(object):
 		else:
 			return False
 		return True
+
+	# Viewing mode
+
+	@property
+	def viewing(self):
+		return self.viewer.isViewing() if self.viewer is not None else self._viewing
+
+	def toggle_viewing(self):
+		if self.viewer is not None:
+			self.viewer.setViewing(not self.viewer.isViewing())
+		else:
+			self._viewing = not self._viewing
+		self.update()
+
+	# Mouse (positions in normalised device coordinates, x and y in [-1, 1])
+
+	def _px(self):
+		"""Size of a pixel in normalised device coordinates."""
+		return 2./max(self.size[0], 1), 2./max(self.size[1], 1)
+
+	def overlay_hit(self, pos):
+		"""What of the overlay is at pos: ('menu', index), ('label', 'vmin' | 'vmax'), ('bar',) or None."""
+		x, y = pos
+		px, py = self._px()
+		if self.menu is not None:
+			x0, y0 = self.menu['origin']
+			w, n = self.menu['width'], len(self.menu['items'])
+			if x0 <= x <= x0 + w and y0 - n*self.LINE_PX*py <= y <= y0:
+				return ('menu', int((y0 - y)/(self.LINE_PX*py)))
+		if not self._bar_on():
+			return None
+		ox, oy = self.bar_offset
+		for which, t, (ax, ay) in (('vmin', self.bar_labels[0], self._label_pos[0]),
+				('vmax', self.bar_labels[2], self._label_pos[2])):
+			ax, ay = ax + ox, ay + oy
+			w = (len(t.string[0].getString()) + 1)*self.CHAR_PX*px
+			if ax - w - 4*px <= x <= ax + 4*px and ay - 5*py <= y <= ay + 15*py:
+				return ('label', which)
+		x0, x1, y0, y1 = self.BAR
+		if x0 + ox - 4*px <= x <= x1 + ox + 4*px and y0 + oy <= y <= y1 + oy + .08:
+			return ('bar',)
+		return None
+
+	def mouse_press(self, pos, button=1, entry=None, shift=False):
+		"""
+		A mouse button press at pos (normalised device coordinates). button 1: left, 2:
+		right; entry: the surface under the pointer, for the context menu. Returns True if
+		the press was used (the viewer should then not act on it).
+		"""
+		hit = self.overlay_hit(pos)
+		if button == 2:
+			self.open_menu(entry, pos)
+			return True
+		if button != 1:
+			return False
+		if self.menu is not None:
+			if hit and hit[0] == 'menu':
+				self.menu_choose(hit[1])
+			else:
+				self.close_menu()
+			return True
+		if hit and hit[0] == 'label':
+			self.start_typing(hit[1])
+			return True
+		if hit and hit[0] == 'bar':
+			self._drag = (N.array(pos, dtype=float), self.bar_offset.copy())
+			return True
+		if self.typing is not None:
+			self.typing = None
+			self.message = 'cancelled'
+			self.update()
+		return False
+
+	def mouse_move(self, pos):
+		if self._drag is not None:
+			start, off = self._drag
+			self.bar_offset = off + (N.array(pos, dtype=float) - start)
+			self._place_bar()
+			return True
+		if self.menu is not None:
+			hit = self.overlay_hit(pos)
+			hover = hit[1] if hit and hit[0] == 'menu' else None
+			if hover != self.menu.get('hover'):
+				self.menu['hover'] = hover
+				self._draw_menu_hover()
+			return True
+		return False
+
+	def mouse_release(self, pos, button=1):
+		if button == 1 and self._drag is not None:
+			self.mouse_move(pos)
+			self._drag = None
+			return True
+		return button == 2
+
+	# Context menu
+
+	def menu_items(self, entry):
+		"""Lines of the context menu for a surface (entry) or for empty space (None): (text, action or None)."""
+		items = []
+		if entry is not None:
+			s = entry.surface
+			items.append(('Surface' + (" '%s'" % s.name if getattr(s, 'name', None) else '') +
+				' (%s)' % type(s.get_geometry_manager()).__name__, None))
+			items.append(('  Select surface', lambda: self.click(entry)))
+			items.append(('  Add / remove from selection', lambda: self.click(entry, shift=True)))
+			def pick(c, kind):
+				def act():
+					self.current = entry
+					self.select_container(c, kind)
+				return act
+			for c, k in reversed(entry.parents):
+				kind = 'object' if isinstance(c, AssembledObject) else 'assembly'
+				items.append(('  Select ' + self._container_label(kind, c, k), pick(c, kind)))
+			targets = self.selection if entry in self.selection else [entry]
+		else:
+			items.append(('Scene', None))
+			items.append(('  Clear selection', lambda: self.click(None)))
+			targets = list(self.registry)
+		if self.selection:
+			shown = self.group and set(map(id, self.group)) == set(map(id, self.selection))
+			items.append(('  %s fluxmap of the selection' % ('Hide' if shown else 'Show'), self.toggle_flux))
+		res = set(self.resolution_of(e) for e in targets)
+		cur = res.pop() if len(res) == 1 else 'mixed'
+		what = 'surface' if len(targets) == 1 else '%i surfaces' % len(targets)
+		items.append(('Resolution of %s (now %s)' % (what, 'default' if cur is None else cur), None))
+		for r in self.RESOLUTIONS:
+			items.append(('  %i%s' % (r, '   <' if r == cur else ''), lambda r=r, t=targets: self.set_resolution(t, r)))
+		items.append(('Close', self.close_menu))
+		return items
+
+	def open_menu(self, entry, pos):
+		self.typing = None
+		items = self.menu_items(entry)
+		px, py = self._px()
+		w = (max(len(t) for t, a in items) + 2)*self.CHAR_PX*px
+		h = len(items)*self.LINE_PX*py
+		x = min(max(pos[0], -1.), 1. - w)
+		y = max(min(pos[1], 1.), -1. + h)
+		self.menu = dict(items=items, origin=(x, y), width=w, hover=None, entry=entry)
+		self._draw_menu()
+		self.update()
+
+	def close_menu(self):
+		self.menu = None
+		self._draw_menu()
+		self.update()
+
+	def menu_choose(self, i):
+		items = self.menu['items']
+		action = items[i][1] if 0 <= i < len(items) else None
+		if action is None:
+			return # a title line
+		self.menu = None
+		self._draw_menu()
+		action()
+		self.update()
 
 	# Scene updates
 
@@ -529,16 +795,50 @@ class Explorer(object):
 
 	# Overlays
 
-	def _text(self, x, y, justification=coin.SoText2.LEFT):
+	BAR = (.86, .90, -.55, .55) # colour bar x0, x1, y0, y1 before its offset
+	HIGHLIGHT = (1., .45, 0.)
+
+	def _text(self, x, y, justification=coin.SoText2.LEFT, parent=None, material=False):
 		sep = coin.SoSeparator()
 		tr = coin.SoTranslation()
 		tr.translation = (x, y, 0.)
 		sep.addChild(tr)
+		if material:
+			mat = coin.SoMaterial()
+			mat.diffuseColor = self.text_rgb
+			sep.addChild(mat)
 		t = coin.SoText2()
 		t.justification = justification
 		sep.addChild(t)
-		self.overlay.addChild(sep)
-		return t
+		(self.overlay if parent is None else parent).addChild(sep)
+		return (t, mat) if material else t
+
+	@staticmethod
+	def _rgba(rgb, alpha):
+		r, g, b = (int(round(255*c)) for c in rgb)
+		return (r << 24) | (g << 16) | (b << 8) | int(round(255*alpha))
+
+	def _quads(self, parent):
+		"""A node set for quads with per-vertex RGBA: returns its SoVertexProperty and SoFaceSet."""
+		vp = coin.SoVertexProperty()
+		vp.materialBinding = coin.SoVertexProperty.PER_VERTEX
+		fs = coin.SoFaceSet()
+		fs.vertexProperty = vp
+		parent.addChild(fs)
+		return vp, fs
+
+	@staticmethod
+	def _set_quads(vp, fs, quads, colors):
+		"""quads: (n, 4, 2) corners; colors: (n, 4) packed RGBA."""
+		quads = N.asarray(quads, dtype=float).reshape(-1, 2)
+		pts = N.c_[quads, N.zeros(len(quads))]
+		vp.vertex.setValues(0, len(pts), pts.tolist())
+		vp.vertex.setNum(len(pts))
+		cols = [int(c) for c in N.ravel(colors)]
+		vp.orderedRGBA.setValues(0, len(cols), cols)
+		vp.orderedRGBA.setNum(len(cols))
+		fs.numVertices.setValues(0, len(pts)//4, [4]*(len(pts)//4))
+		fs.numVertices.setNum(len(pts)//4)
 
 	def _build_overlay(self):
 		self.overlay = coin.SoSeparator()
@@ -550,12 +850,24 @@ class Explorer(object):
 		cam.position = (0., 0., 5.)
 		cam.nearDistance, cam.farDistance = 1., 10.
 		self.overlay.addChild(cam)
+		db = coin.SoDepthBuffer() # drawn in order, each over the previous
+		db.test = False
+		db.write = False
+		self.overlay.addChild(db)
 		lm = coin.SoLightModel()
 		lm.model = coin.SoLightModel.BASE_COLOR
 		self.overlay.addChild(lm)
 		font = coin.SoFont()
 		font.size = 13.
 		self.overlay.addChild(font)
+
+		# Viewing-mode fade: bands along the window frame, from translucent to transparent.
+		self.fade_switch = coin.SoSwitch()
+		fade = coin.SoSeparator()
+		self._fade_nodes = self._quads(fade)
+		self.fade_switch.addChild(fade)
+		self.overlay.addChild(self.fade_switch)
+
 		mat = coin.SoMaterial()
 		mat.diffuseColor = self.text_rgb
 		self.overlay.addChild(mat)
@@ -563,12 +875,16 @@ class Explorer(object):
 		self.status_text = self._text(-.98, -.95)
 		self.help_text = self._text(.98, -.70, coin.SoText2.RIGHT)
 
-		# Colour bar: a quad strip with per-vertex colours, and its labels.
+		# Colour bar: a quad strip with per-vertex colours, and its labels, moved together.
 		self.bar_switch = coin.SoSwitch()
+		group = coin.SoSeparator()
+		self.bar_translation = coin.SoTranslation()
+		group.addChild(self.bar_translation)
 		bar = coin.SoSeparator()
-		x0, x1, y0, y1, nseg = .86, .90, -.55, .55, 32
+		x0, x1, y0, y1 = self.BAR
+		nseg = 32
 		ys = N.linspace(y0, y1, nseg + 1)
-		pts = N.c_[N.repeat([x0, x1], 1)[None].repeat(nseg + 1, 0).reshape(-1), N.repeat(ys, 2), N.zeros(2*(nseg + 1))]
+		pts = N.c_[N.tile([x0, x1], nseg + 1), N.repeat(ys, 2), N.zeros(2*(nseg + 1))]
 		co = coin.SoCoordinate3()
 		co.point.setValues(0, len(pts), pts.tolist())
 		bar.addChild(co)
@@ -584,11 +900,20 @@ class Explorer(object):
 		qm.verticesPerRow = 2
 		qm.verticesPerColumn = nseg + 1
 		bar.addChild(qm)
-		self.bar_switch.addChild(bar)
+		group.addChild(bar)
+		self._label_pos = [(x0 - .02, y) for y in (y0, .5*(y0 + y1), y1)]
+		labels = [self._text(x, y, coin.SoText2.RIGHT, group, material=True) for x, y in self._label_pos]
+		self.bar_labels = [t for t, m in labels]
+		self.bar_label_materials = [m for t, m in labels]
+		self.bar_title = self._text(.5*(x0 + x1), y1 + .06, coin.SoText2.CENTER, group)
+		self.bar_range = self._text(x1 + .08, y0 - .08, coin.SoText2.RIGHT, group)
+		self.bar_switch.addChild(group)
 		self.overlay.addChild(self.bar_switch)
-		self.bar_labels = [self._text(.84, y, coin.SoText2.RIGHT) for y in (y0, .5*(y0 + y1), y1)]
-		self.bar_title = self._text(.88, y1 + .06, coin.SoText2.CENTER)
-		self.bar_range = self._text(.98, y0 - .08, coin.SoText2.RIGHT)
+
+		# Context menu, rebuilt when opened.
+		self.menu_root = coin.SoSeparator()
+		self.overlay.addChild(self.menu_root)
+		self._menu_hover_nodes = None
 
 		# Drawn with its own render action, from a callback under an annotation (after the
 		# scene, transparent objects included): the overlay is not part of the scene for
@@ -598,13 +923,77 @@ class Explorer(object):
 		cb.setCallback(self._draw_overlay)
 		self.overlay_node.addChild(cb)
 		self._overlay_action = None
+		self._layout()
+
+	def _layout(self, size=None):
+		"""Geometry that depends on the viewport size in pixels: the viewing-mode fade."""
+		if size is not None:
+			self.size = tuple(int(s) for s in size)
+		px, py = self._px()
+		wx, wy = 28*px, 28*py
+		edge, inner = self._rgba((.15, .35, .85), .32), self._rgba((.15, .35, .85), 0.)
+		quads = [
+			[(-1, -1), (1, -1), (1 - wx, -1 + wy), (-1 + wx, -1 + wy)],  # bottom
+			[(1, -1), (1, 1), (1 - wx, 1 - wy), (1 - wx, -1 + wy)],      # right
+			[(1, 1), (-1, 1), (-1 + wx, 1 - wy), (1 - wx, 1 - wy)],      # top
+			[(-1, 1), (-1, -1), (-1 + wx, -1 + wy), (-1 + wx, 1 - wy)],  # left
+		]
+		self._set_quads(*self._fade_nodes, quads, [[edge, edge, inner, inner]]*4)
+
+	def _place_bar(self):
+		self.bar_translation.translation = (float(self.bar_offset[0]), float(self.bar_offset[1]), 0.)
+
+	def _draw_menu(self):
+		self.menu_root.removeAllChildren()
+		self._menu_hover_nodes = None
+		if self.menu is None:
+			return
+		px, py = self._px()
+		x0, y0 = self.menu['origin']
+		w, lh = self.menu['width'], self.LINE_PX*py
+		items = self.menu['items']
+		h = len(items)*lh
+		bg = self._quads(self.menu_root)
+		frame = self._rgba((.55, .55, .55), 1.)
+		fill = self._rgba((.98, .98, .96), .94)
+		self._set_quads(*bg, [
+			[(x0 - px, y0 - h - py), (x0 + w + px, y0 - h - py), (x0 + w + px, y0 + py), (x0 - px, y0 + py)],
+			[(x0, y0 - h), (x0 + w, y0 - h), (x0 + w, y0), (x0, y0)]], [[frame]*4, [fill]*4])
+		self._menu_hover_nodes = self._quads(self.menu_root)
+		self._draw_menu_hover()
+		for i, (text, action) in enumerate(items):
+			t, mat = self._text(x0 + 6*px, y0 - (i + 1)*lh + 4*py, coin.SoText2.LEFT, self.menu_root, material=True)
+			mat.diffuseColor = (0., 0., 0.) if action is not None else (.35, .35, .35)
+			self._set_lines(t, [text])
+
+	def _draw_menu_hover(self):
+		if self._menu_hover_nodes is None:
+			return
+		i = self.menu.get('hover') if self.menu else None
+		if i is None or self.menu['items'][i][1] is None:
+			self._set_quads(*self._menu_hover_nodes, N.zeros((0, 4, 2)), [])
+			return
+		px, py = self._px()
+		x0, y0 = self.menu['origin']
+		w, lh = self.menu['width'], self.LINE_PX*py
+		c = self._rgba(self.HIGHLIGHT, .35)
+		self._set_quads(*self._menu_hover_nodes, [[(x0, y0 - (i + 1)*lh), (x0 + w, y0 - (i + 1)*lh),
+			(x0 + w, y0 - i*lh), (x0, y0 - i*lh)]], [[c]*4])
 
 	def _draw_overlay(self, userdata, action):
 		if not action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
 			return
 		vp = coin.SoViewportRegionElement.get(action.getState())
+		size = tuple(vp.getViewportSizePixels())
+		if size != self.size:
+			self._layout(size)
+			if self.menu is not None:
+				self._draw_menu()
+		if self.viewer is not None and (self.fade_switch.whichChild.getValue() == coin.SO_SWITCH_ALL) != self.viewing:
+			self._update_overlay() # mode switched from the viewer's own controls
 		if self._overlay_action is None:
 			self._overlay_action = coin.SoGLRenderAction(vp)
+			self._overlay_action.setTransparencyType(coin.SoGLRenderAction.BLEND)
 		self._overlay_action.setViewportRegion(vp)
 		try:
 			from tracer.CoIn_rendering.rendering import _libgl
@@ -636,14 +1025,17 @@ class Explorer(object):
 				return ['%i surfaces selected' % len(self.selection)]
 			return []
 		lines = surface_info(self.current)
+		res = self.resolution_of(self.current)
+		lines.insert(1, '  resolution: %s' % ('default' if res is None else res))
 		if len(self.selection) > 1:
 			lines = ['%i surfaces selected; last clicked:' % len(self.selection)] + lines
 		return lines
 
 	def status_line(self):
+		mode = 'VIEW (Tab: select)' if self.viewing else 'SELECT (Tab: view)'
 		if self.typing is not None:
-			return '%s = %s_   (Enter: apply, other key: cancel)' % tuple(self.typing)
-		parts = []
+			return '%s | %s = %s_   (Enter: apply, Esc or other key: cancel)' % ((mode,) + tuple(self.typing))
+		parts = [mode]
 		if self.group:
 			parts.append('fluxmap: %i surface%s, vmin %s, vmax %s' % (len(self.group),
 				's' if len(self.group) > 1 else '', _fmt(self.vmin), _fmt(self.vmax)))
@@ -652,16 +1044,29 @@ class Explorer(object):
 		parts.append('h: help')
 		return ' | '.join(parts)
 
+	def _bar_on(self):
+		return bool(self.group) and any(e.has_flux() for e in self.group)
+
 	def _update_overlay(self):
+		# The fade tells the mode of a live viewer: not drawn without one (e.g. in screenshots).
+		fade = self.viewing and (self.viewer is not None or self.fade_without_viewer)
+		self.fade_switch.whichChild = coin.SO_SWITCH_ALL if fade else coin.SO_SWITCH_NONE
 		self._set_lines(self.info_text, self.info_lines())
 		self._set_lines(self.status_text, [self.status_line()])
 		self._set_lines(self.help_text, HELP if self.show_help else [''])
-		on = bool(self.group) and any(e.has_flux() for e in self.group)
+		on = self._bar_on()
 		self.bar_switch.whichChild = coin.SO_SWITCH_ALL if on else coin.SO_SWITCH_NONE
+		self._place_bar()
 		if on:
 			vals = (self.vmin, .5*(self.vmin + self.vmax), self.vmax)
-			for t, v in zip(self.bar_labels, vals):
-				self._set_lines(t, [_fmt(float('%.4g' % v))])
+			for i, (t, m, v) in enumerate(zip(self.bar_labels, self.bar_label_materials, vals)):
+				which = ('vmin', None, 'vmax')[i]
+				if self.typing is not None and self.typing[0] == which:
+					self._set_lines(t, [self.typing[1] + '_'])
+					m.diffuseColor = self.HIGHLIGHT
+				else:
+					self._set_lines(t, [_fmt(float('%.4g' % v))])
+					m.diffuseColor = self.text_rgb
 			self._set_lines(self.bar_title, [self.label])
 			dr = self.data_range()
 			self._set_lines(self.bar_range, ['data %s to %s' % (_fmt(float('%.4g' % dr[0])), _fmt(float('%.4g' % dr[1])))] if dr else [''])
@@ -669,7 +1074,7 @@ class Explorer(object):
 			for t in self.bar_labels + [self.bar_title, self.bar_range]:
 				self._set_lines(t, [''])
 
-	# Coin events
+	# Coin events (scene graph: select mode, without attach())
 
 	def _build_events(self):
 		self.events = coin.SoEventCallback()
@@ -687,18 +1092,86 @@ class Explorer(object):
 
 	_SPECIAL = None
 
+	@classmethod
+	def _key_name(cls, ev):
+		if cls._SPECIAL is None:
+			K = coin.SoKeyboardEvent
+			cls._SPECIAL = {K.RETURN: 'Enter', K.PAD_ENTER: 'Enter', K.BACKSPACE: 'Backspace',
+				K.ESCAPE: 'Escape', K.TAB: 'Tab'}
+		ch = cls._SPECIAL.get(ev.getKey())
+		if ch is None:
+			ch = ev.getPrintableCharacter()
+			if not ch or ch == '\x00':
+				return None
+		return ch
+
 	def _on_key(self, userdata, node):
 		ev = node.getEvent()
 		if ev.getState() != coin.SoButtonEvent.DOWN:
 			return
-		if Explorer._SPECIAL is None:
-			K = coin.SoKeyboardEvent
-			Explorer._SPECIAL = {K.RETURN: 'Enter', K.PAD_ENTER: 'Enter', K.BACKSPACE: 'Backspace',
-				K.ESCAPE: 'Escape'}
-		ch = Explorer._SPECIAL.get(ev.getKey())
-		if ch is None:
-			ch = ev.getPrintableCharacter()
-			if not ch or ch == '\x00':
-				return
-		if self.key(ch):
+		ch = self._key_name(ev)
+		if ch is not None and self.key(ch):
 			node.setHandled()
+
+	# Viewer events (raw, before the viewer: both modes)
+
+	def attach(self, viewer):
+		"""
+		Take the viewer's events before it does: Tab switches viewing and selection (Esc no
+		longer does), right-click opens the context menu, the colour bar can be dragged and
+		its vmin and vmax labels clicked to type a value, and keys work in both modes.
+		"""
+		from pivy.gui import soqt
+		self.viewer = viewer
+		viewer.setPopupMenuEnabled(False)
+		self._devices = (soqt.SoQtKeyboard(), soqt.SoQtMouse())
+		viewer.setEventCallback(self._on_raw_event, None)
+		self.update()
+
+	def _pick(self, pixel):
+		"""Registry entry of the surface at a viewport pixel, picked in the viewer's scene."""
+		pa = coin.SoRayPickAction(self.viewer.getViewportRegion())
+		pa.setPoint(coin.SbVec2s(int(pixel[0]), int(pixel[1])))
+		pa.apply(self.viewer.getSceneManager().getSceneGraph())
+		pp = pa.getPickedPoint()
+		return entry_for_path(self.registry, pp.getPath()) if pp is not None else None
+
+	def _on_raw_event(self, userdata, qevent):
+		try:
+			ev = None
+			for dev in self._devices:
+				ev = dev.translateEvent(qevent)
+				if ev is not None:
+					break
+			if ev is None:
+				return False
+			vp = self.viewer.getViewportRegion()
+			size = tuple(vp.getViewportSizePixels())
+			if size != self.size:
+				self._layout(size)
+			if ev.isOfType(coin.SoKeyboardEvent.getClassTypeId()):
+				ch = self._key_name(ev)
+				if ch is None:
+					return False
+				if ev.getState() != coin.SoButtonEvent.DOWN:
+					return ch in ('Tab', 'Escape') # their releases too, or the viewer acts on them
+				return self.key(ch)
+			p = ev.getPosition()
+			pixel = (p[0], p[1])
+			pos = (2.*pixel[0]/max(size[0], 1) - 1., 2.*pixel[1]/max(size[1], 1) - 1.)
+			if ev.isOfType(coin.SoMouseButtonEvent.getClassTypeId()):
+				button = {coin.SoMouseButtonEvent.BUTTON1: 1, coin.SoMouseButtonEvent.BUTTON2: 2}.get(ev.getButton())
+				if button is None:
+					return False
+				if ev.getState() == coin.SoButtonEvent.DOWN:
+					entry = self._pick(pixel) if button == 2 else None
+					return self.mouse_press(pos, button, entry, ev.wasShiftDown())
+				return self.mouse_release(pos, button)
+			if ev.isOfType(coin.SoLocation2Event.getClassTypeId()):
+				return self.mouse_move(pos)
+		except Exception as e: # never let an error escape into the Qt event loop
+			import traceback
+			traceback.print_exc()
+			self.message = 'error: %s' % e
+			self.update()
+		return False
