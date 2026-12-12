@@ -5,6 +5,23 @@
 
 import numpy as N
 
+def resolution_pair(resolution, default=40, factors=(1, 1), minimum=1):
+	"""
+	Bin counts (n1, n2) along the two directions of a mesh. A number r gives
+	(r*factors[0], r*factors[1]); a pair is taken as it is; None means the default number.
+	Each count is at least minimum.
+	"""
+	if resolution is None:
+		resolution = default
+	if N.ndim(resolution) == 0:
+		r = int(resolution)
+		n = (r*factors[0], r*factors[1])
+	else:
+		n = tuple(int(v) for v in resolution)
+		if len(n) != 2:
+			raise ValueError('a resolution is a number or a pair of numbers, not %r' % (resolution,))
+	return max(n[0], minimum), max(n[1], minimum)
+
 class GeometryManager(object):
 	"""
 	Base class of all geometry managers. It owns the coordinate handling of the
@@ -141,8 +158,26 @@ class GeometryManager(object):
 		"""
 		if not hasattr(self, 'mesh'):
 			return []
-		if resolution is not None:
-			resolution = int(resolution)
-		return self.mesh(resolution)
+		return self.mesh(self.normal_resolution(resolution))
+
+	# Names of the two mesh directions when the resolution can be a pair (n1, n2) of bin
+	# counts along them, e.g. ('height', 'angle'); None when it is one number only.
+	resolution_axes = None
+
+	def normal_resolution(self, resolution):
+		"""
+		The resolution as this geometry takes it: None, an int, or for geometries with
+		resolution_axes a pair of ints. A pair given to a geometry without them becomes its
+		larger value.
+		"""
+		if resolution is None:
+			return None
+		if N.ndim(resolution) == 0:
+			return int(resolution)
+		pair = tuple(int(v) for v in resolution)
+		if len(pair) != 2:
+			raise ValueError('a resolution is a number or a pair of numbers, not %r' % (resolution,))
+		return pair if self.resolution_axes else max(pair)
+
 
 

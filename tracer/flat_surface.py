@@ -5,7 +5,7 @@
 # [1]http://www.siggraph.org/education/materials/HyperGraph/raytrace/rayplane_intersection.htm
 
 import numpy as N
-from tracer.geometry_manager import GeometryManager
+from tracer.geometry_manager import GeometryManager, resolution_pair
 
 class FlatGeometryManager(GeometryManager):
 	"""
@@ -77,7 +77,11 @@ class RectPlateGM(FiniteFlatGM):
 	"""
 	Trims the infinite flat surface by marking rays whose intersection with
 	the surface are outside the given width and height.
+
+	resolution: a number of bins along x and y, or a pair (bins along x, bins along y).
 	"""
+	resolution_axes = ('x', 'y')
+
 	def __init__(self, width, height):
 		"""
 		Arguments:
@@ -111,13 +115,7 @@ class RectPlateGM(FiniteFlatGM):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
-		if resolution == None:
-			resolution = 40
-		#points = N.ceil(resolution*self._half_dims.reshape(-1)*2)
-		#points[points < 2] = 2 # At least the edges of the range.
-		xs = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys = N.linspace(-self._half_dims[1,0], self._half_dims[1,0], resolution+1)
-		
+		xs, ys = self._bins(resolution)
 		x, y = N.broadcast_arrays(xs[:,None], ys)
 		z = N.zeros_like(x)
 
@@ -127,22 +125,20 @@ class RectPlateGM(FiniteFlatGM):
 		'''
 		Cartesian mesh for flat rectangular surfaces
 		'''
-		if resolution is None:
-			resolution = 40 # as in mesh()
-		resolution = int(resolution)
-		xs = N.linspace(-self._half_dims[0,0], self._half_dims[0,0], resolution+1)
-		ys = N.linspace(-self._half_dims[1,0], self._half_dims[1,0], resolution+1)
-
+		xs, ys = self._bins(resolution)
 		eners = N.histogram2d(local_coords[0], local_coords[1], bins=[xs, ys], weights=eners)[0]
-		dxs = N.tile(N.abs(xs[1:]-xs[:-1]), (len(ys)-1,1))
-		dys = N.tile(N.abs(ys[1:]-ys[:-1]), (len(xs)-1,1)).T
-		areas = dxs*dys
-		
-		flux = eners/areas
-		
-		return N.hstack(flux)
+		areas = N.outer(N.diff(xs), N.diff(ys))
+		return N.hstack(eners/areas)
+
+	def _bins(self, resolution):
+		"""Bin edges along x and y of mesh() and get_fluxmap() (default 40 x 40)."""
+		nx, ny = resolution_pair(resolution)
+		hx, hy = self._half_dims[0,0], self._half_dims[1,0]
+		return N.linspace(-hx, hx, nx+1), N.linspace(-hy, hy, ny+1)
 
 class ExtrudedRectPlateGM(RectPlateGM):
+
+	resolution_axes = None # its mesh() takes one number
 
 	def __init__(self, width, height, extr_center, extr_width, extr_height):
 		'''
@@ -250,6 +246,8 @@ class ExtrudedRectPlateGM(RectPlateGM):
 
 class PerforatedRectPlateGM(RectPlateGM):
 
+	resolution_axes = None # its mesh() takes one number
+
 	def __init__(self, width, height, extr_centers, extr_radii):
 		'''
 		extr_centers (n,2) is an array of n 2 component centers of circular perforations, in local coordinates (one row per perforation).
@@ -344,7 +342,12 @@ class RoundPlateGM(FiniteFlatGM):
 	"""
 	Trims the infinite flat surface by marking as missing the rays falling
 	outside the given external radius or inside the internal radius.
+
+	resolution: a number of bins along the radius and around, or a pair (radial bins,
+	angular bins).
 	"""
+	resolution_axes = ('radius', 'angle')
+
 	def __init__(self, Re, Ri = None):
 		"""
 		Arguments:
@@ -387,16 +390,7 @@ class RoundPlateGM(FiniteFlatGM):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
-		# Generate a circular-edge mesh using polar coordinates.		
-		# Make the circumferential points at the requested resolution.
-		if resolution == None:
-			resolution = 40
-		angs = N.r_[0.:2.*N.pi+2.*N.pi/resolution:2.*N.pi/resolution]
-		if self._Ri != None:
-			rs = self._Ri+(self._Re-self._Ri)/resolution*N.arange(0, resolution+1)
-		else:
-			rs = self._Re/resolution*N.arange(0, resolution+1)
-   
+		rs, angs = self._polar_bins(resolution)
 		x = N.outer(rs, N.cos(angs))
 		y = N.outer(rs, N.sin(angs))
 		z = N.zeros_like(x)
@@ -404,31 +398,27 @@ class RoundPlateGM(FiniteFlatGM):
 		return x, y, z
 
 	def get_fluxmap(self, eners, local_coords, resolution):
-		if resolution == None:
-			resolution = 40
 		local_rads = N.sqrt(N.sum(local_coords[:2]**2, axis=0))
 		# Angle from +x towards +y, as in mesh() (x = r cos, y = r sin).
 		local_angs = N.arctan2(local_coords[1], local_coords[0])
 		local_angs[local_angs<0.] = local_angs[local_angs<0.]+2.*N.pi
 
-		angs = N.r_[0.:2.*N.pi+2.*N.pi/resolution:2.*N.pi/resolution]
-		if self._Ri != None:
-			rs = self._Ri+(self._Re-self._Ri)/resolution*N.arange(0, resolution+1)
-		else:
-			rs = self._Re/resolution*N.arange(0, resolution+1)
-
+		rs, angs = self._polar_bins(resolution)
 		eners = N.histogram2d(local_rads, local_angs, bins=[rs, angs], weights=eners)[0]
-		drs = N.tile(N.abs(rs[1:]-rs[:-1]), (len(angs)-1,1)).T
-		ravgs = N.tile((rs[1:]+rs[:-1])/2., (len(angs)-1,1)).T
-		dangs = N.tile(N.abs(angs[1:]-angs[:-1]), (len(rs)-1,1))
-		areas = drs*ravgs*dangs
-		
-		flux = eners/areas
+		areas = N.outer(N.diff(rs)*(rs[1:] + rs[:-1])/2., N.diff(angs))
+		return N.hstack(eners/areas)
 
-		return N.hstack(flux)
+	def _polar_bins(self, resolution):
+		"""Radius and angle bin edges of mesh() and get_fluxmap() (default 40 x 40)."""
+		n_r, n_a = resolution_pair(resolution)
+		r0 = self._Ri if self._Ri is not None else 0.
+		return N.linspace(r0, self._Re, n_r+1), N.linspace(0., 2.*N.pi, n_a+1)
 
 
 class StraightCutRoundPlateGM(RoundPlateGM):
+	# resolution: a number of strips and of cells along each strip, or a pair.
+	resolution_axes = ('strips', 'chord')
+
 	def __init__(self, Re, x_cut=None):
 		RoundPlateGM.__init__(self, Re)
 		self.x_cut = x_cut
@@ -446,13 +436,11 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 		towards the round end; columns divide each strip's chord, t in [-1, 1] times the
 		half chord sqrt(Re**2 - x**2). Works for any cut position, and without a cut.
 		"""
-		if resolution is None:
-			resolution = 30
-		resolution = max(int(resolution), 2)
+		n_x, n_t = resolution_pair(resolution, default=30, minimum=2)
 		x_max = self._Re if self.x_cut is None else min(self.x_cut, self._Re)
-		u = (1. - N.cos(N.linspace(0., N.pi, resolution+1)))/2.
+		u = (1. - N.cos(N.linspace(0., N.pi, n_x+1)))/2.
 		xs = -self._Re + (x_max + self._Re)*u
-		ts = N.linspace(-1., 1., resolution+1)
+		ts = N.linspace(-1., 1., n_t+1)
 		return xs, ts
 
 	def _half_chord(self, x):

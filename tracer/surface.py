@@ -168,6 +168,8 @@ class Surface(HasFrame):
 		xyz = next((h for h in hits if N.shape(h)[0] == 3), None)
 		if xyz is None or not len(hits[0]):
 			return None
+		if hasattr(g, 'normal_resolution'):
+			resolution = g.normal_resolution(resolution) # a pair only where the geometry takes one
 		flux = g.get_fluxmap(hits[0], self.global_to_local(xyz)[:3], resolution)
 		if not hasattr(flux[0], '__len__'):
 			flux = [flux]
@@ -185,7 +187,9 @@ class Surface(HasFrame):
 		transform.
 
 		Arguments:
-		resolution - mesh resolution, passed to the geometry manager (None: its default).
+		resolution - mesh resolution, passed to the geometry manager (None: its default): a
+			number, or a pair of bin counts along the two directions the geometry names in
+			resolution_axes (geometries without them use the larger of the two).
 		fluxmap - if True, faces are coloured by the flux absorbed on them (viridis colour
 			map), for optics that record hits (get_all_hits) on geometries that implement
 			get_fluxmap(). Other surfaces are drawn with their plain material.

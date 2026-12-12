@@ -6,6 +6,7 @@ References:
 """
 
 from .quadric import QuadricGM
+from .geometry_manager import resolution_pair
 import numpy as N
 import logging
 
@@ -44,7 +45,12 @@ class FiniteCylinder(InfiniteCylinder):
 	"""
 	This geometry manager represents a cylinder with a given height, centered
 	on its origin, (so that the top Z is at height/2).
+
+	resolution: a number of bins along the height and around, or a pair (height bins,
+	angular bins).
 	"""
+	resolution_axes = ('height', 'angle')
+
 	def __init__(self, diameter, height, ang_range=[0., 2.*N.pi]):
 		self._half_h = height/2.
 		assert len(ang_range) == 2
@@ -77,12 +83,7 @@ class FiniteCylinder(InfiniteCylinder):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
-		if resolution is None:
-			resolution=40
-
-		# note: current mesh has no detail in the axial direction, just start/end points -- JP
-		h = N.linspace(-self._half_h, self._half_h, resolution+1)
-		angs = N.linspace(self._ang_range[0], self._ang_range[1], resolution+1)
+		h, angs = self._bins(resolution)
 
 		x = N.tile(self._R*N.cos(angs), (len(h), 1))
 		y = N.tile(self._R*N.sin(angs), (len(h), 1))
@@ -94,28 +95,25 @@ class FiniteCylinder(InfiniteCylinder):
 		'''
 		Cylindrical mesh based fluxmap for the dish.
 		'''
-		if resolution is None:
-			resolution = 40 # as in mesh()
-		resolution = int(resolution)
 		heights = local_coords[2]
 		angs = N.arctan2(local_coords[1], local_coords[0])
 
 		angs[angs<0.] = angs[angs<0.]+2.*N.pi
 
-		h_bins = N.linspace(-self._half_h, self._half_h, resolution+1)
-		ang_bins = N.linspace(self._ang_range[0], self._ang_range[1], resolution+1)		
-
+		h_bins, ang_bins = self._bins(resolution)
 		eners = N.histogram2d(heights, angs, bins=[h_bins, ang_bins], weights=eners)[0]
+		areas = self._R*N.outer(N.diff(h_bins), N.diff(ang_bins))
+		return N.hstack(eners/areas)
 
-		dh = N.abs(N.repeat(N.vstack(h_bins[1:]-h_bins[:-1]), len(ang_bins)-1, axis=1)).T
-		dangs = N.repeat(N.vstack(ang_bins[1:]-ang_bins[:-1]), len(h_bins)-1, axis=1)
-		areas = dangs*self._R*dh
-
-		flux = eners/areas
-
-		return N.hstack(flux)
+	def _bins(self, resolution):
+		"""Height and angle bin edges of mesh() and get_fluxmap() (default 40 x 40)."""
+		n_h, n_a = resolution_pair(resolution)
+		return N.linspace(-self._half_h, self._half_h, n_h+1), \
+			N.linspace(self._ang_range[0], self._ang_range[1], n_a+1)
 		
 class RectCutCylinder(FiniteCylinder):
+
+	resolution_axes = None # its mesh() takes one number
 
 	def __init__(self, diameter, height, w, h):
 		FiniteCylinder.__init__(self, diameter, height)
