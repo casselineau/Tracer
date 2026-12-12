@@ -14,7 +14,8 @@ class Surface(HasFrame):
 	"""
 	Defines the base of surfaces that interact with rays.
 	"""
-	def __init__(self, geometry, optics, location=None, rotation=None, fixed_color=False, name=None):
+	def __init__(self, geometry, optics, location=None, rotation=None, fixed_color=False, name=None,
+			resolution=None):
 		"""
 		Arguments:
 		geometry - a GeometryManager object responsible for finding ray 
@@ -26,9 +27,12 @@ class Surface(HasFrame):
 		fixed_color - For rendering purposed. If a tuple of normalised RGB or RGBa is given, 
 			the geometry will be of that color in the rendering.
 		name - optional label, shown by the interactive viewer (Renderer.explore()).
+		resolution - this surface's own mesh and fluxmap resolution, used by its object's
+			scene graph instead of the scene's (None: the scene's).
 		"""
 		HasFrame.__init__(self, location, rotation)
 		self.name = name
+		self.resolution = resolution
 		self._geom = geometry
 		self._opt = optics
 		self._fixed_color = fixed_color

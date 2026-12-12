@@ -76,3 +76,23 @@ class TriangularFace(FiniteFlatGM):
 			alpha*self._verts[:,0,None,None]*beta
 		
 		return x, y, z
+
+	def get_fluxmap(self, eners, local_coords, resolution):
+		"""
+		Flux on the faces of mesh(resolution), in the same order: rows of the mesh go from
+		the second vertex to the first (beta), columns from the origin to the opposite edge
+		(alpha), so a hit at s*v0 + t*v1 has alpha = s + t and beta = s/(s + t). The face
+		[a0, a1] x [b0, b1] has area A (a1**2 - a0**2)(b1 - b0), A the triangle's area.
+		"""
+		if resolution is None:
+			resolution = 10 # as mesh()
+		resolution = int(resolution)
+		v0, v1 = self._verts[:2,0], self._verts[:2,1]
+		s, t = np.linalg.solve(np.column_stack((v0, v1)), np.asarray(local_coords)[:2])
+		alpha = np.clip(s + t, 0., 1.)
+		beta = np.clip(np.divide(s, s + t, out=np.zeros_like(s), where=(s + t) > 0.), 0., 1.)
+		edges = np.linspace(0., 1., resolution)
+		eners = np.histogram2d(beta, alpha, bins=[edges, edges], weights=eners)[0]
+		A = abs(v0[0]*v1[1] - v0[1]*v1[0])/2.
+		areas = A*np.outer(np.diff(edges), np.diff(edges**2))
+		return np.hstack(eners/areas)

@@ -126,10 +126,11 @@ class AssembledObject(Assembly):
 			parents += ((self, None),)
 		if self.surfaces is not None:
 			for k, sfc in enumerate(self.surfaces):
+				res = resolution if getattr(sfc, 'resolution', None) is None else sfc.resolution
 				if registry is None:
-					n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
+					n.addChild(sfc.get_scene_graph(res, fluxmap, trans, vmin, vmax, infinite_size))
 				else:
-					n.addChild(sfc.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size,
+					n.addChild(sfc.get_scene_graph(res, fluxmap, trans, vmin, vmax, infinite_size,
 						registry=registry, parents=parents, index=k))
 
 		return n
