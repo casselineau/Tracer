@@ -598,21 +598,38 @@ class ExplorerWindow(object):
 		viewer.setDecoration(False)
 
 		self.panel = ExplorerPanel(ex)
-		scroll = QtWidgets.QScrollArea()
+		self.scroll = scroll = QtWidgets.QScrollArea()
 		scroll.setWidgetResizable(True)
 		scroll.setWidget(self.panel)
 		scroll.setMinimumWidth(380)
 		scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+		# The panel stays docked on the left (no floating or closing); a strip along its right
+		# edge folds it to a narrow bar and unfolds it (also p in the viewer, View menu).
+		holder = QtWidgets.QWidget()
+		hl = QtWidgets.QHBoxLayout(holder)
+		hl.setContentsMargins(0, 0, 0, 0)
+		hl.setSpacing(0)
+		hl.addWidget(scroll)
+		self.fold_button = QtWidgets.QToolButton()
+		self.fold_button.setAutoRaise(True)
+		self.fold_button.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding)
+		self.fold_button.setFixedWidth(16)
+		self.fold_button.clicked.connect(lambda: self.set_panel_open(not self.panel_open))
+		hl.addWidget(self.fold_button)
 		self.dock = dock = QtWidgets.QDockWidget('Explorer', mw)
 		dock.setObjectName('explorer_panel')
-		dock.setWidget(scroll)
+		dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
+		dock.setTitleBarWidget(QtWidgets.QWidget()) # no title bar: nothing to drag out
+		dock.setWidget(holder)
 		mw.addDockWidget(QtCore.Qt.LeftDockWidgetArea, dock)
-		dock.setVisible(panel)
 		view = mw.menuBar().addMenu('&View')
-		act = dock.toggleViewAction()
-		act.setText('Explorer panel')
-		view.addAction(act)
-		ex.hooks['panel'] = lambda: dock.setVisible(not dock.isVisible())
+		self.panel_action = act = view.addAction('Explorer panel')
+		act.setCheckable(True)
+		act.setShortcut('Ctrl+P')
+		act.toggled.connect(lambda on: self.set_panel_open(on))
+		ex.hooks['panel'] = lambda: self.set_panel_open(not self.panel_open)
+		self.panel_open = True
+		self.set_panel_open(panel)
 
 		self.status = QtWidgets.QLabel()
 		mw.statusBar().addWidget(self.status, 1)
@@ -625,6 +642,20 @@ class ExplorerWindow(object):
 			mw.resize(int(size[0]) + (390 if panel else 0), int(size[1]) + 50)
 		else:
 			mw.resize(1300, 820)
+
+	def set_panel_open(self, on):
+		"""Unfold the panel, or fold it to the narrow strip along the window's left edge."""
+		self.panel_open = bool(on)
+		self.scroll.setVisible(self.panel_open)
+		self.fold_button.setArrowType(QtCore.Qt.LeftArrow if self.panel_open else QtCore.Qt.RightArrow)
+		self.fold_button.setToolTip('Fold the panel (p)' if self.panel_open else 'Unfold the panel (p)')
+		if self.panel_action.isChecked() != self.panel_open:
+			self.panel_action.blockSignals(True)
+			self.panel_action.setChecked(self.panel_open)
+			self.panel_action.blockSignals(False)
+		self.dock.setMinimumWidth(0)
+		self.mw.resizeDocks([self.dock], [self.scroll.minimumWidth() + 16 if self.panel_open else 16],
+			QtCore.Qt.Horizontal)
 
 	def _sync_status(self):
 		self.status.setText(self.ex.status_line())
@@ -658,4 +689,14 @@ class ExplorerWindow(object):
 	def show(self):
 		from pivy.sogui import SoGui
 		self.mw.show()
+		# The GL view can stay black until something redraws it: redraw it a few times while
+		# the window settles.
+		def redraw():
+			try:
+				self.viewer.scheduleRedraw()
+				wrap_widget(self.viewer.getGLWidget()).update()
+			except RuntimeError: # closed meanwhile
+				pass
+		for ms in (0, 150, 400, 1000):
+			QtCore.QTimer.singleShot(ms, redraw)
 		SoGui.mainLoop()
