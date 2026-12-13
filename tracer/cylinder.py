@@ -102,8 +102,12 @@ class FiniteCylinder(InfiniteCylinder):
 
 		h_bins, ang_bins = self._bins(resolution)
 		eners = N.histogram2d(heights, angs, bins=[h_bins, ang_bins], weights=eners)[0]
-		areas = self._R*N.outer(N.diff(h_bins), N.diff(ang_bins))
-		return N.hstack(eners/areas)
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		h_bins, ang_bins = self._bins(resolution)
+		return N.hstack(self._R*N.outer(N.diff(h_bins), N.diff(ang_bins)))
 
 	def _bins(self, resolution):
 		"""Height and angle bin edges of mesh() and get_fluxmap() (default 40 x 40)."""

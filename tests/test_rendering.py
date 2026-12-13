@@ -869,6 +869,197 @@ class TestExplorerScene(unittest.TestCase):
 		self.assertFalse(self.ex.boxes_shown('boundaries'))
 		self.assertIn('no boundary boxes', self.ex.message)
 
+class TestSpectral(unittest.TestCase):
+	"""Spectra of cells and groups of cells (spectral.py and the Explorer)."""
+	def setUp(self):
+		from tracer.CoIn_rendering.spectral import Bands
+		N.random.seed(3)
+		# A plate absorbing more at long wavelengths (wavelengths in metres, as in Tracer).
+		self.plate = Surface(RectPlateGM(2., 2.), oc.Reflective_spectralSpectralReceiver(N.array([.1, .9]),
+			N.array([400e-9, 1000e-9])), name='plate')
+		self.engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[self.plate])]))
+		n = 4000
+		v = N.vstack((N.random.uniform(-1., 1., n), N.random.uniform(-1., 1., n), N.ones(n)))
+		b = RayBundle(v, N.tile(N.c_[[0., 0., -1.]], n), energy=N.ones(n)/n, ref_index=N.ones(n),
+			wavelengths=N.random.uniform(400e-9, 1000e-9, n))
+		self.engine.ray_tracer(b, reps=1, min_energy=1e-12)
+		self.r = Renderer(self.engine, axes=False)
+		self.ex = self.r.explorer(resolution=4)
+		self.e = self.ex.registry[0]
+		self.Bands = Bands
+
+	def test_bands(self):
+		B = self.Bands.parse('400:1000:100', 'bands', 'nm')
+		self.assertEqual(len(B), 6)
+		N.testing.assert_allclose(B.lo[0], 400e-9)
+		N.testing.assert_allclose(B.hi[-1], 1000e-9)
+		B = self.Bands.parse('400, 550; 1000', 'bands', 'nm')
+		N.testing.assert_allclose(B.widths, [150e-9, 450e-9])
+		B = self.Bands.parse('500 700', 'values', 'nm', width=20.)
+		N.testing.assert_allclose(B.lo, [490e-9, 690e-9])
+		B = self.Bands.parse('0.4:1:0.25', 'bands', 'um')
+		N.testing.assert_allclose(B.hi[-1], 1e-6) # the last, shorter band reaches the stop
+		for bad in ('400', '', 'a:b', '1000:400:10'):
+			with self.assertRaises(ValueError):
+				self.Bands.parse(bad, 'bands', 'nm')
+
+	def test_cell_spectra_add_up_to_the_fluxmap(self):
+		from tracer.CoIn_rendering import spectral
+		ex, e = self.ex, self.e
+		hits = ex.spectral_hits(e)
+		self.assertEqual(hits['kind'], 'spectral')
+		self.assertEqual(hits['scale'], 1.)
+		B = self.Bands.parse('400:1000:50', 'bands', 'nm')
+		P = spectral.band_power(hits, B)
+		N.testing.assert_allclose(P.sum(axis=0), hits['energy']) # every ray in one band
+		ex.set_bands(B)
+		(flux, areas), = ex.entry_spectra(e)
+		N.testing.assert_allclose(flux.sum(axis=1), e.meshes[0].flux, rtol=1e-12)
+		N.testing.assert_allclose(areas, .25) # 4 x 4 cells of 0.5 x 0.5
+		# Long wavelengths absorbed more.
+		ex.click(e)
+		sp = ex.selection_spectrum()
+		self.assertEqual((sp['what'], sp['cells'], sp['surfaces']), ('surfaces', 16, 1))
+		N.testing.assert_allclose(sp['power'].sum(), hits['energy'].sum(), rtol=1e-12)
+		N.testing.assert_allclose(sp['average']*sp['area'], sp['power'])
+		self.assertGreater(sp['average'][-1], 3.*sp['average'][0])
+		# Quantities.
+		dens = spectral.to_quantity(sp['average'], B, 'density', 'nm')
+		N.testing.assert_allclose(dens*50., sp['average'])
+		self.assertEqual(spectral.quantity_label('density', 'um'), 'Spectral flux (W/m\u00b2/\u00b5m)')
+
+	def test_cells(self):
+		ex, e = self.ex, self.e
+		m = e.meshes[0]
+		ex.set_bands(self.Bands.parse('400:1000:200', 'bands', 'nm'))
+		ex.click_cell(e, m, 5)
+		ex.click_cell(e, m, 6, add=True)
+		self.assertEqual(ex.cells, {(id(self.plate), 0): {5, 6}})
+		self.assertIn('2 cells selected on 1 surface', ex.message)
+		self.assertEqual(len(ex._cell_marks), 1)
+		sp = ex.selection_spectrum()
+		(flux, areas), = ex.entry_spectra(e)
+		self.assertEqual(sp['what'], 'cells')
+		N.testing.assert_allclose(sp['average'], flux[[5, 6]].mean(axis=0)) # equal areas
+		ex.click_cell(e, m, 6, add=True) # removed
+		N.testing.assert_allclose(ex.selection_spectrum()['average'], flux[5])
+		ex.key('Escape')
+		self.assertEqual((ex.cells, ex._cell_marks), ({}, {}))
+		self.assertEqual(m.sep.getNumChildren(), 5) # the outline is gone
+		# Cells in a box: the four centre cells, seen from above.
+		ex.camera = self.r.set_camera(position=(0., 0., 10.), target=(0., 0., 0.), up=(0., 1., 0.))
+		xy = ex.project_many(N.array([[0., 0., 0.], [.5, .5, 0.]]))
+		N.testing.assert_allclose(xy, ex.project([[0., 0., 0.], [.5, .5, 0.]]), atol=1e-6)
+		x = xy[1, 0]*1.2
+		ex.key('Tab')
+		ex.mouse_press((-x, -x), ctrl=True)
+		ex.mouse_move((x, x))
+		ex.mouse_release((x, x))
+		self.assertEqual(sorted(ex.cells[(id(self.plate), 0)]), [5, 6, 9, 10])
+		# A ray pick on the scene: the face under the pointer is the cell there (x bins along
+		# rows, y bins along columns: the cell at (-0.75, 0.25) is row 0, column 2).
+		vp = coin.SbViewportRegion(400, 400)
+		ex.size = (400, 400)
+		root = self.r._view_root(vp, headlight=False)
+		px = (ex.project([[-.75, .25, 0.]])[0] + 1.)/2.*400
+		pa = coin.SoRayPickAction(vp)
+		pa.setPoint(coin.SbVec2s(int(px[0]), int(px[1])))
+		pa.apply(root)
+		pp = pa.getPickedPoint()
+		mesh, face = ex.cell_at(e, pp)
+		self.assertIs(mesh, m)
+		self.assertEqual(m.cells[face], 2)
+		# A new resolution forgets the cells of the surface.
+		ex.set_resolution([ex.registry[0]], 6)
+		self.assertEqual(ex.cells, {})
+
+	def test_band_fluxmap(self):
+		ex, e = self.ex, self.e
+		ex.set_bands(self.Bands.parse('400:1000:200', 'bands', 'nm'))
+		total = e.meshes[0].flux.copy()
+		ex.show_band(2)
+		(flux, areas), = ex.entry_spectra(e)
+		N.testing.assert_allclose(e.meshes[0].flux, flux[:, 2])
+		self.assertIn('800-1000 nm', ex.label)
+		self.assertLessEqual(ex.vmax, total.max())
+		ex.set_resolution([e], 4) # rebuilt: still the band
+		e = ex.registry[0]
+		N.testing.assert_allclose(e.meshes[0].flux, flux[:, 2])
+		ex.show_band(None)
+		N.testing.assert_allclose(e.meshes[0].flux, total)
+		self.assertNotIn('Band', ex.label)
+
+	def test_polychromatic_split(self):
+		from tracer.CoIn_rendering import spectral
+		wl = N.linspace(400., 1000., 7) # nm
+		spectra = N.array([[1., 1., 1., 1., 1., 1., 1.], [0., 0., 0., 1., 1., 1., 1.]]).T
+		hits = dict(kind='polychromatic', energy=N.array([2., 3.]), wavelengths=N.tile(wl[:, None], (1, 2)),
+			spectra=spectra, scale=spectral.data_scale(wl))
+		self.assertEqual(hits['scale'], 1e-9)
+		B = self.Bands.parse('400, 700, 1000', 'bands', 'nm')
+		P = spectral.band_power(hits, B)
+		N.testing.assert_allclose(P[:, 0], [1., 1.]) # flat spectrum: half in each band
+		# Ramp from 600 to 700, then flat: integral 50 below 700, 300 above.
+		N.testing.assert_allclose(P[:, 1], [3.*50./350., 3.*300./350.])
+		# Accountant data of a surface: no record without spectral accountants.
+		self.assertIsNone(spectral.spectral_hits(Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(.5))))
+
+	def test_csv_and_panel(self):
+		import os, tempfile
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestSpectral.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering import spectral
+		from tracer.CoIn_rendering.qt_panel import SpectrumPanel
+		ex = self.ex
+		p = SpectrumPanel(ex)
+		self.assertEqual(ex.wl_unit, 'nm') # from the data
+		self.assertEqual(ex.bands.text, '400:1000:25') # round edges over the data, about 20 bands
+		self.assertEqual(p.band_box.count(), len(ex.bands) + 1)
+		p.refresh(force=True)
+		self.assertIn('Select surfaces', p.info.text())
+		ex.click(self.e)
+		p.refresh()
+		self.assertIn('16 cells on 1 surface', p.info.text())
+		self.assertTrue(p.export.isEnabled())
+		# Typed bands, in um, as wavelengths with a width.
+		p.unit.setCurrentIndex(p.unit.findData('um'))
+		self.assertEqual(ex.wl_unit, 'um')
+		self.assertEqual(p.q_density.text(), 'W/m\u00b2/\u00b5m')
+		p.mode.setCurrentIndex(p.mode.findData('values'))
+		p.text.setText('0.5, 0.9')
+		p.width.setValue(.1)
+		p.apply_bands()
+		N.testing.assert_allclose(ex.bands.lo, [450e-9, 850e-9])
+		self.assertEqual(p.band_box.count(), 3)
+		p.band_box.setCurrentIndex(2)
+		self.assertEqual(ex.band, 1)
+		p.q_band.setChecked(True)
+		self.assertEqual(ex.spectral_quantity, 'band')
+		p.text.setText('oops')
+		p.apply_bands()
+		self.assertIn('bands:', ex.message)
+		self.assertEqual(len(ex.bands), 2) # unchanged
+		with tempfile.TemporaryDirectory() as d:
+			path = os.path.join(d, 's.csv')
+			spectral.write_csv(path, ex.selection_spectrum(), 'density', 'um')
+			lines = open(path).read().splitlines()
+		self.assertTrue(lines[0].startswith('# Tracer spectrum'))
+		self.assertEqual(lines[2], 'lo_um,hi_um,center_um,average,plate')
+		row = [float(v) for v in lines[3].split(',')]
+		sp = ex.selection_spectrum()
+		N.testing.assert_allclose(row[:3], [.45, .55, .5])
+		N.testing.assert_allclose(row[3], sp['average'][0]/.1, rtol=1e-6)
+
+	def test_no_spectral_data(self):
+		r = Renderer(TracerEngine(Assembly(objects=[AssembledObject(surfs=[Surface(RectPlateGM(1., 1.),
+			oc.LambertianReceiver(.5))])])), axes=False)
+		ex = r.explorer()
+		self.assertFalse(ex.has_spectra())
+		self.assertIsNone(ex.ensure_bands())
+		self.assertIsNone(ex.selection_spectrum())
+
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
 	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry

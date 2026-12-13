@@ -23,6 +23,10 @@ direction). Groups 1-5: cavity, dish, bunny, floor, bunny + floor.
 	--rays N            number of rays per beam (default 60000, about 20 s)
 	--no-accel          trace without the Kd-tree acceleration (used by default, so that its
 	                    cells can be shown from the panel's Scene section)
+	--spectral          polychromatic sun (5778 K blackbody, 300-2500 nm, one wavelength per
+	                    ray) on spectral optics: a dish mirror absorbing the UV, a green specular
+	                    coating on the bunny; the panel's Spectrum tab plots the spectra of the
+	                    selected surfaces or cells (Ctrl+click, Ctrl+drag in select mode)
 """
 import argparse
 import logging
@@ -46,40 +50,57 @@ from tracer.tracer_engine import TracerEngine
 import tracer.optics_callables as oc
 from tracer.CoIn_rendering.rendering import Renderer
 
-def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3):
+# Spectral optics (--spectral): wavelengths in metres, as in Tracer.
+NM = 1e-9
+MIRROR = (N.r_[300., 350., 400., 450., 600., 1000., 2500.]*NM, N.r_[.65, .35, .12, .06, .04, .03, .02])
+GREEN = (N.r_[300., 450., 500., 550., 600., 650., 2500.]*NM, N.r_[.9, .85, .35, .1, .4, .85, .9])
+
+def lambertian(absorptance, spectral):
+	return oc.LambertianSpectralReceiver(absorptance) if spectral else oc.LambertianReceiver(absorptance)
+
+def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3, spectral=False):
 	"""Parabolic dish at the origin (axis +z) and a cavity receiver with its aperture at the focus."""
 	R = diameter/2.
 	depth = R**2/(4.*focal_length)
-	dish = AssembledObject(surfs=[Surface(ParabolicDishGM(diameter, focal_length), oc.ReflectiveReceiver(.05),
+	mirror = oc.Reflective_spectralSpectralReceiver(MIRROR[1], MIRROR[0]) if spectral else oc.ReflectiveReceiver(.05)
+	dish = AssembledObject(surfs=[Surface(ParabolicDishGM(diameter, focal_length), mirror,
 		name='dish')], bounds=[BoundaryBox([[-R, -R, -.01], [R, R, depth + .01]])], name='dish')
 	f = focal_length
-	wall = Surface(FiniteCylinder(cavity_d, cavity_h), oc.LambertianReceiver(.85),
+	wall = Surface(FiniteCylinder(cavity_d, cavity_h), lambertian(.85, spectral),
 		location=N.r_[0., 0., f + cavity_h/2.], name='wall')
 	top = f + cavity_h
 	# The bounding volume is placed with the surface's frame: the plane z = 0 of the sphere
 	# keeps its upper half.
-	dome = Surface(CutSphereGM(cavity_d/2., BoundaryPlane()), oc.LambertianReceiver(.85),
+	dome = Surface(CutSphereGM(cavity_d/2., BoundaryPlane()), lambertian(.85, spectral),
 		location=N.r_[0., 0., top], name='dome')
-	lip = Surface(RoundPlateGM(cavity_d, cavity_d/2.), oc.LambertianReceiver(.5), location=N.r_[0., 0., f],
+	lip = Surface(RoundPlateGM(cavity_d, cavity_d/2.), lambertian(.5, spectral), location=N.r_[0., 0., f],
 		rotation=rotx(N.pi)[:3, :3], name='lip')
 	cavity = AssembledObject(surfs=[wall, dome, lip], name='cavity', bounds=[BoundaryBox(
 		[[-cavity_d, -cavity_d, f - .01], [cavity_d, cavity_d, top + cavity_d/2. + .01]])])
 	return dish, cavity
 
-def bunny_on_floor(x0=3.5, scale=4., level=4):
+def bunny_on_floor(x0=3.5, scale=4., level=4, spectral=False):
 	"""The Stanford bunny standing on a floor plate centred at (x0, 0, 0)."""
 	v, f = stanford_bunny(level)
 	v = v*scale
 	v[:, 1] -= v[:, 1].min() # base on y = 0; y up, turned to z up below
 	v[:, [0, 2]] -= v[:, [0, 2]].mean(axis=0)
-	bunny = TriangulatedSurface(v, f, oc.LambertianReceiver(.7), transform=N.dot(translate(x0, 0., 0.), rotx(N.pi/2)),
+	coat = oc.Reflective_spectralSpectralReceiver(GREEN[1], GREEN[0]) if spectral else oc.LambertianReceiver(.7)
+	bunny = TriangulatedSurface(v, f, coat, transform=N.dot(translate(x0, 0., 0.), rotx(N.pi/2)),
 		copy_optics=True, name='bunny')
 	bunny.add_boundary(BoundaryBox([v.min(axis=0) - .01, v.max(axis=0) + .01])) # in the bunny's frame
-	floor = AssembledObject(surfs=[Surface(RectPlateGM(1.6, 1.6), oc.LambertianReceiver(.9), name='floor')],
+	floor = AssembledObject(surfs=[Surface(RectPlateGM(1.6, 1.6), lambertian(.9, spectral), name='floor')],
 		bounds=[BoundaryBox([[-.8, -.8, -.01], [.8, .8, .01]])], transform=translate(x0, 0., 0.), name='floor')
 	return bunny, floor
 
-def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000.):
+def blackbody_wavelengths(n, T=5778., lo=300*NM, hi=2500*NM):
+	"""n wavelengths (m) drawn from Planck's spectral radiance at T between lo and hi."""
+	from ray_trace_utils.electromagnetics import Planck
+	wl = N.linspace(lo, hi, 2001)
+	cdf = N.r_[0., N.cumsum((Planck(wl[1:], T) + Planck(wl[:-1], T))/2.*N.diff(wl))]
+	return N.interp(N.random.uniform(0., cdf[-1], n), cdf, wl)
+
+def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000., spectral=False):
 	"""Sun beam over the dish and a slanted beam over the bunny, as one bundle."""
 	sun = disk_bundle(n, N.c_[[0., 0., focal_length + 1.]], N.r_[0., 0., -1.], diameter/2., 4.65e-3, flux=flux)
 	side = 1.4
@@ -91,8 +112,9 @@ def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000.):
 	dirs = N.tile(d[:, None], (1, n))
 	energy = N.full(n, flux*side**2*abs(d[2])/n)
 	v = N.hstack((sun.get_vertices(), pos))
+	kw = dict(wavelengths=blackbody_wavelengths(v.shape[1])) if spectral else {}
 	return RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=N.r_[sun.get_energy(), energy],
-		ref_index=N.ones(v.shape[1]))
+		ref_index=N.ones(v.shape[1]), **kw)
 
 def main():
 	p = argparse.ArgumentParser(description=__doc__.split('\n')[1])
@@ -101,19 +123,20 @@ def main():
 	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
 	p.add_argument('--no-accel', dest='accel', action='store_false',
 		help='trace without the Kd-tree (its cells cannot be shown then)')
+	p.add_argument('--spectral', action='store_true', help='polychromatic sun on spectral optics (Spectrum tab)')
 	args = p.parse_args()
 	logging.disable(logging.WARNING)
 	N.random.seed(1)
 
-	dish, cavity = dish_and_cavity()
-	bunny, floor = bunny_on_floor(level=args.level)
+	dish, cavity = dish_and_cavity(spectral=args.spectral)
+	bunny, floor = bunny_on_floor(level=args.level, spectral=args.spectral)
 	scene = Assembly(objects=[dish, cavity, bunny, floor])
 	engine = TracerEngine(scene)
 	print('tracing %i rays per beam ...' % args.rays)
 	t = time.time()
 	# The Kd-tree over the objects' boundary boxes (cells shown from the panel's Scene
 	# section); --no-accel to trace without it.
-	engine.ray_tracer(beams(args.rays), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
+	engine.ray_tracer(beams(args.rays, spectral=args.spectral), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
 	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
 
 	groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor], 'bunny + floor': [bunny, floor]}

@@ -93,6 +93,13 @@ class TriangularFace(FiniteFlatGM):
 		beta = np.clip(np.divide(s, s + t, out=np.zeros_like(s), where=(s + t) > 0.), 0., 1.)
 		edges = np.linspace(0., 1., resolution)
 		eners = np.histogram2d(beta, alpha, bins=[edges, edges], weights=eners)[0]
+		return np.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		if resolution is None:
+			resolution = 10 # as mesh()
+		edges = np.linspace(0., 1., int(resolution))
+		v0, v1 = self._verts[:2,0], self._verts[:2,1]
 		A = abs(v0[0]*v1[1] - v0[1]*v1[0])/2.
-		areas = A*np.outer(np.diff(edges), np.diff(edges**2))
-		return np.hstack(eners/areas)
+		return np.hstack(A*np.outer(np.diff(edges), np.diff(edges**2)))

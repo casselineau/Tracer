@@ -855,6 +855,259 @@ class SceneTree(QtWidgets.QWidget):
 		for i in range(self.tree.topLevelItemCount()):
 			visit(self.tree.topLevelItem(i))
 
+class SpectrumPanel(QtWidgets.QWidget):
+	"""
+	Spectrum of the selected cells (Ctrl+click, Ctrl+drag in selection mode), or of all the
+	cells of the selected surfaces: the area-weighted average, and one curve per surface.
+	Bands are typed as edges or as wavelengths with a width; values in W/m2 per unit of
+	wavelength or W/m2 per band. A band can colour the fluxmaps.
+	"""
+	MAX_CURVES = 12
+
+	def __init__(self, explorer, parent=None):
+		QtWidgets.QWidget.__init__(self, parent)
+		from tracer.CoIn_rendering import spectral
+		self.ex = ex = explorer
+		self.spectral = spectral
+		self._signature = None
+		self.spectrum = None
+		lay = QtWidgets.QVBoxLayout(self)
+		lay.setContentsMargins(4, 4, 4, 4)
+		hint = QtWidgets.QLabel('Selection mode (Tab): Ctrl+click a cell, Ctrl+Shift+click to add or remove '
+			'cells, Ctrl+drag for the cells in a box. Without cells: all the cells of the selected surfaces.')
+		hint.setWordWrap(True)
+		hint.setStyleSheet('color: gray')
+		lay.addWidget(hint)
+
+		ex.ensure_bands()
+		form = QtWidgets.QGridLayout()
+		self.mode = QtWidgets.QComboBox()
+		self.mode.addItem('Band edges', 'bands')
+		self.mode.addItem('Wavelengths \u00b1 width/2', 'values')
+		self.mode.setToolTip('Band edges: contiguous bands between the values. Wavelengths: one band of the '
+			'given width around each value.')
+		self.unit = QtWidgets.QComboBox()
+		self.unit.addItem('nm', 'nm')
+		self.unit.addItem('\u00b5m', 'um')
+		self.text = QtWidgets.QLineEdit()
+		self.text.setToolTip('Numbers separated by commas or spaces; start:stop:step for a range, e.g. '
+			'300:2500:100 or 280, 400, 700, 1100, 2500')
+		self.width = QtWidgets.QDoubleSpinBox()
+		self.width.setDecimals(4)
+		self.width.setRange(1e-4, 1e6)
+		self.width.setValue(10.)
+		self.width.setToolTip('Width of the band around each wavelength')
+		apply = QtWidgets.QPushButton('Apply')
+		apply.clicked.connect(self.apply_bands)
+		self.text.returnPressed.connect(self.apply_bands)
+		form.addWidget(QtWidgets.QLabel('Bands'), 0, 0)
+		form.addWidget(self.mode, 0, 1)
+		form.addWidget(self.unit, 0, 2)
+		form.addWidget(self.text, 1, 0, 1, 3)
+		form.addWidget(QtWidgets.QLabel('Width'), 2, 0)
+		form.addWidget(self.width, 2, 1)
+		form.addWidget(apply, 2, 2)
+		lay.addLayout(form)
+		self.mode.currentIndexChanged.connect(lambda i: self.width.setEnabled(self.mode.currentData() == 'values'))
+
+		row = QtWidgets.QHBoxLayout()
+		self.q_density = QtWidgets.QRadioButton('W/m\u00b2/nm')
+		self.q_band = QtWidgets.QRadioButton('W/m\u00b2 per band')
+		self.q_density.setToolTip('Spectral flux: the flux in each band divided by its width')
+		self.q_band.setToolTip('The flux in each band')
+		grp = QtWidgets.QButtonGroup(self)
+		grp.addButton(self.q_density)
+		grp.addButton(self.q_band)
+		row.addWidget(QtWidgets.QLabel('Values'))
+		row.addWidget(self.q_density)
+		row.addWidget(self.q_band)
+		row.addStretch(1)
+		lay.addLayout(row)
+		self.q_density.toggled.connect(lambda on: on and self._guard(ex.set_spectral_quantity, 'density'))
+		self.q_band.toggled.connect(lambda on: on and self._guard(ex.set_spectral_quantity, 'band'))
+		self.unit.currentIndexChanged.connect(lambda i: self._unit_changed())
+
+		row = QtWidgets.QHBoxLayout()
+		row.addWidget(QtWidgets.QLabel('Fluxmap'))
+		self.band_box = QtWidgets.QComboBox()
+		self.band_box.setToolTip('Colour the fluxmaps by the flux in one band')
+		self.band_box.currentIndexChanged.connect(self._band_chosen)
+		row.addWidget(self.band_box, 1)
+		lay.addLayout(row)
+
+		self.curves = QtWidgets.QCheckBox('One curve per surface (up to %i)' % self.MAX_CURVES)
+		self.curves.setChecked(True)
+		self.curves.toggled.connect(lambda on: self.refresh(force=True))
+		lay.addWidget(self.curves)
+
+		self.info = QtWidgets.QLabel()
+		self.info.setWordWrap(True)
+		lay.addWidget(self.info)
+		from matplotlib.figure import Figure
+		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+		self.figure = Figure(figsize=(4., 3.), tight_layout=True)
+		self.canvas = FigureCanvasQTAgg(self.figure)
+		self.canvas.setMinimumHeight(220)
+		lay.addWidget(self.canvas, 1)
+		self.export = QtWidgets.QPushButton('Export CSV...')
+		self.export.clicked.connect(self.export_csv)
+		lay.addWidget(self.export)
+		self._guarding = False
+		self._fill_controls()
+		ex.listeners.append(self.sync)
+
+	def _guard(self, f, *args, **kw):
+		if not self._guarding:
+			f(*args, **kw)
+
+	def _fill_controls(self):
+		ex, sp = self.ex, self.spectral
+		self._guarding = True
+		try:
+			b = ex.bands
+			unit = ex.wl_unit or 'nm'
+			self.unit.setCurrentIndex(self.unit.findData(unit))
+			if b is not None:
+				self.mode.setCurrentIndex(self.mode.findData(b.mode))
+				s = sp.WL_UNITS[unit]
+				if b.unit == unit and b.text:
+					self.text.setText(b.text)
+				elif b.mode == 'values':
+					self.text.setText(', '.join('%g' % v for v in b.centers/s))
+				else:
+					self.text.setText(', '.join('%g' % v for v in N.r_[b.lo[0], b.hi]/s))
+				if b.width:
+					self.width.setValue(b.width if b.unit == unit else b.width*sp.WL_UNITS[b.unit]/s)
+			self.width.setEnabled(self.mode.currentData() == 'values')
+			self.q_density.setText('W/m\u00b2/%s' % sp.UNIT_TEXT[unit])
+			(self.q_density if ex.spectral_quantity == 'density' else self.q_band).setChecked(True)
+			self.band_box.clear()
+			self.band_box.addItem('Total flux', None)
+			if b is not None:
+				for k in range(len(b)):
+					self.band_box.addItem('Band ' + b.label(k, unit), k)
+			self.band_box.setCurrentIndex(0 if ex.band is None else ex.band + 1)
+		finally:
+			self._guarding = False
+
+	def _unit_changed(self):
+		if self._guarding:
+			return
+		ex, sp = self.ex, self.spectral
+		old = ex.wl_unit or 'nm'
+		new = self.unit.currentData()
+		ex.wl_unit = new
+		# The typed values follow the unit.
+		if ex.bands is not None:
+			ex.bands.text = ''
+			if ex.bands.width:
+				ex.bands.width = ex.bands.width*sp.WL_UNITS[ex.bands.unit]/sp.WL_UNITS[new]
+				ex.bands.unit = new
+		self._fill_controls()
+		ex.set_spectral_quantity(unit=new)
+
+	def apply_bands(self):
+		ex, sp = self.ex, self.spectral
+		try:
+			b = sp.Bands.parse(self.text.text(), self.mode.currentData(), self.unit.currentData(), self.width.value())
+		except ValueError as e:
+			ex.message = 'bands: %s' % e
+			ex.update()
+			return
+		ex.wl_unit = self.unit.currentData()
+		ex.set_bands(b)
+		self._fill_controls()
+
+	def _band_chosen(self, i):
+		if self._guarding or i < 0:
+			return
+		k = self.band_box.itemData(i)
+		if k != self.ex.band:
+			self.ex.show_band(k)
+
+	def _signature_now(self):
+		ex = self.ex
+		b = ex.bands
+		return (tuple(id(e) for e in ex.selection), tuple(sorted((k, tuple(sorted(v))) for k, v in ex.cells.items())),
+			None if b is None else b.key(), ex.spectral_quantity, ex.wl_unit, tuple(id(e) for e in ex.registry),
+			self.curves.isChecked())
+
+	def sync(self):
+		if not self._guarding:
+			self._guarding = True
+			try:
+				unit = self.unit.findData(self.ex.wl_unit or 'nm')
+				if unit != self.unit.currentIndex():
+					self.unit.setCurrentIndex(unit)
+				self.band_box.setCurrentIndex(0 if self.ex.band is None else self.ex.band + 1)
+			finally:
+				self._guarding = False
+		if self.isVisible():
+			self.refresh()
+
+	def showEvent(self, ev):
+		QtWidgets.QWidget.showEvent(self, ev)
+		self.refresh()
+
+	def refresh(self, force=False):
+		sig = self._signature_now()
+		if sig == self._signature and not force:
+			return
+		self._signature = sig
+		ex, sp = self.ex, self.spectral
+		app = QtWidgets.QApplication.instance()
+		app.setOverrideCursor(QtCore.Qt.WaitCursor)
+		try:
+			self.spectrum = s = ex.selection_spectrum()
+		finally:
+			app.restoreOverrideCursor()
+		self.figure.clear()
+		ax = self.figure.add_subplot(111)
+		unit = ex.wl_unit or 'nm'
+		q = ex.spectral_quantity
+		self.export.setEnabled(bool(s and s['average'] is not None))
+		if s is None:
+			self.info.setText('No spectral results: trace with optics that record wavelengths '
+				'(e.g. ...SpectralReceiver) or spectra (...PolychromaticReceiver).')
+		elif s['average'] is None:
+			self.info.setText('Select surfaces, or cells (Ctrl+click), with spectral results.'
+				+ (' %i selected surface(s) without them.' % s['skipped'] if s['skipped'] else ''))
+		else:
+			b = s['bands']
+			scale = sp.WL_UNITS[unit]
+			lo, hi = b.lo/scale, b.hi/scale
+			contiguous = len(b) > 1 and N.allclose(lo[1:], hi[:-1])
+			def draw(values, **kw):
+				v = sp.to_quantity(values, b, q, unit)
+				if contiguous:
+					return ax.stairs(v, N.r_[lo, hi[-1]], **kw)
+				ax.hlines(v, lo, hi, **{k: x for k, x in kw.items() if k in ('color', 'linewidth', 'label')})
+				return ax.plot((lo + hi)/2., v, 'o', color=kw.get('color'), markersize=3)
+			if self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES:
+				for name, c in s['curves']:
+					draw(c, linewidth=1., label=name)
+			draw(s['average'], color='black', linewidth=2.2, label='average')
+			ax.set_xlabel('Wavelength (%s)' % sp.UNIT_TEXT[unit])
+			ax.set_ylabel(sp.quantity_label(q, unit))
+			ax.grid(True, alpha=.3)
+			if self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES:
+				ax.legend(fontsize='small')
+			total = float(N.sum(s['power']))
+			self.info.setText('%s: %i cell%s on %i surface%s, area %.4g m\u00b2, absorbed %.4g W in the bands'
+				% ('Selected cells' if s['what'] == 'cells' else 'Selected surfaces', s['cells'],
+				's' if s['cells'] != 1 else '', s['surfaces'], 's' if s['surfaces'] != 1 else '', s['area'], total)
+				+ (' (%i selected surface(s) without spectral results)' % s['skipped'] if s['skipped'] else ''))
+		self.canvas.draw_idle()
+
+	def export_csv(self):
+		if not self.spectrum or self.spectrum['average'] is None:
+			return
+		path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export the spectrum', 'spectrum.csv', 'CSV (*.csv)')
+		if path:
+			self.spectral.write_csv(path, self.spectrum, self.ex.spectral_quantity, self.ex.wl_unit or 'nm')
+			self.ex.message = 'spectrum written to %s' % path
+			self.ex.update()
+
 def _AssembledObject():
 	from tracer.object import AssembledObject
 	return AssembledObject
@@ -919,6 +1172,10 @@ class ExplorerWindow(object):
 		self.tabs.addTab(scroll, 'Controls')
 		self.scene_tree = SceneTree(ex)
 		self.tabs.addTab(self.scene_tree, 'Scene')
+		self.spectrum = None
+		if ex.has_spectra():
+			self.spectrum = SpectrumPanel(ex)
+			self.tabs.addTab(self.spectrum, 'Spectrum')
 		self.tabs.setMinimumWidth(240)
 		hl.addWidget(self.tabs)
 		self.fold_button = QtWidgets.QToolButton()

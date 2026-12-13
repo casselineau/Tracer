@@ -286,8 +286,13 @@ class Surface(HasFrame):
 			n.addChild(ifs)
 			n0.addChild(n)
 			pts = N.stack((X[valid], Y[valid], Z[valid]), axis=-1)
+			centers = N.stack([.25*(A[:-1, :-1] + A[:-1, 1:] + A[1:, :-1] + A[1:, 1:]).ravel()[face_ok]
+				for A in (X, Y, Z)], axis=-1)
+			from tracer.CoIn_rendering.spectral import quad_areas
 			entry_meshes.append(MeshEntry(n, mat, bind, idx, face_flux, base, plain_rgb, plain_alpha, shape=(nr, nc),
-				bounds=(pts.min(axis=0), pts.max(axis=0))))
+				bounds=(pts.min(axis=0), pts.max(axis=0)), mesh_index=m, cells=N.flatnonzero(face_ok),
+				centers=centers))
+			entry_meshes[-1].face_areas = quad_areas(X, Y, Z)[face_ok] # drawn (flat) faces, approximate
 
 		if registry is not None and entry_meshes:
 			n0.setName('tracer_sfc_%i' % len(registry))
@@ -302,13 +307,16 @@ class MeshEntry(object):
 	(None if the surface has no fluxmap), and the plain material it is restored to (base
 	material values, and per-face colours and transparencies or None). shape: the mesh's
 	(rows, columns) of points, i.e. its cells plus one along each direction. bounds: (min, max)
-	corners of its points in the surface's local coordinates.
+	corners of its points in the surface's local coordinates. mesh_index: its index among the
+	surface's meshes (and fluxmaps); cells: the fluxmap cell of each drawn face (faces on holes
+	are not drawn); centers: the local centre of each drawn face (n, 3).
 	"""
 	def __init__(self, sep, material, binding, coord_index, flux, base, plain_rgb=None, plain_alpha=None,
-			shape=None, bounds=None):
+			shape=None, bounds=None, mesh_index=0, cells=None, centers=None):
 		self.sep, self.material, self.binding = sep, material, binding
 		self.shape = shape
 		self.bounds = bounds
+		self.mesh_index, self.cells, self.centers = mesh_index, cells, centers
 		self.coord_index = coord_index
 		self.flux = flux
 		self.base, self.plain_rgb, self.plain_alpha = base, plain_rgb, plain_alpha

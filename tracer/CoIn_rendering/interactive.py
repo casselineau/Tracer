@@ -49,6 +49,8 @@ HELP = [
 	'Tab: view / select mode',
 	'click: select, shift+click: add/remove',
 	'drag (select mode): box selection, shift: add',
+	'ctrl+click / ctrl+drag: cells (spectra),',
+	'  ctrl+shift: add / remove cells',
 	'right-click: menu (selection, resolution;',
 	'  on empty space: background)',
 	'o / a: widen to object / assembly',
@@ -310,6 +312,16 @@ class Explorer(object):
 		self._explode_nodes = {} # id(surface): SoTranslation inserted in its node
 		self._explode_disp = {}  # id(surface): its global displacement
 		self.box_layers = {}   # name: (label, builder() -> node or None, SoSwitch or None)
+		# Spectra (see spectral.py): selected cells (Ctrl+click / Ctrl+drag), wavelength bands,
+		# the plotted quantity and wavelength unit, and the band shown as fluxmap (None: total).
+		self.cells = {}        # (id(surface), mesh index): set of drawn face indices
+		self._cell_marks = {}  # id(mesh entry): (mesh entry, separator of the cell outlines)
+		self.bands = None
+		self.spectral_quantity = 'density'
+		self.wl_unit = None    # 'nm' or 'um' (None: chosen from the data)
+		self.band = None
+		self._spec_hits = {}   # id(surface): (surface, hits or None)
+		self._spec_cells = {}  # id(entry): (entry, bands key, [(flux (faces, bands), areas (faces))] per mesh)
 		self._outlines = {}
 		lum = .2126*background[0] + .7152*background[1] + .0722*background[2]
 		self.text_rgb = (0., 0., 0.) if lum > .5 else (1., 1., 1.)
@@ -600,6 +612,10 @@ class Explorer(object):
 			if self.current is old:
 				self.current = new
 			self._apply_transparency(new)
+			self._forget_cells(old)
+			self._spec_cells.pop(id(old), None)
+			if self.band is not None:
+				self._set_band_flux(new)
 			self._colored.discard(id(old))
 			self._outlines.pop(id(old), None)
 			for m in old.meshes:
@@ -727,7 +743,7 @@ class Explorer(object):
 			return ('bar',)
 		return None
 
-	def mouse_press(self, pos, button=1, entry=None, shift=False):
+	def mouse_press(self, pos, button=1, entry=None, shift=False, ctrl=False):
 		"""
 		A mouse button press at pos (normalised device coordinates). button 1: left, 2:
 		right; entry: the surface under the pointer, for the context menu. Returns True if
@@ -750,7 +766,7 @@ class Explorer(object):
 			return True
 		if hit is None and not self.viewing:
 			# Maybe a box selection: decided once the pointer moves (a click stays a click).
-			self._box = dict(start=N.array(pos, dtype=float), active=False, shift=shift)
+			self._box = dict(start=N.array(pos, dtype=float), active=False, shift=shift, ctrl=ctrl)
 		if hit and hit[0] == 'bar':
 			self._drag = (N.array(pos, dtype=float), self.bar_offset.copy())
 			self._set_cursor('grab')
@@ -820,7 +836,10 @@ class Explorer(object):
 			if box['active']:
 				if 'box_outline' in self.hooks:
 					self.hooks['box_outline'](None)
-				self.select_box(self.box_rect_from(box['start'], pos), add=box['shift'])
+				if box.get('ctrl'):
+					self.select_cells_box(self.box_rect_from(box['start'], pos), add=box['shift'])
+				else:
+					self.select_box(self.box_rect_from(box['start'], pos), add=box['shift'])
 				return True
 		if button == 1 and self._drag is not None:
 			start, off = self._drag
@@ -910,6 +929,315 @@ class Explorer(object):
 		self.message = '%i surface%s in the box' % (len(inside), 's' if len(inside) != 1 else '')
 		self.update()
 		return inside
+
+	def project_many(self, points):
+		"""project() of many points at once, from the camera's view volume matrix."""
+		cam = getattr(self, 'camera', None)
+		if cam is None:
+			cam = self.viewer.getCamera() if self.viewer is not None else None
+		if cam is None:
+			raise RuntimeError('project_many() needs a camera')
+		vv = cam.getViewVolume(float(self.size[0])/max(self.size[1], 1))
+		M = N.array(vv.getMatrix().getValue(), dtype=float) # row vectors: [p 1] M
+		P = N.c_[N.atleast_2d(points), N.ones(len(N.atleast_2d(points)))].dot(M)
+		w = N.where(N.abs(P[:, 3]) > 1e-300, P[:, 3], 1e-300)
+		return P[:, :2]/w[:, None]
+
+	# Cells (Ctrl+click, Ctrl+drag in selection mode): for spectra
+
+	def cell_at(self, entry, picked_point):
+		"""(mesh entry, drawn face index) under a Coin picked point on entry, or None."""
+		path = picked_point.getPath()
+		tail = path.getTail()
+		mesh = next((m for m in entry.meshes if m.sep.findChild(tail) >= 0), None)
+		if mesh is None:
+			return None
+		d = picked_point.getDetail()
+		if d is None or not d.isOfType(coin.SoFaceDetail.getClassTypeId()):
+			return None
+		return mesh, int(coin.cast(d, 'SoFaceDetail').getFaceIndex())
+
+	def _cell_key(self, entry, mesh):
+		return (id(entry.surface), mesh.mesh_index)
+
+	def click_cell(self, entry, mesh, face, add=False):
+		"""Select one cell (drawn face index face of mesh, on entry); add: add or remove it."""
+		key = self._cell_key(entry, mesh)
+		if not add:
+			self.clear_cells(quiet=True)
+		faces = self.cells.setdefault(key, set())
+		if add and face in faces:
+			faces.discard(face)
+		else:
+			faces.add(face)
+		self._draw_cells(entry)
+		self.current = entry
+		self.message = self._cells_message()
+		self.update()
+
+	def select_cells_box(self, rect, add=False):
+		"""Select the cells whose centre is inside rect (normalised coordinates); add: to the cells selected."""
+		x0, x1 = sorted((rect[0], rect[2]))
+		y0, y1 = sorted((rect[1], rect[3]))
+		if not add:
+			self.clear_cells(quiet=True)
+		found = 0
+		touched = []
+		for e in self.registry:
+			M = self.frame_of(e)
+			d = self._displacement(e)
+			for m in e.meshes:
+				if m.centers is None or not len(m.centers):
+					continue
+				g = N.dot(M[:3, :3], m.centers.T).T + M[:3, 3] + d
+				xy = self.project_many(g)
+				inside = N.flatnonzero((xy[:, 0] >= x0) & (xy[:, 0] <= x1) & (xy[:, 1] >= y0) & (xy[:, 1] <= y1))
+				if len(inside):
+					self.cells.setdefault(self._cell_key(e, m), set()).update(inside.tolist())
+					found += len(inside)
+					if e not in touched:
+						touched.append(e)
+		for e in touched:
+			self._draw_cells(e)
+		self.message = '%i cell%s in the box; %s' % (found, 's' if found != 1 else '', self._cells_message())
+		self.update()
+		return found
+
+	def clear_cells(self, quiet=False):
+		self.cells = {}
+		for key, (m, sep) in list(self._cell_marks.items()):
+			if m.sep.findChild(sep) >= 0:
+				m.sep.removeChild(sep)
+		self._cell_marks = {}
+		if not quiet:
+			self.message = 'cells cleared'
+			self.update()
+
+	def _forget_cells(self, entry):
+		for m in entry.meshes:
+			self.cells.pop(self._cell_key(entry, m), None)
+			mark = self._cell_marks.pop(id(m), None)
+			if mark is not None and m.sep.findChild(mark[1]) >= 0:
+				m.sep.removeChild(mark[1])
+
+	def selected_cells(self):
+		"""[(entry, mesh entry, drawn face indices)] of the selected cells."""
+		out = []
+		for e in self.registry:
+			for m in e.meshes:
+				faces = self.cells.get(self._cell_key(e, m))
+				if faces:
+					out.append((e, m, N.array(sorted(faces), dtype=int)))
+		return out
+
+	def _cells_message(self):
+		sel = self.selected_cells()
+		n = sum(len(f) for e, m, f in sel)
+		ns = len(set(id(e) for e, m, f in sel))
+		return '%i cell%s selected on %i surface%s' % (n, 's' if n != 1 else '', ns, 's' if ns != 1 else '')
+
+	def _draw_cells(self, entry):
+		"""Outline the selected cells of entry (thick lines in the highlight colour)."""
+		for m in entry.meshes:
+			mark = self._cell_marks.pop(id(m), None)
+			if mark is not None and m.sep.findChild(mark[1]) >= 0:
+				m.sep.removeChild(mark[1])
+			faces = self.cells.get(self._cell_key(entry, m))
+			if not faces:
+				continue
+			quads = N.reshape(m.coord_index, (-1, 5))[sorted(faces), :4]
+			lines = N.c_[quads, quads[:, :1], N.full(len(quads), -1)].ravel().tolist()
+			sep = coin.SoSeparator()
+			ps = coin.SoPickStyle()
+			ps.style = coin.SoPickStyle.UNPICKABLE
+			sep.addChild(ps)
+			lm = coin.SoLightModel()
+			lm.model = coin.SoLightModel.BASE_COLOR
+			sep.addChild(lm)
+			ds = coin.SoDrawStyle()
+			ds.lineWidth = 3.
+			sep.addChild(ds)
+			mat = coin.SoMaterial()
+			mat.diffuseColor = self.CELL_COLOR
+			sep.addChild(mat)
+			b = coin.SoMaterialBinding()
+			b.value = coin.SoMaterialBinding.OVERALL
+			sep.addChild(b)
+			ils = coin.SoIndexedLineSet()
+			ils.coordIndex.setValues(0, len(lines), lines)
+			sep.addChild(ils)
+			m.sep.addChild(sep)
+			self._cell_marks[id(m)] = (m, sep)
+
+	CELL_COLOR = (1., 0., .8)
+
+	# Spectra
+
+	def spectral_hits(self, entry):
+		"""spectral.spectral_hits() of entry's surface, cached (None: no spectral data)."""
+		from tracer.CoIn_rendering import spectral
+		s = entry.surface
+		got = self._spec_hits.get(id(s))
+		if got is None or got[0] is not s:
+			got = (s, spectral.spectral_hits(s))
+			self._spec_hits[id(s)] = got
+		return got[1]
+
+	def spectral_entries(self):
+		return [e for e in self.registry if self.spectral_hits(e) is not None]
+
+	def has_spectra(self):
+		return any(self.spectral_hits(e) is not None for e in self.registry)
+
+	def ensure_bands(self):
+		"""The bands; first: 20 even bands over the wavelengths of the data."""
+		from tracer.CoIn_rendering import spectral
+		if self.bands is None:
+			rng = [spectral.wavelength_range(self.spectral_hits(e)) for e in self.spectral_entries()]
+			if not rng:
+				return None
+			lo, hi = min(r[0] for r in rng), max(r[1] for r in rng)
+			if hi <= lo:
+				lo, hi = lo*.99, hi*1.01
+			if self.wl_unit is None:
+				self.wl_unit = 'um' if hi > 20e-6 else 'nm'
+			self.bands = spectral.Bands.even(lo, hi*(1. + 1e-9), 20, self.wl_unit)
+		return self.bands
+
+	def set_bands(self, bands):
+		"""Wavelength bands (spectral.Bands, or its text parsed in the current mode and unit)."""
+		self.bands = bands
+		self._spec_cells = {}
+		if self.band is not None:
+			self.show_band(min(self.band, len(bands) - 1))
+		self.message = '%i band%s' % (len(bands), 's' if len(bands) != 1 else '')
+		self.update()
+
+	def set_spectral_quantity(self, quantity=None, unit=None):
+		"""quantity: 'density' (W/m2/unit) or 'band' (W/m2 per band); unit: 'nm' or 'um'."""
+		if quantity is not None:
+			self.spectral_quantity = quantity
+		if unit is not None:
+			self.wl_unit = unit
+		self.update()
+
+	def entry_spectra(self, entry):
+		"""
+		[(flux (drawn faces, bands) in W/m2 per band, face areas)] per mesh of entry, or None
+		without spectral data. Areas: the geometry's exact cell areas, else the drawn faces'.
+		"""
+		from tracer.CoIn_rendering import spectral
+		bands = self.ensure_bands()
+		hits = self.spectral_hits(entry)
+		if bands is None or hits is None:
+			return None
+		got = self._spec_cells.get(id(entry))
+		if got is not None and got[0] is entry and got[1] == bands.key():
+			return got[2]
+		res = self.resolution_of(entry)
+		cs = spectral.cell_spectra(entry.surface, bands, res, hits)
+		if cs is None:
+			return None
+		exact = spectral.cell_areas(entry.surface, res)
+		out = []
+		for m in entry.meshes:
+			if m.mesh_index >= len(cs) or len(cs[m.mesh_index]) <= (m.cells.max() if len(m.cells) else -1):
+				out.append(None)
+				continue
+			flux = cs[m.mesh_index][m.cells]
+			areas = exact[m.mesh_index][m.cells] if exact is not None and m.mesh_index < len(exact) \
+				and len(exact[m.mesh_index]) == len(cs[m.mesh_index]) else m.face_areas
+			out.append((flux, areas))
+		self._spec_cells[id(entry)] = (entry, bands.key(), out)
+		return out
+
+	def spectrum_targets(self):
+		"""[(entry, mesh entry, drawn face indices)]: the selected cells, else every cell of the selected surfaces."""
+		cells = self.selected_cells()
+		if cells:
+			return cells, 'cells'
+		return [(e, m, N.arange(len(m.cells))) for e in self.selection for m in e.meshes], 'surfaces'
+
+	def selection_spectrum(self):
+		"""
+		Spectrum of the selected cells (or of the selected surfaces' cells), or None: dict of
+		bands, average (area-weighted flux per band, W/m2), curves [(label, flux per band)]
+		one per surface, cells, surfaces, area (m2), power (W per band), skipped (surfaces
+		without spectral data), what ('cells' or 'surfaces').
+		"""
+		from tracer.CoIn_rendering import spectral
+		bands = self.ensure_bands()
+		if bands is None:
+			return None
+		targets, what = self.spectrum_targets()
+		by_entry = {}
+		order = []
+		skipped = set()
+		for e, m, faces in targets:
+			data = self.entry_spectra(e)
+			k = e.meshes.index(m)
+			if data is None or data[k] is None:
+				skipped.add(id(e))
+				continue
+			flux, areas = data[k]
+			if id(e) not in by_entry:
+				by_entry[id(e)] = (e, [], [])
+				order.append(id(e))
+			by_entry[id(e)][1].append(flux[faces])
+			by_entry[id(e)][2].append(areas[faces])
+		if not order:
+			return dict(bands=bands, average=None, curves=[], cells=0, surfaces=0, area=0., power=None,
+				skipped=len(skipped), what=what)
+		F = N.vstack([f for i in order for f in by_entry[i][1]])
+		A = N.concatenate([a for i in order for a in by_entry[i][2]])
+		curves = []
+		for i in order:
+			e, fl, ar = by_entry[i]
+			curves.append((self._surface_name(e), spectral.average(N.vstack(fl), N.concatenate(ar))))
+		return dict(bands=bands, average=spectral.average(F, A), curves=curves, cells=len(A), surfaces=len(order),
+			area=float(A.sum()), power=N.dot(A, F), skipped=len(skipped), what=what)
+
+	@staticmethod
+	def _surface_name(e):
+		s = e.surface
+		return getattr(s, 'name', None) or '%s %s' % (type(s.get_geometry_manager()).__name__, e.index)
+
+	def show_band(self, k):
+		"""Colour the fluxmaps by the flux in band k (None: the total flux, as traced)."""
+		bands = self.ensure_bands() if k is not None else self.bands
+		if k is not None and (bands is None or not 0 <= k < len(bands)):
+			self.message = 'no band %s' % k
+			return self.update()
+		self.band = k
+		for e in self.registry:
+			self._set_band_flux(e)
+		if k is None:
+			self.label = getattr(self, '_label_total', self.label)
+		else:
+			if not hasattr(self, '_label_total'):
+				self._label_total = self.label
+			self.label = 'Band %s (W/m\u00b2)' % bands.label(k, self.wl_unit)
+		self._auto_limits = True
+		group = self.group or self.spectral_entries()
+		self.show_group(group, reset=True)
+		self.message = 'fluxmap: %s' % ('total flux' if k is None else 'band ' + bands.label(k, self.wl_unit))
+		self.update()
+
+	def _set_band_flux(self, e):
+		"""Set entry's mesh flux to the current band's (or back to the total)."""
+		for m in e.meshes:
+			if not hasattr(m, 'flux_total'):
+				m.flux_total = m.flux
+		if self.band is None:
+			for m in e.meshes:
+				m.flux = m.flux_total
+			return
+		data = self.entry_spectra(e)
+		for k, m in enumerate(e.meshes):
+			if data is not None and data[k] is not None:
+				m.flux = data[k][0][:, self.band]
+			else:
+				m.flux = m.flux_total
 
 	# Boxes: boundary boxes, acceleration tree cells
 
@@ -1272,6 +1600,7 @@ class Explorer(object):
 
 	def clear_selection(self):
 		self.selection, self.current, self.message = [], None, ''
+		self.clear_cells(quiet=True)
 		self.update()
 
 	def set_rays(self, show=None, **settings):
@@ -1694,7 +2023,15 @@ class Explorer(object):
 			return
 		pp = node.getPickedPoint()
 		entry = entry_for_path(self.registry, pp.getPath()) if pp is not None else None
-		self.click(entry, shift=ev.wasShiftDown())
+		if ev.wasCtrlDown():
+			cell = self.cell_at(entry, pp) if entry is not None else None
+			if cell is None:
+				if not ev.wasShiftDown():
+					self.clear_cells()
+			else:
+				self.click_cell(entry, cell[0], cell[1], add=ev.wasShiftDown())
+		else:
+			self.click(entry, shift=ev.wasShiftDown())
 		node.setHandled()
 
 	_SPECIAL = None
@@ -1904,7 +2241,8 @@ class Explorer(object):
 				return self.overlay_hit(pos) is not None
 			entry = self._pick(pixel) if button == 2 else None
 			shift = bool(ev.modifiers() & QtCore.Qt.ShiftModifier)
-			return self.mouse_press(pos, button, entry, shift)
+			ctrl = bool(ev.modifiers() & QtCore.Qt.ControlModifier)
+			return self.mouse_press(pos, button, entry, shift, ctrl)
 		except Exception as e: # never let an error escape into the Qt event loop
 			import traceback
 			traceback.print_exc()
@@ -1954,7 +2292,7 @@ class Explorer(object):
 					return False
 				if ev.getState() == coin.SoButtonEvent.DOWN:
 					entry = self._pick(pixel) if button == 2 else None
-					return self.mouse_press(pos, button, entry, ev.wasShiftDown())
+					return self.mouse_press(pos, button, entry, ev.wasShiftDown(), ev.wasCtrlDown())
 				return self.mouse_release(pos, button)
 			if ev.isOfType(coin.SoLocation2Event.getClassTypeId()):
 				return self.mouse_move(pos)

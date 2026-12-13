@@ -94,9 +94,14 @@ class ParabolicDishGM(Paraboloid):
 		angs[angs<0.] = angs[angs<0.]+2.*N.pi
 		r, ang = self._bins(resolution)
 		eners = N.histogram2d(rads, angs, bins=[r, ang], weights=eners)[0]
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		r, ang = self._bins(resolution)
 		# Area of z = a r^2 over [r0, r1] x dang: dang [(1 + 4a^2 r^2)^(3/2)]_r0^r1 / (12 a^2).
 		ring = ((4.*self.a**2*r[1:]**2+1.)**1.5 - (4.*self.a**2*r[:-1]**2+1.)**1.5)/(12.*self.a**2)
-		return N.hstack(eners/N.outer(ring, N.diff(ang)))
+		return N.hstack(N.outer(ring, N.diff(ang)))
 
 	resolution_axes = ('radius', 'angle')
 

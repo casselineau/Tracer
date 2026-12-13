@@ -127,8 +127,12 @@ class RectPlateGM(FiniteFlatGM):
 		'''
 		xs, ys = self._bins(resolution)
 		eners = N.histogram2d(local_coords[0], local_coords[1], bins=[xs, ys], weights=eners)[0]
-		areas = N.outer(N.diff(xs), N.diff(ys))
-		return N.hstack(eners/areas)
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		xs, ys = self._bins(resolution)
+		return N.hstack(N.outer(N.diff(xs), N.diff(ys)))
 
 	def _bins(self, resolution):
 		"""Bin edges along x and y of mesh() and get_fluxmap() (default 40 x 40)."""
@@ -405,8 +409,12 @@ class RoundPlateGM(FiniteFlatGM):
 
 		rs, angs = self._polar_bins(resolution)
 		eners = N.histogram2d(local_rads, local_angs, bins=[rs, angs], weights=eners)[0]
-		areas = N.outer(N.diff(rs)*(rs[1:] + rs[:-1])/2., N.diff(angs))
-		return N.hstack(eners/areas)
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		rs, angs = self._polar_bins(resolution)
+		return N.hstack(N.outer(N.diff(rs)*(rs[1:] + rs[:-1])/2., N.diff(angs)))
 
 	def _polar_bins(self, resolution):
 		"""Radius and angle bin edges of mesh() and get_fluxmap() (default 40 x 40)."""
@@ -468,8 +476,12 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 		h = self._half_chord(x)
 		t = N.divide(y, h, out=N.zeros_like(y), where=h > 0.)
 		eners = N.histogram2d(x, t, bins=[xs, ts], weights=eners)[0]
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		xs, ts = self._strips(resolution)
 		# Exact cell areas: dt * integral of the half chord over the strip.
 		R = self._Re
 		F = (xs*self._half_chord(xs) + R**2*N.arcsin(N.clip(xs/R, -1., 1.)))/2.
-		areas = N.outer(F[1:] - F[:-1], ts[1:] - ts[:-1])
-		return N.hstack(eners/areas)
+		return N.hstack(N.outer(F[1:] - F[:-1], ts[1:] - ts[:-1]))

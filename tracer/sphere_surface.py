@@ -79,8 +79,12 @@ class SphericalGM(QuadricGM):
 		phis = N.arctan2(local_coords[1], local_coords[0])
 		phis[phis<0.] += 2.*N.pi
 		eners = N.histogram2d(ths, phis, bins=[ths_bin, phis_bin], weights=eners)[0]
-		areas = self._rad**2*N.outer(N.cos(ths_bin[:-1]) - N.cos(ths_bin[1:]), N.diff(phis_bin))
-		return N.hstack(eners/areas)
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		ths_bin, phis_bin = self._bins(resolution)
+		return N.hstack(self._rad**2*N.outer(N.cos(ths_bin[:-1]) - N.cos(ths_bin[1:]), N.diff(phis_bin)))
 
 	resolution_axes = ('theta', 'phi')
 
