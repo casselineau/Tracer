@@ -21,7 +21,8 @@ direction). Groups 1-5: cavity, dish, bunny, floor, bunny + floor.
 
 	--screenshot FILE   save a picture instead of opening the viewer
 	--rays N            number of rays per beam (default 60000, about 20 s)
-	--accel             trace with the Kd-tree acceleration (its cells can then be shown)
+	--no-accel          trace without the Kd-tree acceleration (used by default, so that its
+	                    cells can be shown from the panel's Scene section)
 """
 import argparse
 import logging
@@ -98,7 +99,8 @@ def main():
 	p.add_argument('--screenshot')
 	p.add_argument('--rays', type=int, default=60000)
 	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
-	p.add_argument('--accel', action='store_true', help='trace with the Kd-tree, to show its cells')
+	p.add_argument('--no-accel', dest='accel', action='store_false',
+		help='trace without the Kd-tree (its cells cannot be shown then)')
 	args = p.parse_args()
 	logging.disable(logging.WARNING)
 	N.random.seed(1)
@@ -109,8 +111,8 @@ def main():
 	engine = TracerEngine(scene)
 	print('tracing %i rays per beam ...' % args.rays)
 	t = time.time()
-	# --accel: the Kd-tree over the objects' boundary boxes, shown from the panel's Scene
-	# section (slower here: only four boxes, the bunny's holding its 948 faces).
+	# The Kd-tree over the objects' boundary boxes (cells shown from the panel's Scene
+	# section); --no-accel to trace without it.
 	engine.ray_tracer(beams(args.rays), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
 	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
 

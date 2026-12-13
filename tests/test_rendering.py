@@ -863,18 +863,11 @@ class TestExplorerScene(unittest.TestCase):
 		self.assertFalse(ex.boxes_shown('kd'))
 		ex.set_boxes('boundaries', True)
 		self.assertTrue(ex.boxes_shown('boundaries'))
-		# Traced without accel: a tree is built from the boundaries for display.
-		engine.Kd_Tree = None
-		ex = Renderer(engine, axes=False).explorer()
-		ex.set_boxes('kd', True)
-		self.assertTrue(ex.boxes_shown('kd'))
-		self.assertIn('Kd-tree built for display', ex.message)
-		# Without boundaries: nothing to show.
-		self.assertEqual(sorted(self.ex.box_layers), ['boundaries', 'kd'])
-		for name, label in (('boundaries', 'no boundary boxes'), ('kd', 'no kd-tree cells')):
-			self.ex.set_boxes(name, True)
-			self.assertFalse(self.ex.boxes_shown(name))
-			self.assertIn(label, self.ex.message)
+		# Traced without accel: no cells to show.
+		self.assertEqual(list(self.ex.box_layers), ['boundaries'])
+		self.ex.set_boxes('boundaries', True)
+		self.assertFalse(self.ex.boxes_shown('boundaries'))
+		self.assertIn('no boundary boxes', self.ex.message)
 
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
@@ -921,7 +914,7 @@ class TestQtPanel(unittest.TestCase):
 
 	def test_boxes_and_explode_controls(self):
 		p, ex = self.panel, self.ex
-		self.assertEqual(sorted(p.box_checks), ['boundaries', 'kd'])
+		self.assertEqual(sorted(p.box_checks), ['boundaries'])
 		p.explode_sliders['surfaces'].setValue(100)
 		self.assertEqual(ex.explode['surfaces'], 1.)
 		t = ex._explode_nodes[id(self.side)]

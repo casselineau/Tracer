@@ -355,11 +355,15 @@ class ExplorerPanel(QtWidgets.QWidget):
 			c = QtWidgets.QCheckBox(label)
 			c.toggled.connect(lambda on, name=name: self._guard(ex.set_boxes, name, on))
 			if name == 'kd':
-				c.setToolTip('Leaf cells of the acceleration tree, coloured by depth: the tree of the trace '
-					'(accel=True), or one built from the boundary boxes')
+				c.setToolTip('Leaf cells of the acceleration tree used by the trace, coloured by depth')
 			else:
 				c.setToolTip("The objects' BoundaryBox boundaries (used by the acceleration tree)")
 			self.box_checks[name] = c
+			bl.addWidget(c)
+		if 'kd' not in ex.box_layers:
+			c = QtWidgets.QCheckBox('Kd-tree cells (trace with accel=True)')
+			c.setEnabled(False)
+			c.setToolTip('The trace did not use the acceleration tree: ray_tracer(..., accel=True) builds it')
 			bl.addWidget(c)
 		lay.addWidget(box)
 
@@ -649,12 +653,15 @@ class SceneTree(QtWidgets.QWidget):
 		header.setStretchLastSection(False)
 		header.setMinimumSectionSize(24)
 		header.setSectionsMovable(True)
+		header.setToolTip('Drag a column edge to resize it, double-click it to fit; drag a title to move the column')
+		header.setStyleSheet('QHeaderView::section { border-right: 2px solid palette(mid); padding: 2px 6px; }')
 		self.tree.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
 		self.tree.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 		self.tree.itemSelectionChanged.connect(self._selected)
 		self.tree.itemChanged.connect(self._edited)
 		lay.addWidget(self.tree, 1)
-		note = QtWidgets.QLabel('Double-click Bins 1 or 2 to type the number of bins (Enter applies; '
+		note = QtWidgets.QLabel('\u2194 Drag the column edges in the header to resize the columns '
+			'(double-click an edge: fit).\nDouble-click Bins 1 or 2 to type the number of bins (Enter applies; '
 			'empty: default). On an assembly or object row, for all its surfaces.')
 		note.setWordWrap(True)
 		note.setStyleSheet('color: gray')
