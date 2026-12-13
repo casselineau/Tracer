@@ -723,6 +723,152 @@ class TestExplorerFeedback(unittest.TestCase):
 		ex.mouse_move((ax + ox - .01, ay + oy + .005))
 		self.assertEqual(cursors[-1], 'text')
 
+class TestExplorerScene(unittest.TestCase):
+	"""Box selection, exploded view, gradient background, boundary and Kd-tree boxes."""
+	setUp, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
+
+	def world_center(self, entry):
+		# Independently of Explorer.center_of(): the drawn mesh centre, through the frames
+		# and the explosion translation.
+		ex = self.ex
+		c = ex.center_of(entry)
+		t = ex._explode_nodes.get(id(entry.surface))
+		if t is None or entry.node.findChild(t) < 0:
+			return c
+		R = ex.frame_of(entry, surface=False)[:3, :3]
+		return c + N.dot(R, N.array(t.translation.getValue()))
+
+	def test_centers_and_projection(self):
+		ex = self.ex
+		N.testing.assert_allclose(ex.center_of(self.entry(self.side)), (2., 0., 0.), atol=1e-6)
+		ex.camera = self.r.set_camera(position=(0., 0., 10.), target=(0., 0., 0.), up=(0., 1., 0.))
+		xy = ex.project([(0., 0., 0.), (2., 0., 0.)])
+		N.testing.assert_allclose(xy[0], (0., 0.), atol=1e-6)
+		self.assertGreater(xy[1, 0], .1)
+		self.assertAlmostEqual(xy[1, 1], 0., places=6)
+
+	def test_box_selection(self):
+		ex = self.ex
+		ex.camera = self.r.set_camera(position=(0., 0., 10.), target=(0., 0., 0.), up=(0., 1., 0.))
+		ex.key('Tab') # selection mode
+		outlines = []
+		ex.hooks['box_outline'] = outlines.append
+		# A press and a small move: still a click, not a box.
+		self.assertFalse(ex.mouse_press((-.1, -.1)))
+		self.assertFalse(ex.mouse_move((-.1 + .002, -.1)))
+		self.assertFalse(ex.mouse_release((-.1 + .002, -.1)))
+		self.assertEqual(outlines, [])
+		# A drag around the plate only (centre at the origin).
+		ex.mouse_press((-.1, -.1))
+		self.assertTrue(ex.mouse_move((.1, .1)))
+		self.assertEqual(outlines[-1], (-.1, -.1, .1, .1))
+		self.assertTrue(ex.mouse_release((.1, .1)))
+		self.assertIsNone(outlines[-1])
+		self.assertEqual([e.surface for e in ex.selection], [self.plate])
+		# Shift adds; the box can be drawn from any corner.
+		ex.mouse_press((.99, .99), shift=True)
+		ex.mouse_move((-.99, -.99))
+		ex.mouse_release((-.99, -.99))
+		self.assertEqual(set(id(e.surface) for e in ex.selection), set(map(id, (self.plate, self.side, self.dark))))
+		self.assertIn('3 surfaces in the box', ex.message)
+		# No box in viewing mode (the mouse moves the camera).
+		ex.key('Tab')
+		ex.mouse_press((-.1, -.1))
+		self.assertFalse(ex.mouse_move((.5, .5)))
+
+	def test_explode(self):
+		ex = self.ex
+		p, s, d = self.entry(self.plate), self.entry(self.side), self.entry(self.dark)
+		ex.set_explode(surfaces=1.)
+		# Object 'box': plate (0, 0, 0) and side (2, 0, 0), centre (1, 0, 0).
+		N.testing.assert_allclose(self.world_center(p), (-1., 0., 0.), atol=1e-6)
+		N.testing.assert_allclose(self.world_center(s), (3., 0., 0.), atol=1e-6)
+		N.testing.assert_allclose(self.world_center(d), (-2., 0., 0.), atol=1e-6) # alone in its object
+		ex.set_explode(surfaces=0., objects=.5)
+		# Scene centre (0, 0, 0): the box object moves by (0.5, 0, 0), dark's by (-1, 0, 0).
+		N.testing.assert_allclose(self.world_center(s), (2.5, 0., 0.), atol=1e-6)
+		N.testing.assert_allclose(self.world_center(d), (-3., 0., 0.), atol=1e-6)
+		# After a resolution change, the rebuilt surface keeps its place.
+		k = ex.registry.index(s)
+		ex.set_resolution([s], 6)
+		N.testing.assert_allclose(self.world_center(ex.registry[k]), (2.5, 0., 0.), atol=1e-6)
+		# Only the selection.
+		ex.click(self.entry(self.dark))
+		ex.set_explode(objects=1., only=True)
+		N.testing.assert_allclose(self.world_center(ex.registry[k]), (2., 0., 0.), atol=1e-6)
+		ex.set_explode(surfaces=0., objects=0., only=False)
+		N.testing.assert_allclose(self.world_center(self.entry(self.dark)), (-2., 0., 0.), atol=1e-6)
+
+	def test_explode_in_a_turned_object(self):
+		from tracer.spatial_geometry import rotx
+		a = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.), location=N.r_[0., 1., 0.])
+		b = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.), location=N.r_[0., -1., 0.])
+		obj = AssembledObject(surfs=[a, b], transform=rotx(N.pi/2)) # local y is global z
+		engine = TracerEngine(Assembly(objects=[obj]))
+		r = Renderer(engine, axes=False)
+		ex = r.explorer()
+		self.ex = ex
+		ea = [e for e in ex.registry if e.surface is a][0]
+		N.testing.assert_allclose(ex.center_of(ea), (0., 0., 1.), atol=1e-6)
+		ex.set_explode(surfaces=1.)
+		N.testing.assert_allclose(self.world_center(ea), (0., 0., 2.), atol=1e-6)
+
+	def test_gradient_background(self):
+		ex = self.ex
+		self.assertEqual(ex.gradient_switch.whichChild.getValue(), coin.SO_SWITCH_NONE)
+		ex.set_background((.05, .05, .05), top=(.3, .3, .4))
+		self.assertEqual(ex.gradient_switch.whichChild.getValue(), coin.SO_SWITCH_ALL)
+		cols = [int(c) for c in ex._gradient_nodes[0].orderedRGBA.getValues()]
+		self.assertEqual(cols[0], ex._rgba((.05, .05, .05), 1.))
+		self.assertEqual(cols[2], ex._rgba((.3, .3, .4), 1.))
+		self.assertEqual(ex.text_rgb, (1., 1., 1.)) # dark on average
+		# The background node is first in the scene and not in its bounding box.
+		self.assertEqual(self.r.r.findChild(ex.background_node), 0)
+		# Empty-space menu: presets.
+		items = dict(ex.menu_items(None))
+		names = [t for t, a in items['  Background']]
+		self.assertIn('Sky gradient', names)
+		dict(items['  Background'])['White']()
+		self.assertEqual((ex.background, ex.background_top), ((1., 1., 1.), None))
+		self.assertEqual(ex.gradient_switch.whichChild.getValue(), coin.SO_SWITCH_NONE)
+
+	def test_boundary_and_kd_boxes(self):
+		from tracer.boundary_shape import BoundaryBox
+		from tracer.CoIn_rendering.rendering import kd_tree_cells, boundary_boxes
+		objs = []
+		for x in (-2., 0., 2.):
+			s = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.), location=N.r_[x, 0., 0.])
+			objs.append(AssembledObject(surfs=[s], bounds=[BoundaryBox([[x - .5, -.5, -.01], [x + .5, .5, .01]])]))
+		engine = TracerEngine(Assembly(objects=objs))
+		n = 300
+		v = N.vstack((N.random.uniform(-2.4, 2.4, n), N.random.uniform(-.4, .4, n), N.ones(n)))
+		engine.ray_tracer(RayBundle(v, N.tile(N.c_[[0., 0., -1.]], n), energy=N.ones(n), ref_index=N.ones(n)),
+			reps=1, min_energy=1e-6, accel=True)
+		boxes = boundary_boxes(engine._asm)
+		self.assertEqual(boxes.shape, (3, 2, 3))
+		cells, levels = kd_tree_cells(engine.Kd_Tree)
+		self.assertGreaterEqual(len(cells), 3)
+		root = N.array([N.ravel(engine.Kd_Tree.minpoint), N.ravel(engine.Kd_Tree.maxpoint)])
+		self.assertTrue((cells[:, 0] >= root[0] - 1e-12).all() and (cells[:, 1] <= root[1] + 1e-12).all())
+		# Every boundary box centre is in a non-empty cell.
+		for b in boxes:
+			c = b.mean(axis=0)
+			self.assertTrue(((cells[:, 0] <= c) & (c <= cells[:, 1])).all(axis=1).any())
+		r = Renderer(engine, axes=False)
+		ex = r.explorer()
+		self.assertEqual(sorted(ex.box_layers), ['boundaries', 'kd'])
+		ex.set_boxes('kd', True)
+		self.assertTrue(ex.boxes_shown('kd'))
+		ex.set_boxes('kd', False)
+		self.assertFalse(ex.boxes_shown('kd'))
+		ex.set_boxes('boundaries', True)
+		self.assertTrue(ex.boxes_shown('boundaries'))
+		# Without boundaries or a Kd-tree.
+		self.assertEqual(list(self.ex.box_layers), ['boundaries'])
+		self.ex.set_boxes('boundaries', True)
+		self.assertFalse(self.ex.boxes_shown('boundaries'))
+		self.assertIn('no boundary boxes', self.ex.message)
+
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
 	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
@@ -753,17 +899,70 @@ class TestQtPanel(unittest.TestCase):
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel, Section
 		p = self.panel
 		titles = [x.header.text() for x in p.sections]
-		self.assertEqual(titles, ['Selection', 'Flux map', 'Selected surfaces', 'Scene', 'Rays', 'Keys (in the 3D view)'])
+		self.assertEqual(titles, ['Selection', 'Flux map', 'Selected surfaces', 'Scene', 'Exploded view', 'Rays',
+			'Keys (in the 3D view)'])
 		self.assertIsNone(p.view_box) # no viewer
-		rays = p.sections[4]
+		rays = p.sections[5]
 		self.assertTrue(rays.is_open())
 		rays.header.click()
 		self.assertFalse(rays.is_open())
 		self.assertTrue(rays.content.isHidden())
 		again = ExplorerPanel(self.ex)
-		self.assertFalse(again.sections[4].is_open()) # remembered
-		self.assertFalse(again.sections[5].is_open()) # keys: folded by default
-		again.sections[4].set_open(True)
+		self.assertFalse(again.sections[5].is_open()) # remembered
+		self.assertFalse(again.sections[6].is_open()) # keys: folded by default
+		again.sections[5].set_open(True)
+
+	def test_boxes_and_explode_controls(self):
+		p, ex = self.panel, self.ex
+		self.assertEqual(sorted(p.box_checks), ['boundaries'])
+		p.explode_sliders['surfaces'].setValue(100)
+		self.assertEqual(ex.explode['surfaces'], 1.)
+		t = ex._explode_nodes[id(self.side)]
+		N.testing.assert_allclose(tuple(t.translation.getValue()), (1., 0., 0.), atol=1e-6)
+		ex.set_explode(surfaces=0.)
+		self.assertEqual(p.explode_sliders['surfaces'].value(), 0) # follows the Explorer
+
+	def test_scene_tree(self):
+		from tracer.CoIn_rendering.qt_panel import SceneTree
+		ex = self.ex
+		st = SceneTree(ex)
+		self.assertEqual(st.tree.topLevelItemCount(), 1) # the top assembly
+		top = st.tree.topLevelItem(0)
+		self.assertIn('top Assembly', top.text(0))
+		self.assertEqual(sorted(top.child(k).text(0) for k in range(top.childCount())),
+			sorted(["Assembly 0", "AssembledObject 0 'box'"]))
+		plate = st.items[id(self.plate)]
+		self.assertEqual((plate.text(0), plate.text(1), plate.text(2), plate.text(3)), ('plate', '4', '4', 'x x y'))
+		# Tree -> viewer selection; an object row selects its surfaces.
+		box = st.containers[id(self.box)]
+		box.setSelected(True)
+		self.assertEqual(set(id(e.surface) for e in ex.selection), {id(self.plate), id(self.side)})
+		# Viewer -> tree.
+		ex.click(self.entry(self.dark))
+		self.assertTrue(st.items[id(self.dark)].isSelected())
+		self.assertFalse(plate.isSelected())
+		# Editing bins: a surface, then an object row (both its surfaces).
+		plate.setText(2, '7')
+		e = self.entry_now(self.plate)
+		self.assertEqual(e.meshes[0].shape, (5, 8))
+		self.assertEqual(st.items[id(self.plate)].text(2), '7')
+		box.setText(1, '3')
+		self.assertEqual(self.entry_now(self.plate).meshes[0].shape, (4, 8))
+		self.assertEqual(self.entry_now(self.side).meshes[0].shape, (4, 5))
+		self.assertEqual(box.text(1), '3')
+		self.assertEqual(box.text(2), '') # mixed: 8 and 5 points
+		box.setText(1, '') # default (the scene's 4)
+		self.assertEqual(self.entry_now(self.plate).meshes[0].shape, (5, 5))
+		# Filter.
+		st.filter.setText("'box'") # an object: its surfaces shown
+		self.assertFalse(plate.isHidden())
+		self.assertFalse(st.items[id(self.side)].isHidden())
+		self.assertTrue(st.items[id(self.dark)].isHidden())
+		st.filter.setText('')
+		self.assertFalse(st.items[id(self.dark)].isHidden())
+
+	def entry_now(self, s):
+		return [e for e in self.ex.registry if e.surface is s][0]
 
 	def test_view_section(self):
 		# With a (stub) viewer: mode button, perspective and standard views.

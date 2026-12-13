@@ -21,6 +21,7 @@ direction). Groups 1-5: cavity, dish, bunny, floor, bunny + floor.
 
 	--screenshot FILE   save a picture instead of opening the viewer
 	--rays N            number of rays per beam (default 60000, about 20 s)
+	--accel             trace with the Kd-tree acceleration (its cells can then be shown)
 """
 import argparse
 import logging
@@ -29,7 +30,7 @@ import time
 import numpy as N
 
 from tracer.assembly import Assembly
-from tracer.boundary_shape import BoundaryPlane
+from tracer.boundary_shape import BoundaryBox, BoundaryPlane
 from tracer.cylinder import FiniteCylinder
 from tracer.flat_surface import RectPlateGM, RoundPlateGM
 from tracer.models.triangulated_surface import TriangulatedSurface, stanford_bunny
@@ -46,8 +47,10 @@ from tracer.CoIn_rendering.rendering import Renderer
 
 def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3):
 	"""Parabolic dish at the origin (axis +z) and a cavity receiver with its aperture at the focus."""
+	R = diameter/2.
+	depth = R**2/(4.*focal_length)
 	dish = AssembledObject(surfs=[Surface(ParabolicDishGM(diameter, focal_length), oc.ReflectiveReceiver(.05),
-		name='dish')], name='dish')
+		name='dish')], bounds=[BoundaryBox([[-R, -R, -.01], [R, R, depth + .01]])], name='dish')
 	f = focal_length
 	wall = Surface(FiniteCylinder(cavity_d, cavity_h), oc.LambertianReceiver(.85),
 		location=N.r_[0., 0., f + cavity_h/2.], name='wall')
@@ -58,7 +61,8 @@ def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3):
 		location=N.r_[0., 0., top], name='dome')
 	lip = Surface(RoundPlateGM(cavity_d, cavity_d/2.), oc.LambertianReceiver(.5), location=N.r_[0., 0., f],
 		rotation=rotx(N.pi)[:3, :3], name='lip')
-	cavity = AssembledObject(surfs=[wall, dome, lip], name='cavity')
+	cavity = AssembledObject(surfs=[wall, dome, lip], name='cavity', bounds=[BoundaryBox(
+		[[-cavity_d, -cavity_d, f - .01], [cavity_d, cavity_d, top + cavity_d/2. + .01]])])
 	return dish, cavity
 
 def bunny_on_floor(x0=3.5, scale=4., level=4):
@@ -69,8 +73,9 @@ def bunny_on_floor(x0=3.5, scale=4., level=4):
 	v[:, [0, 2]] -= v[:, [0, 2]].mean(axis=0)
 	bunny = TriangulatedSurface(v, f, oc.LambertianReceiver(.7), transform=N.dot(translate(x0, 0., 0.), rotx(N.pi/2)),
 		copy_optics=True, name='bunny')
+	bunny.add_boundary(BoundaryBox([v.min(axis=0) - .01, v.max(axis=0) + .01])) # in the bunny's frame
 	floor = AssembledObject(surfs=[Surface(RectPlateGM(1.6, 1.6), oc.LambertianReceiver(.9), name='floor')],
-		transform=translate(x0, 0., 0.), name='floor')
+		bounds=[BoundaryBox([[-.8, -.8, -.01], [.8, .8, .01]])], transform=translate(x0, 0., 0.), name='floor')
 	return bunny, floor
 
 def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000.):
@@ -93,6 +98,7 @@ def main():
 	p.add_argument('--screenshot')
 	p.add_argument('--rays', type=int, default=60000)
 	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
+	p.add_argument('--accel', action='store_true', help='trace with the Kd-tree, to show its cells')
 	args = p.parse_args()
 	logging.disable(logging.WARNING)
 	N.random.seed(1)
@@ -103,7 +109,9 @@ def main():
 	engine = TracerEngine(scene)
 	print('tracing %i rays per beam ...' % args.rays)
 	t = time.time()
-	engine.ray_tracer(beams(args.rays), reps=20, min_energy=1e-9, tree=True)
+	# --accel: the Kd-tree over the objects' boundary boxes, shown from the panel's Scene
+	# section (slower here: only four boxes, the bunny's holding its 948 faces).
+	engine.ray_tracer(beams(args.rays), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
 	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
 
 	groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor], 'bunny + floor': [bunny, floor]}

@@ -345,7 +345,49 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.font_spin.setToolTip('Size of the text drawn in the 3D view (colour bar labels)')
 		self.font_spin.valueChanged.connect(lambda v: self._guard(ex.set_font_size, v))
 		bl.addWidget(_row('Text size', self.font_spin))
+		b_bg = QtWidgets.QPushButton('Presets...')
+		b_bg.setToolTip('Background presets and gradients (also: right-click on empty space)')
+		b_bg.clicked.connect(self._background_menu)
+		self.bg_row_button = b_bg
+		bl.itemAt(0).widget().layout().insertWidget(2, b_bg)
+		self.box_checks = {}
+		for name, (label, builder, sw) in ex.box_layers.items():
+			c = QtWidgets.QCheckBox(label)
+			c.toggled.connect(lambda on, name=name: self._guard(ex.set_boxes, name, on))
+			if name == 'kd':
+				c.setToolTip('Leaf cells of the acceleration tree (trace with accel=True), coloured by depth')
+			else:
+				c.setToolTip("The objects' BoundaryBox boundaries (used by the acceleration tree)")
+			self.box_checks[name] = c
+			bl.addWidget(c)
+		if 'kd' not in ex.box_layers:
+			c = QtWidgets.QCheckBox('Kd-tree cells')
+			c.setEnabled(False)
+			c.setToolTip('Trace with ray_tracer(..., accel=True) to build the acceleration tree')
+			bl.addWidget(c)
 		lay.addWidget(box)
+
+		# Exploded view
+		box = Section('Exploded view')
+		bl = box.body
+		self.explode_sliders = {}
+		for key, label, tip in (('objects', 'Objects apart', 'Move each object away from the centre of the scene'),
+				('surfaces', 'Surfaces apart', "Move each surface away from its object's centre")):
+			sl = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+			sl.setRange(0, 200) # factor x 100
+			sl.setTracking(False) # applied on release: many surfaces take a moment to move
+			sl.setToolTip(tip + ' (0 to 2 times its offset)')
+			sl.valueChanged.connect(lambda i, key=key: self._guard(ex.set_explode, **{key: i/100., 'only': None}))
+			self.explode_sliders[key] = sl
+			bl.addWidget(_row(label, sl, stretch_last=True))
+		self.explode_only = QtWidgets.QCheckBox('Only the selection')
+		self.explode_only.setToolTip('Move only the surfaces selected now (the others go back in place)')
+		self.explode_only.toggled.connect(lambda on: self._guard(ex.set_explode, only=on))
+		b_reset = QtWidgets.QPushButton('Reset')
+		b_reset.clicked.connect(lambda: ex.set_explode(surfaces=0., objects=0., only=False))
+		bl.addWidget(_row(self.explode_only, b_reset))
+		lay.addWidget(box)
+		self.explode_box = box
 
 		# Rays
 		box = Section('Rays')
@@ -396,6 +438,17 @@ class ExplorerPanel(QtWidgets.QWidget):
 
 		ex.listeners.append(self.sync)
 		self.sync()
+
+	def _background_menu(self):
+		ex = self.ex
+		menu = QtWidgets.QMenu(self)
+		for name, bottom, top in ex.BACKGROUNDS:
+			menu.addAction(name).triggered.connect(lambda checked=False, b=bottom, t=top: ex.set_background(b, t))
+		if 'pick_background' in ex.hooks:
+			menu.addSeparator()
+			menu.addAction('Colour...').triggered.connect(lambda: ex.hooks['pick_background'](False))
+			menu.addAction('Gradient...').triggered.connect(lambda: ex.hooks['pick_background'](True))
+		menu.exec_(QtGui.QCursor.pos())
 
 	def _set_select_mode(self, on):
 		if self.ex.viewing == on: # viewing is the opposite of selection
@@ -536,6 +589,11 @@ class ExplorerPanel(QtWidgets.QWidget):
 
 			self.bg_button.set_color(ex.background)
 			self.font_spin.setValue(int(round(ex.font_size)))
+			for name, c in self.box_checks.items():
+				c.setChecked(ex.boxes_shown(name))
+			for key, sl in self.explode_sliders.items():
+				sl.setValue(int(round(100*ex.explode[key])))
+			self.explode_only.setChecked(ex.explode['only'] is not None)
 			if self.view_box is not None:
 				self.mode_button.setChecked(not ex.viewing)
 				from pivy import coin
@@ -559,6 +617,232 @@ class ExplorerPanel(QtWidgets.QWidget):
 			self.ray_fade.setChecked(bool(rs['fade']))
 		finally:
 			self._syncing = False
+
+class SceneTree(QtWidgets.QWidget):
+	"""
+	The scene's hierarchy (assemblies, objects, surfaces) with the mesh bins of each surface.
+	Selecting rows selects their surfaces in the viewer (a container: all its surfaces), and
+	the viewer's selection is shown here. Bins 1 and 2 are editable (Enter applies): the bins
+	along the geometry's two directions (Directions column), or its one number in Bins 1 for
+	geometries without directions; on a container row, for all its surfaces; empty: default.
+	"""
+	COLUMNS = ['Name', 'Bins 1', 'Bins 2', 'Directions', 'Geometry', 'Optics']
+	ROLE = QtCore.Qt.UserRole
+
+	def __init__(self, explorer, parent=None):
+		QtWidgets.QWidget.__init__(self, parent)
+		self.ex = ex = explorer
+		self._syncing = False
+		lay = QtWidgets.QVBoxLayout(self)
+		lay.setContentsMargins(4, 4, 4, 4)
+		self.filter = QtWidgets.QLineEdit()
+		self.filter.setPlaceholderText('Filter by name or type')
+		self.filter.textChanged.connect(self._filter)
+		lay.addWidget(self.filter)
+		self.tree = QtWidgets.QTreeWidget()
+		self.tree.setColumnCount(len(self.COLUMNS))
+		self.tree.setHeaderLabels(self.COLUMNS)
+		self.tree.setSelectionMode(QtWidgets.QAbstractItemView.ExtendedSelection)
+		self.tree.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked |
+			QtWidgets.QAbstractItemView.EditKeyPressed | QtWidgets.QAbstractItemView.SelectedClicked)
+		self.tree.setUniformRowHeights(True)
+		self.tree.itemSelectionChanged.connect(self._selected)
+		self.tree.itemChanged.connect(self._edited)
+		lay.addWidget(self.tree, 1)
+		note = QtWidgets.QLabel('Double-click Bins 1 or 2 to type the number of bins (Enter applies; '
+			'empty: default). On an assembly or object row, for all its surfaces.')
+		note.setWordWrap(True)
+		note.setStyleSheet('color: gray')
+		lay.addWidget(note)
+		self._build()
+		ex.listeners.append(self.sync)
+		self.sync()
+
+	def _build(self):
+		ex = self.ex
+		self._syncing = True
+		self.tree.clear()
+		self.items = {}      # id(surface): item
+		self.containers = {} # id(container): item
+		self.below = {}      # id(item): ids of the surfaces under it
+		for e in ex.registry:
+			parent = None
+			chain = []
+			for depth, (c, k) in enumerate(e.parents):
+				key = id(c)
+				if key not in self.containers:
+					kind = 'object' if isinstance(c, _AssembledObject()) else 'assembly'
+					item = QtWidgets.QTreeWidgetItem([ex._container_label(kind, c, k)[len(kind) + 1:], '', '', '',
+						kind, ''])
+					item.setData(0, self.ROLE, ('container', key))
+					item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
+					if parent is None:
+						self.tree.addTopLevelItem(item)
+					else:
+						parent.addChild(item)
+					self.containers[key] = item
+				parent = self.containers[key]
+				chain.append(parent)
+			s = e.surface
+			name = getattr(s, 'name', None) or 'surface %s' % e.index
+			o = s.get_optics_manager()
+			item = QtWidgets.QTreeWidgetItem([name, '', '', '', type(s.get_geometry_manager()).__name__,
+				type(o).__name__ if not isinstance(o, type) else o.__name__])
+			item.setData(0, self.ROLE, ('surface', id(s)))
+			item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
+			(parent.addChild(item) if parent is not None else self.tree.addTopLevelItem(item))
+			self.items[id(s)] = item
+			for c in chain:
+				self.below.setdefault(id(c), []).append(id(s))
+		for item in self.containers.values():
+			item.setExpanded(len(self.below.get(id(item), [])) <= 50) # big objects (meshes) folded
+			f = item.font(0)
+			f.setBold(True)
+			item.setFont(0, f)
+		self._registry_ids = None
+		self._syncing = False
+		self._refresh_values()
+		for k in range(len(self.COLUMNS)):
+			self.tree.resizeColumnToContents(k)
+
+	def _entries(self):
+		return {id(e.surface): e for e in self.ex.registry}
+
+	def _values(self, e):
+		"""Bins 1, Bins 2 and Directions texts of a surface entry."""
+		ex = self.ex
+		axes = ex.axes_of([e])
+		if axes and e.meshes and e.meshes[0].shape:
+			n1, n2 = e.meshes[0].shape[0] - 1, e.meshes[0].shape[1] - 1
+			return str(n1), str(n2), '%s x %s' % axes
+		r = ex.resolution_of(e)
+		return ('' if r is None else str(max(r) if N.ndim(r) else r)), '', 'one number'
+
+	def _refresh_values(self):
+		ids = tuple(id(e) for e in self.ex.registry)
+		if ids == self._registry_ids:
+			return
+		self._registry_ids = ids
+		self._syncing = True
+		self.tree.blockSignals(True)
+		try:
+			entries = self._entries()
+			values = {}
+			for key, item in self.items.items():
+				e = entries.get(key)
+				if e is None:
+					continue
+				v = self._values(e)
+				values[key] = v
+				for col, text in zip((1, 2, 3), v):
+					item.setText(col, text)
+			for ckey, item in self.containers.items():
+				vs = [values[k] for k in self.below.get(id(item), []) if k in values]
+				for col in (1, 2, 3):
+					texts = set(v[col - 1] for v in vs)
+					item.setText(col, texts.pop() if len(texts) == 1 else ('mixed' if col == 3 else ''))
+		finally:
+			self.tree.blockSignals(False)
+			self._syncing = False
+
+	def sync(self):
+		"""Show the viewer's selection and the current bins."""
+		self._refresh_values()
+		self._syncing = True
+		self.tree.blockSignals(True)
+		try:
+			sel = set(id(e.surface) for e in self.ex.selection)
+			for key, item in self.items.items():
+				item.setSelected(key in sel)
+			for item in self.containers.values():
+				item.setSelected(False)
+			cur = self.ex.current
+			if cur is not None and id(cur.surface) in self.items:
+				self.tree.scrollToItem(self.items[id(cur.surface)])
+		finally:
+			self.tree.blockSignals(False)
+			self._syncing = False
+
+	def _surfaces_of(self, item):
+		kind, key = item.data(0, self.ROLE)
+		return [key] if kind == 'surface' else list(self.below.get(id(item), []))
+
+	def _selected(self):
+		if self._syncing:
+			return
+		entries = self._entries()
+		keys, seen = [], set()
+		for item in self.tree.selectedItems():
+			for k in self._surfaces_of(item):
+				if k not in seen and k in entries:
+					seen.add(k)
+					keys.append(k)
+		ex = self.ex
+		ex.selection = [entries[k] for k in keys]
+		cur = self.tree.currentItem()
+		cur_keys = self._surfaces_of(cur) if cur is not None else []
+		ex.current = entries[cur_keys[0]] if len(cur_keys) == 1 and cur_keys[0] in entries else \
+			(ex.selection[-1] if ex.selection else None)
+		ex.message = '%i surface%s selected' % (len(keys), 's' if len(keys) != 1 else '')
+		ex.update()
+
+	def _edited(self, item, column):
+		if self._syncing or column not in (1, 2):
+			return
+		text = item.text(column).strip()
+		try:
+			value = None if text in ('', 'default') else int(float(text))
+		except ValueError:
+			self.ex.message = 'not a number of bins: %r' % text
+			self._registry_ids = None
+			self.ex.update()
+			return
+		if value is not None and value < 1:
+			value = 1
+		self.apply_bins(self._surfaces_of(item), column - 1, value)
+
+	def apply_bins(self, keys, axis, value):
+		"""Set the bins along direction axis (0 or 1) of the surfaces keys (ids); None: default."""
+		ex = self.ex
+		entries = self._entries()
+		targets = {}
+		for k in keys:
+			e = entries.get(k)
+			if e is None:
+				continue
+			if value is None:
+				r = None
+			elif ex.axes_of([e]) and e.meshes and e.meshes[0].shape:
+				n = [e.meshes[0].shape[0] - 1, e.meshes[0].shape[1] - 1]
+				n[axis] = value
+				r = tuple(n)
+			elif axis == 0:
+				r = value
+			else:
+				continue # no second direction
+			targets.setdefault(r, []).append(e)
+		n = 0
+		for r, es in targets.items():
+			n += len(ex.set_resolution(es, r, quiet=True))
+		self._registry_ids = None
+		ex.message = 'bins changed on %i surface%s' % (n, 's' if n != 1 else '') if n else ex.message
+		ex.update()
+
+	def _filter(self, text):
+		text = text.strip().lower()
+		def visit(item, parent_match=False):
+			match = parent_match or not text or any(text in item.text(c).lower() for c in (0, 4, 5))
+			child_shown = False
+			for i in range(item.childCount()):
+				child_shown = visit(item.child(i), match) or child_shown
+			item.setHidden(not (match or child_shown))
+			return match or child_shown
+		for i in range(self.tree.topLevelItemCount()):
+			visit(self.tree.topLevelItem(i))
+
+def _AssembledObject():
+	from tracer.object import AssembledObject
+	return AssembledObject
 
 def wrap_widget(swig_widget):
 	"""PySide2 QWidget of a pivy (SWIG) QWidget, such as viewer.getWidget()."""
@@ -609,7 +893,12 @@ class ExplorerWindow(object):
 		hl = QtWidgets.QHBoxLayout(holder)
 		hl.setContentsMargins(0, 0, 0, 0)
 		hl.setSpacing(0)
-		hl.addWidget(scroll)
+		self.tabs = QtWidgets.QTabWidget()
+		self.tabs.addTab(scroll, 'Controls')
+		self.scene_tree = SceneTree(ex)
+		self.tabs.addTab(self.scene_tree, 'Scene')
+		self.tabs.setMinimumWidth(380)
+		hl.addWidget(self.tabs)
 		self.fold_button = QtWidgets.QToolButton()
 		self.fold_button.setAutoRaise(True)
 		self.fold_button.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Expanding)
@@ -646,7 +935,7 @@ class ExplorerWindow(object):
 	def set_panel_open(self, on):
 		"""Unfold the panel, or fold it to the narrow strip along the window's left edge."""
 		self.panel_open = bool(on)
-		self.scroll.setVisible(self.panel_open)
+		self.tabs.setVisible(self.panel_open)
 		self.fold_button.setArrowType(QtCore.Qt.LeftArrow if self.panel_open else QtCore.Qt.RightArrow)
 		self.fold_button.setToolTip('Fold the panel (p)' if self.panel_open else 'Unfold the panel (p)')
 		if self.panel_action.isChecked() != self.panel_open:
@@ -654,7 +943,7 @@ class ExplorerWindow(object):
 			self.panel_action.setChecked(self.panel_open)
 			self.panel_action.blockSignals(False)
 		self.dock.setMinimumWidth(0)
-		self.mw.resizeDocks([self.dock], [self.scroll.minimumWidth() + 16 if self.panel_open else 16],
+		self.mw.resizeDocks([self.dock], [self.tabs.minimumWidth() + 16 if self.panel_open else 16],
 			QtCore.Qt.Horizontal)
 
 	def _sync_status(self):

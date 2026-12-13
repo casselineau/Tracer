@@ -176,6 +176,85 @@ def _libgl():
 	gl.glClearColor.argtypes = [ctypes.c_float]*4
 	return gl
 
+def boundary_boxes(assembly):
+	"""Global axis-aligned boxes (n, 2, 3) of the BoundaryBox boundaries of the assembly's objects."""
+	boxes = []
+	for obj in assembly.get_objects():
+		for b in obj.get_boundaries():
+			if hasattr(b, '_AABB'):
+				boxes.append(N.asarray(b._AABB, dtype=float))
+	return N.array(boxes).reshape(-1, 2, 3)
+
+def kd_tree_cells(kd, empty=False):
+	"""
+	Cells (n, 2, 3) of a KdTree's leaves, rebuilt from its root box and splits, and their tree
+	levels; empty: also the leaves without surfaces.
+	"""
+	boxes, levels = [], []
+	stack = [(0, N.ravel(kd.minpoint).astype(float), N.ravel(kd.maxpoint).astype(float), 0)]
+	while stack:
+		i, lo, hi, level = stack.pop()
+		node = kd.nodes[i]
+		if node.flag == 3:
+			if empty or len(node.surfaces_idxs):
+				boxes.append((lo, hi))
+				levels.append(level)
+			continue
+		axis, split = node.flag, node.split
+		hi1, lo2 = hi.copy(), lo.copy()
+		hi1[axis] = split
+		lo2[axis] = split
+		stack.append((node.child, lo, hi1, level + 1))
+		stack.append((node.child + 1, lo2, hi, level + 1))
+	return N.array(boxes, dtype=float).reshape(-1, 2, 3), N.array(levels, dtype=int)
+
+def wire_boxes(boxes, color=None, levels=None, cmap='turbo'):
+	"""
+	Wireframes of axis-aligned boxes (n, 2, 3), unpickable: one colour, or coloured by levels
+	through a colour map. None if there are no boxes.
+	"""
+	boxes = N.asarray(boxes, dtype=float).reshape(-1, 2, 3)
+	if not len(boxes):
+		return None
+	(x0, y0, z0), (x1, y1, z1) = boxes[:, 0].T, boxes[:, 1].T
+	corners = N.stack([N.stack([x, y, z], axis=-1) for x, y, z in ( # 12 edges, 2 ends each
+		(x0, y0, z0), (x1, y0, z0), (x1, y0, z0), (x1, y1, z0), (x1, y1, z0), (x0, y1, z0), (x0, y1, z0), (x0, y0, z0),
+		(x0, y0, z1), (x1, y0, z1), (x1, y0, z1), (x1, y1, z1), (x1, y1, z1), (x0, y1, z1), (x0, y1, z1), (x0, y0, z1),
+		(x0, y0, z0), (x0, y0, z1), (x1, y0, z0), (x1, y0, z1), (x1, y1, z0), (x1, y1, z1), (x0, y1, z0), (x0, y1, z1))],
+		axis=1).reshape(-1, 3)
+	sep = coin.SoSeparator()
+	ps = coin.SoPickStyle()
+	ps.style = coin.SoPickStyle.UNPICKABLE
+	sep.addChild(ps)
+	lm = coin.SoLightModel()
+	lm.model = coin.SoLightModel.BASE_COLOR
+	sep.addChild(lm)
+	mat = coin.SoMaterial()
+	if levels is not None:
+		import matplotlib
+		lv = N.asarray(levels, dtype=float)
+		t = (lv - lv.min())/max(lv.max() - lv.min(), 1.)
+		rgb = matplotlib.colormaps[cmap](.1 + .8*t)[:, :3]
+		mat.diffuseColor.setValues(0, len(rgb), rgb.tolist())
+		mb = coin.SoMaterialBinding()
+		mb.value = coin.SoMaterialBinding.PER_PART # one colour per box (12 edges each)
+		sep.addChild(mat)
+		sep.addChild(mb)
+	else:
+		mat.diffuseColor = tuple(color if color is not None else (0., 0., 0.))
+		sep.addChild(mat)
+	co = coin.SoCoordinate3()
+	co.point.setValues(0, len(corners), corners.tolist())
+	sep.addChild(co)
+	ls = coin.SoLineSet()
+	if levels is not None: # PER_PART colours polylines: one 24-point polyline per box would join
+		# edges, so keep 12 segments per box and repeat each colour 12 times.
+		rgb12 = N.repeat(rgb, 12, axis=0)
+		mat.diffuseColor.setValues(0, len(rgb12), rgb12.tolist())
+	ls.numVertices.setValues(0, 12*len(boxes), [2]*(12*len(boxes)))
+	sep.addChild(ls)
+	return sep
+
 class Renderer(object):
 	'''
 	Renders a scene and its last trace with Coin3D, in an interactive viewer window or to
@@ -556,7 +635,16 @@ class Renderer(object):
 			background=self.background, cmap=cmap, lit=lit, scene_root=self.r, resolution=resolution,
 			infinite_size=infinite_size)
 		self.r.insertChild(ex.events, 0)
+		self.r.insertChild(ex.background_node, 0) # gradient background, drawn first
 		self.r.addChild(ex.overlay_node)
+		asm = self.sim._asm
+		ex.add_box_layer('boundaries', 'Boundary boxes', lambda: wire_boxes(boundary_boxes(asm), (0., 0., 0.)))
+		kd = getattr(self.sim, 'Kd_Tree', None)
+		if kd is not None:
+			def kd_cells():
+				boxes, levels = kd_tree_cells(kd)
+				return wire_boxes(boxes, levels=levels)
+			ex.add_box_layer('kd', 'Kd-tree cells', kd_cells)
 		def background(rgb):
 			self.background = tuple(rgb)
 			if ex.viewer is not None:

@@ -9,9 +9,12 @@ ones). Esc clears the selection (it no longer switches modes).
 
 	click           select the surface under the pointer and show its information (selection mode)
 	shift+click     add or remove a surface (selection mode)
+	drag            box selection: the surfaces whose centre is in the box (selection mode;
+	                shift: add to the selection)
 	right-click     context menu, in both modes: select the surface, its object or one of its
 	                assemblies; show the fluxmap; change the mesh and fluxmap resolution of the
-	                surface (or of the selection, if the surface is in it) and re-render
+	                surface (or of the selection, if the surface is in it) and re-render;
+	                on empty space: background colours and gradients
 	o / a           widen the selection to the object / the assembly of the last clicked
 	                surface (a again: one assembly up)
 	1 .. 9          select a group given in Python, and show its fluxmap
@@ -45,7 +48,9 @@ __all__ = ['Explorer', 'surface_info', 'entry_for_path']
 HELP = [
 	'Tab: view / select mode',
 	'click: select, shift+click: add/remove',
-	'right-click: menu (selection, resolution)',
+	'drag (select mode): box selection, shift: add',
+	'right-click: menu (selection, resolution;',
+	'  on empty space: background)',
 	'o / a: widen to object / assembly',
 	'1-9: groups, f: fluxmap of selection',
 	'[ ]: vmin -/+,  - =: vmax -/+',
@@ -168,6 +173,23 @@ def surface_info(entry, max_lines=45):
 		lines = lines[:max_lines - 1] + ['  ... (%i more lines)' % (len(lines) - max_lines + 1)]
 	return lines
 
+def _gl_save(gl):
+	"""
+	Save the GL state an action of our own changes (all attributes, and the projection and
+	model-view matrices, which the scene's action does not set again), before applying it in
+	the middle of the scene's rendering.
+	"""
+	gl.glPushAttrib(0x000FFFFF) # GL_ALL_ATTRIB_BITS
+	for mode in (0x1701, 0x1700): # GL_PROJECTION, GL_MODELVIEW
+		gl.glMatrixMode(mode)
+		gl.glPushMatrix()
+
+def _gl_restore(gl):
+	for mode in (0x1701, 0x1700):
+		gl.glMatrixMode(mode)
+		gl.glPopMatrix()
+	gl.glPopAttrib() # also the matrix mode (GL_TRANSFORM_BIT)
+
 _QT_FILTER = []
 
 def _qt_filter_class():
@@ -281,10 +303,18 @@ class Explorer(object):
 		self.font_size = 14.
 		self.size = (800, 600) # viewport size in pixels, updated when drawn
 		self._colored = set()
+		self._box = None       # None, or dict(start, active, shift) of a box selection drag
+		self.background_top = None # top colour of a vertical gradient background (None: plain)
+		self._centers = {}     # id(surface): global centre of its mesh, without explosion
+		self.explode = dict(surfaces=0., objects=0., only=None) # see set_explode()
+		self._explode_nodes = {} # id(surface): SoTranslation inserted in its node
+		self._explode_disp = {}  # id(surface): its global displacement
+		self.box_layers = {}   # name: (label, builder() -> node or None, SoSwitch or None)
 		self._outlines = {}
 		lum = .2126*background[0] + .7152*background[1] + .0722*background[2]
 		self.text_rgb = (0., 0., 0.) if lum > .5 else (1., 1., 1.)
 		self._build_overlay()
+		self._build_background()
 		self._build_events()
 		self.update()
 
@@ -578,6 +608,8 @@ class Explorer(object):
 			self.vmin, self.vmax = self.data_range()
 			if self.vmax <= self.vmin:
 				self.vmax = self.vmin + (abs(self.vmin) or 1.)*1e-6
+		if changed and (self.explode['surfaces'] or self.explode['objects']):
+			self._apply_explode()
 		if not quiet:
 			n = len(changed)
 			self.message = 'resolution %s: %i surface%s' % (self.resolution_text(resolution), n, 's' if n != 1 else '')
@@ -716,6 +748,9 @@ class Explorer(object):
 		if hit and hit[0] == 'label':
 			self.start_typing(hit[1])
 			return True
+		if hit is None and not self.viewing:
+			# Maybe a box selection: decided once the pointer moves (a click stays a click).
+			self._box = dict(start=N.array(pos, dtype=float), active=False, shift=shift)
 		if hit and hit[0] == 'bar':
 			self._drag = (N.array(pos, dtype=float), self.bar_offset.copy())
 			self._set_cursor('grab')
@@ -740,7 +775,23 @@ class Explorer(object):
 		if 'cursor' in self.hooks:
 			self.hooks['cursor'](shape)
 
+	@staticmethod
+	def box_rect_from(start, pos):
+		return (min(start[0], pos[0]), min(start[1], pos[1]), max(start[0], pos[0]), max(start[1], pos[1]))
+
+	def box_rect(self, pos):
+		x0, y0 = self._box['start']
+		return (min(x0, pos[0]), min(y0, pos[1]), max(x0, pos[0]), max(y0, pos[1]))
+
 	def mouse_move(self, pos):
+		if self._box is not None:
+			px, py = self._px()
+			dx, dy = N.abs(N.array(pos) - self._box['start'])/(px, py)
+			if self._box['active'] or max(dx, dy) >= self.BOX_MIN_PX:
+				self._box['active'] = True
+				if 'box_outline' in self.hooks:
+					self.hooks['box_outline'](self.box_rect(pos))
+				return True
 		if self._drag is not None:
 			start, off = self._drag
 			self.bar_offset = off + (N.array(pos, dtype=float) - start)
@@ -764,6 +815,13 @@ class Explorer(object):
 		return False
 
 	def mouse_release(self, pos, button=1):
+		if button == 1 and self._box is not None:
+			box, self._box = self._box, None
+			if box['active']:
+				if 'box_outline' in self.hooks:
+					self.hooks['box_outline'](None)
+				self.select_box(self.box_rect_from(box['start'], pos), add=box['shift'])
+				return True
 		if button == 1 and self._drag is not None:
 			start, off = self._drag
 			self.bar_offset = off + (N.array(pos, dtype=float) - start)
@@ -775,6 +833,177 @@ class Explorer(object):
 			self._set_cursor('move')
 			return True
 		return button == 2
+
+	# Surface centres and projection
+
+	def _path_to(self, node):
+		search = coin.SoSearchAction()
+		search.setNode(node)
+		search.apply(self.scene_root)
+		return search.getPath()
+
+	@staticmethod
+	def frame_of(entry, surface=True):
+		"""Global 4x4 frame of entry's surface (surface=False: of the object it is in)."""
+		M = N.eye(4)
+		for c, k in entry.parents:
+			M = N.dot(M, c.get_transform())
+		if surface:
+			M = N.dot(M, entry.surface.get_transform())
+		return M
+
+	def center_of(self, entry):
+		"""Global centre of the bounding box of entry's meshes, without explosion; cached."""
+		key = id(entry.surface)
+		if key not in self._centers:
+			b = [m.bounds for m in entry.meshes if getattr(m, 'bounds', None) is not None]
+			lo = N.min([x[0] for x in b], axis=0)
+			hi = N.max([x[1] for x in b], axis=0)
+			corners = N.array([[(lo, hi)[i][0], (lo, hi)[j][1], (lo, hi)[k][2], 1.]
+				for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+			g = N.dot(self.frame_of(entry), corners.T)[:3]
+			self._centers[key] = (g.min(axis=1) + g.max(axis=1))/2.
+		return self._centers[key]
+
+	@staticmethod
+	def _node_has(parent, child):
+		return parent.findChild(child) >= 0
+
+	def project(self, points):
+		"""
+		Normalised device coordinates (x, y in [-1, 1]) of global points (n, 3), seen by the
+		viewer's camera (self.camera if set, e.g. in tests).
+		"""
+		cam = getattr(self, 'camera', None)
+		if cam is None:
+			cam = self.viewer.getCamera() if self.viewer is not None else None
+		if cam is None:
+			raise RuntimeError('project() needs a camera')
+		vv = cam.getViewVolume(float(self.size[0])/max(self.size[1], 1))
+		out = []
+		for p in N.atleast_2d(points):
+			x, y, z = vv.projectToScreen(coin.SbVec3f(*[float(v) for v in p])).getValue()
+			out.append((2.*x - 1., 2.*y - 1.))
+		return N.array(out)
+
+	# Box selection (selection mode: drag a rectangle)
+
+	BOX_MIN_PX = 5. # a press moved less than this is a click
+
+	def select_box(self, rect, add=False):
+		"""
+		Select the surfaces whose centre is inside rect (x0, y0, x1, y1 in normalised
+		coordinates, any corner order); add: to the selection. Returns the surfaces found.
+		"""
+		x0, x1 = sorted((rect[0], rect[2]))
+		y0, y1 = sorted((rect[1], rect[3]))
+		entries = list(self.registry)
+		centers = N.array([self.center_of(e) + self._displacement(e) for e in entries])
+		xy = self.project(centers) if len(entries) else N.zeros((0, 2))
+		inside = [e for e, (x, y) in zip(entries, xy) if x0 <= x <= x1 and y0 <= y <= y1]
+		if add:
+			ids = set(map(id, self.selection))
+			self.selection = self.selection + [e for e in inside if id(e) not in ids]
+		else:
+			self.selection = list(inside)
+		self.current = inside[-1] if inside else (self.selection[-1] if self.selection else None)
+		self.message = '%i surface%s in the box' % (len(inside), 's' if len(inside) != 1 else '')
+		self.update()
+		return inside
+
+	# Boxes: boundary boxes, acceleration tree cells
+
+	def add_box_layer(self, name, label, builder):
+		"""A layer of wireframe boxes, built by builder() (a node, or None if there is none) when first shown."""
+		self.box_layers[name] = [label, builder, None]
+
+	def set_boxes(self, name, on):
+		label, builder, sw = self.box_layers[name]
+		if sw is None:
+			if not on:
+				return
+			node = builder()
+			if node is None:
+				self.message = 'no %s' % label.lower()
+				self.update()
+				return
+			sw = coin.SoSwitch()
+			sw.addChild(node)
+			self.scene_root.addChild(sw)
+			self.box_layers[name][2] = sw
+		sw.whichChild = coin.SO_SWITCH_ALL if on else coin.SO_SWITCH_NONE
+		self.update()
+
+	def boxes_shown(self, name):
+		sw = self.box_layers[name][2]
+		return sw is not None and sw.whichChild.getValue() == coin.SO_SWITCH_ALL
+
+	# Exploded view
+
+	def set_explode(self, surfaces=None, objects=None, only=False):
+		"""
+		Space the surfaces out: each object moves away from the centre of its top assembly by
+		objects times its offset from it, and each surface away from its object's centre by
+		surfaces times its offset (0: in place). only: True to move the selection only (as it
+		is now), False for all surfaces. Rays are not moved.
+		"""
+		if surfaces is not None:
+			self.explode['surfaces'] = float(surfaces)
+		if objects is not None:
+			self.explode['objects'] = float(objects)
+		if only is not None:
+			self.explode['only'] = set(id(e.surface) for e in self.selection) if only else None
+		self._apply_explode()
+		self.update()
+
+	def _scope(self):
+		only = self.explode['only']
+		return [e for e in self.registry if only is None or id(e.surface) in only]
+
+	def _displacement(self, entry):
+		t = self._explode_nodes.get(id(entry.surface))
+		if t is None or not self._node_has(entry.node, t):
+			return N.zeros(3)
+		return self._explode_disp.get(id(entry.surface), N.zeros(3))
+
+	def _apply_explode(self):
+		fs, fo = self.explode['surfaces'], self.explode['objects']
+		scope = self._scope() if (fs or fo) else []
+		ids = set(id(e) for e in scope)
+		groups = {}
+		for e in scope:
+			obj = e.parents[-1][0] if e.parents else None
+			top = e.parents[0][0] if e.parents else None
+			groups.setdefault(('obj', id(obj)), []).append(e)
+			groups.setdefault(('top', id(top)), []).append(e)
+		def center(es):
+			c = N.array([self.center_of(e) for e in es])
+			return (c.min(axis=0) + c.max(axis=0))/2.
+		centers = {k: center(es) for k, es in groups.items()}
+		for e in self.registry:
+			d = N.zeros(3)
+			if id(e) in ids:
+				obj = e.parents[-1][0] if e.parents else None
+				top = e.parents[0][0] if e.parents else None
+				c_obj, c_top = centers[('obj', id(obj))], centers[('top', id(top))]
+				d = fo*(c_obj - c_top) + fs*(self.center_of(e) - c_obj)
+			self._set_displacement(e, d)
+
+	def _set_displacement(self, entry, d):
+		key = id(entry.surface)
+		t = self._explode_nodes.get(key)
+		if t is None or not self._node_has(entry.node, t):
+			if not N.any(d):
+				return
+			t = coin.SoTranslation()
+			entry.node.insertChild(t, 0)
+			self._explode_nodes[key] = t
+		# The translation is in the frame of the node's parent (the object): the global
+		# displacement turned by the inverse of the object's global rotation.
+		R = self.frame_of(entry, surface=False)[:3, :3]
+		local = N.linalg.solve(R, N.asarray(d, dtype=float))
+		t.translation = tuple(float(c) for c in local)
+		self._explode_disp[key] = N.array(d, dtype=float)
 
 	# Context menu
 
@@ -799,6 +1028,11 @@ class Explorer(object):
 		else:
 			items.append(('Scene', None))
 			items.append(('  Clear selection', lambda: self.click(None)))
+			bg = [(name, lambda b=b, t=t: self.set_background(b, t)) for name, b, t in self.BACKGROUNDS]
+			if 'pick_background' in self.hooks:
+				bg.append(('Colour...', lambda: self.hooks['pick_background'](False)))
+				bg.append(('Gradient...', lambda: self.hooks['pick_background'](True)))
+			items.append(('  Background', bg))
 			targets = list(self.registry)
 		if self.selection:
 			shown = self.group and set(map(id, self.group)) == set(map(id, self.selection))
@@ -917,25 +1151,114 @@ class Explorer(object):
 			if id(entry) not in self._colored:
 				self._restore(m)
 
-	def set_background(self, rgb):
-		"""Background colour (RGB in [0, 1]); the overlay text turns black or white to stay readable."""
+	BACKGROUNDS = [ # name, bottom (or plain) colour, top colour of a gradient (None: plain)
+		('Light (default)', (.9, .9, .8), None),
+		('White', (1., 1., 1.), None),
+		('Grey', (.55, .55, .57), None),
+		('Dark', (.13, .13, .15), None),
+		('Black', (0., 0., 0.), None),
+		('Sky gradient', (.96, .96, .97), (.52, .66, .86)),
+		('Dark gradient', (.04, .04, .06), (.30, .32, .38)),
+	]
+
+	def set_background(self, rgb, top=None):
+		"""
+		Background colour (RGB in [0, 1]); with top, a vertical gradient from rgb at the bottom
+		to top. The overlay text turns black or white, and the selection-mode fade dark or
+		light, to stay readable.
+		"""
 		self.background = tuple(float(c) for c in rgb[:3])
-		lum = .2126*self.background[0] + .7152*self.background[1] + .0722*self.background[2]
+		self.background_top = None if top is None else tuple(float(c) for c in top[:3])
+		lum = self._background_lum()
 		self.text_rgb = (0., 0., 0.) if lum > .5 else (1., 1., 1.)
 		self._text_material.diffuseColor = self.text_rgb
 		if 'background' in self.hooks:
 			self.hooks['background'](self.background)
+		self._set_gradient()
 		self._layout()
 		self.update()
+
+	def _background_lum(self):
+		cols = [self.background] + ([self.background_top] if self.background_top else [])
+		b = N.mean(cols, axis=0)
+		return .2126*b[0] + .7152*b[1] + .0722*b[2]
+
+	def _set_gradient(self):
+		if self.background_top is None:
+			self.gradient_switch.whichChild = coin.SO_SWITCH_NONE
+			return
+		lo, hi = self._rgba(self.background, 1.), self._rgba(self.background_top, 1.)
+		self._set_quads(*self._gradient_nodes, [[(-1, -1), (1, -1), (1, 1), (-1, 1)]], [[lo, lo, hi, hi]])
+		self.gradient_switch.whichChild = coin.SO_SWITCH_ALL
+
+	def _build_background(self):
+		"""
+		Gradient background: a screen-filling quad drawn first, from a callback with its own
+		render action (not part of the scene for bounding boxes or picking), without depth.
+		self.background_node goes at the start of the scene graph.
+		"""
+		self.background_scene = coin.SoSeparator()
+		cam = coin.SoOrthographicCamera()
+		cam.viewportMapping = coin.SoCamera.LEAVE_ALONE
+		cam.aspectRatio = 1.
+		cam.height = 2.
+		cam.position = (0., 0., 5.)
+		cam.nearDistance, cam.farDistance = 1., 10.
+		self.background_scene.addChild(cam)
+		db = coin.SoDepthBuffer()
+		db.test = False
+		db.write = False
+		self.background_scene.addChild(db)
+		lm = coin.SoLightModel()
+		lm.model = coin.SoLightModel.BASE_COLOR
+		self.background_scene.addChild(lm)
+		self.gradient_switch = coin.SoSwitch()
+		quad = coin.SoSeparator()
+		self._gradient_nodes = self._quads(quad)
+		self.gradient_switch.addChild(quad)
+		self.background_scene.addChild(self.gradient_switch)
+		self.background_node = coin.SoCallback()
+		self.background_node.setCallback(self._draw_background)
+		self._background_action = None
+		self._set_gradient()
+
+	def _draw_background(self, userdata, action):
+		if self.background_top is None or not action.isOfType(coin.SoGLRenderAction.getClassTypeId()):
+			return
+		if action.getCurPathCode() != coin.SoAction.NO_PATH:
+			# Transparent surfaces are drawn last, along their paths, and the nodes before
+			# them (this one too) are traversed again then: drawn on the first traversal only.
+			return
+		vp = coin.SoViewportRegionElement.get(action.getState())
+		if self._background_action is None:
+			self._background_action = coin.SoGLRenderAction(vp)
+		self._background_action.setViewportRegion(vp)
+		try:
+			from tracer.CoIn_rendering.rendering import _libgl
+			gl = _libgl()
+		except OSError:
+			gl = None
+		if gl is not None:
+			_gl_save(gl)
+			gl.glDisable(0x0BE2) # GL_BLEND
+			gl.glDisable(0x0B50) # GL_LIGHTING
+			gl.glDisable(0x0B71) # GL_DEPTH_TEST
+			gl.glDepthMask(0)
+		try:
+			self._background_action.apply(self.background_scene)
+		finally:
+			if gl is not None:
+				# The scene is drawn over it: no depth may be left from the quad.
+				gl.glDepthMask(1)
+				gl.glClear(0x0100) # GL_DEPTH_BUFFER_BIT
+				_gl_restore(gl)
 
 	def fade_color(self):
 		"""
 		RGB and opacity at the frame of the selection-mode fade, contrasting with the
 		background: dark on light backgrounds, white on dark ones.
 		"""
-		b = self.background
-		lum = .2126*b[0] + .7152*b[1] + .0722*b[2]
-		if lum > .5:
+		if self._background_lum() > .5:
 			return (.1, .1, .15), .55
 		return (1., 1., 1.), .75
 
@@ -1283,7 +1606,7 @@ class Explorer(object):
 		if gl is not None:
 			# The viewer's GL state (e.g. blending of transparent objects) must not leak into
 			# the overlay's action, nor the overlay's into the viewer's.
-			gl.glPushAttrib(0x000FFFFF) # GL_ALL_ATTRIB_BITS
+			_gl_save(gl)
 			# A fresh action assumes default GL state, so it would not switch these off itself.
 			gl.glDisable(0x0BE2) # GL_BLEND
 			gl.glDisable(0x0B50) # GL_LIGHTING
@@ -1292,7 +1615,7 @@ class Explorer(object):
 			self._overlay_action.apply(self.overlay)
 		finally:
 			if gl is not None:
-				gl.glPopAttrib()
+				_gl_restore(gl)
 
 	@staticmethod
 	def _set_lines(text_node, lines):
@@ -1476,6 +1799,43 @@ class Explorer(object):
 				saved.append(w.cursor()) # the viewer's own, restored when leaving the bar
 			w.setCursor(shapes[shape])
 		self.hooks.setdefault('cursor', cursor)
+
+		box = QtWidgets.QFrame(w)
+		box.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+		box.setStyleSheet('QFrame { border: 1px solid rgb(%i, %i, %i); background: rgba(%i, %i, %i, 30); }'
+			% (r, g, b, r, g, b))
+		box.hide()
+		self._box_frame = box
+		def box_outline(rect):
+			if rect is None:
+				box.hide()
+				return
+			x0, y0, x1, y1 = rect
+			W, H = w.width(), w.height()
+			left, right = (x0 + 1.)/2.*W, (x1 + 1.)/2.*W
+			top, bottom = (1. - y1)/2.*H, (1. - y0)/2.*H
+			box.setGeometry(int(left), int(top), max(int(right - left), 1), max(int(bottom - top), 1))
+			box.show()
+			box.raise_()
+		self.hooks.setdefault('box_outline', box_outline)
+
+		def pick_background(gradient):
+			from PySide2 import QtGui
+			parent = w.window()
+			c = QtWidgets.QColorDialog.getColor(QtGui.QColor.fromRgbF(*self.background), parent,
+				'Background, bottom' if gradient else 'Background')
+			if not c.isValid():
+				return
+			bottom = (c.redF(), c.greenF(), c.blueF())
+			top = None
+			if gradient:
+				c = QtWidgets.QColorDialog.getColor(QtGui.QColor.fromRgbF(*(self.background_top or bottom)),
+					parent, 'Background, top')
+				if not c.isValid():
+					return
+				top = (c.redF(), c.greenF(), c.blueF())
+			self.set_background(bottom, top)
+		self.hooks.setdefault('pick_background', pick_background)
 
 	def _qt_key_name(self, ev):
 		Qt = self._qt[0].Qt
