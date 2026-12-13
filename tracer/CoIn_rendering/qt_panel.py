@@ -355,15 +355,11 @@ class ExplorerPanel(QtWidgets.QWidget):
 			c = QtWidgets.QCheckBox(label)
 			c.toggled.connect(lambda on, name=name: self._guard(ex.set_boxes, name, on))
 			if name == 'kd':
-				c.setToolTip('Leaf cells of the acceleration tree (trace with accel=True), coloured by depth')
+				c.setToolTip('Leaf cells of the acceleration tree, coloured by depth: the tree of the trace '
+					'(accel=True), or one built from the boundary boxes')
 			else:
 				c.setToolTip("The objects' BoundaryBox boundaries (used by the acceleration tree)")
 			self.box_checks[name] = c
-			bl.addWidget(c)
-		if 'kd' not in ex.box_layers:
-			c = QtWidgets.QCheckBox('Kd-tree cells')
-			c.setEnabled(False)
-			c.setToolTip('Trace with ray_tracer(..., accel=True) to build the acceleration tree')
 			bl.addWidget(c)
 		lay.addWidget(box)
 
@@ -646,6 +642,15 @@ class SceneTree(QtWidgets.QWidget):
 		self.tree.setEditTriggers(QtWidgets.QAbstractItemView.DoubleClicked |
 			QtWidgets.QAbstractItemView.EditKeyPressed | QtWidgets.QAbstractItemView.SelectedClicked)
 		self.tree.setUniformRowHeights(True)
+		# Columns: widths dragged on the header's separators (double-click: fit the contents),
+		# a horizontal scroll bar when they are wider than the tab.
+		header = self.tree.header()
+		header.setSectionResizeMode(QtWidgets.QHeaderView.Interactive)
+		header.setStretchLastSection(False)
+		header.setMinimumSectionSize(24)
+		header.setSectionsMovable(True)
+		self.tree.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+		self.tree.setHorizontalScrollMode(QtWidgets.QAbstractItemView.ScrollPerPixel)
 		self.tree.itemSelectionChanged.connect(self._selected)
 		self.tree.itemChanged.connect(self._edited)
 		lay.addWidget(self.tree, 1)
@@ -704,6 +709,9 @@ class SceneTree(QtWidgets.QWidget):
 		self._refresh_values()
 		for k in range(len(self.COLUMNS)):
 			self.tree.resizeColumnToContents(k)
+			if k: # a long name does not push the other columns out of sight
+				self.tree.setColumnWidth(k, min(self.tree.columnWidth(k), 160))
+		self.tree.setColumnWidth(0, min(self.tree.columnWidth(0), 220))
 
 	def _entries(self):
 		return {id(e.surface): e for e in self.ex.registry}
@@ -863,12 +871,20 @@ class ExplorerWindow(object):
 		ex = explorer
 		self.mw = mw = QtWidgets.QMainWindow()
 		mw.setWindowTitle(title)
+		# Panel on the left, viewer on the right, in a splitter: drag the handle between them
+		# to resize the panel.
+		self.splitter = splitter = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
+		splitter.setChildrenCollapsible(False)
+		splitter.setHandleWidth(6)
+		splitter.setStyleSheet('QSplitter::handle { background: palette(mid); }'
+			' QSplitter::handle:hover { background: palette(highlight); }')
 		holder = QtWidgets.QWidget()
 		hl = QtWidgets.QVBoxLayout(holder)
 		hl.setContentsMargins(0, 0, 0, 0)
 		self.viewer = viewer = SoGuiExaminerViewer(holder)
 		hl.addWidget(wrap_widget(viewer.getWidget()))
-		mw.setCentralWidget(holder)
+		self.view_holder = holder
+		mw.setCentralWidget(splitter)
 		viewer.setBackgroundColor(coin.SbColor(*renderer.background))
 		viewer.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
 		root = coin.SoSeparator()
@@ -885,10 +901,9 @@ class ExplorerWindow(object):
 		self.scroll = scroll = QtWidgets.QScrollArea()
 		scroll.setWidgetResizable(True)
 		scroll.setWidget(self.panel)
-		scroll.setMinimumWidth(380)
-		scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-		# The panel stays docked on the left (no floating or closing); a strip along its right
-		# edge folds it to a narrow bar and unfolds it (also p in the viewer, View menu).
+		scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAsNeeded)
+		# The panel stays on the left; a strip along its right edge folds it to a narrow bar and
+		# unfolds it (also p in the viewer, View menu); the splitter handle resizes it.
 		holder = QtWidgets.QWidget()
 		hl = QtWidgets.QHBoxLayout(holder)
 		hl.setContentsMargins(0, 0, 0, 0)
@@ -897,7 +912,7 @@ class ExplorerWindow(object):
 		self.tabs.addTab(scroll, 'Controls')
 		self.scene_tree = SceneTree(ex)
 		self.tabs.addTab(self.scene_tree, 'Scene')
-		self.tabs.setMinimumWidth(380)
+		self.tabs.setMinimumWidth(240)
 		hl.addWidget(self.tabs)
 		self.fold_button = QtWidgets.QToolButton()
 		self.fold_button.setAutoRaise(True)
@@ -905,12 +920,17 @@ class ExplorerWindow(object):
 		self.fold_button.setFixedWidth(16)
 		self.fold_button.clicked.connect(lambda: self.set_panel_open(not self.panel_open))
 		hl.addWidget(self.fold_button)
-		self.dock = dock = QtWidgets.QDockWidget('Explorer', mw)
-		dock.setObjectName('explorer_panel')
-		dock.setFeatures(QtWidgets.QDockWidget.NoDockWidgetFeatures)
-		dock.setTitleBarWidget(QtWidgets.QWidget()) # no title bar: nothing to drag out
-		dock.setWidget(holder)
-		mw.addDockWidget(QtCore.Qt.LeftDockWidgetArea, dock)
+		self.side = holder
+		splitter.addWidget(holder)
+		splitter.addWidget(self.view_holder)
+		splitter.setStretchFactor(0, 0)
+		splitter.setStretchFactor(1, 1)
+		settings = QtCore.QSettings('Tracer', 'Explorer')
+		try:
+			self.panel_width = int(settings.value('panel_width', self.PANEL_WIDTH))
+		except (TypeError, ValueError):
+			self.panel_width = self.PANEL_WIDTH
+		splitter.splitterMoved.connect(self._splitter_moved)
 		view = mw.menuBar().addMenu('&View')
 		self.panel_action = act = view.addAction('Explorer panel')
 		act.setCheckable(True)
@@ -928,9 +948,17 @@ class ExplorerWindow(object):
 		ex.hooks['menu'] = self.native_menu
 		ex.update()
 		if size is not None:
-			mw.resize(int(size[0]) + (390 if panel else 0), int(size[1]) + 50)
+			mw.resize(int(size[0]) + (self.panel_width + 22 if panel else 22), int(size[1]) + 50)
 		else:
 			mw.resize(1300, 820)
+		self.set_panel_open(panel)
+
+	PANEL_WIDTH = 400 # first width of the panel (then: the last one dragged, remembered)
+
+	def _splitter_moved(self, pos, index):
+		if self.panel_open:
+			self.panel_width = self.side.width()
+			QtCore.QSettings('Tracer', 'Explorer').setValue('panel_width', self.panel_width)
 
 	def set_panel_open(self, on):
 		"""Unfold the panel, or fold it to the narrow strip along the window's left edge."""
@@ -942,9 +970,14 @@ class ExplorerWindow(object):
 			self.panel_action.blockSignals(True)
 			self.panel_action.setChecked(self.panel_open)
 			self.panel_action.blockSignals(False)
-		self.dock.setMinimumWidth(0)
-		self.mw.resizeDocks([self.dock], [self.tabs.minimumWidth() + 16 if self.panel_open else 16],
-			QtCore.Qt.Horizontal)
+		if self.panel_open:
+			self.side.setMaximumWidth(16777215)
+			width = max(self.panel_width, self.tabs.minimumWidth() + 16)
+		else:
+			width = 16
+			self.side.setMaximumWidth(16) # folded: the handle does not unfold it
+		total = sum(self.splitter.sizes()) or self.mw.width()
+		self.splitter.setSizes([width, max(total - width, 100)])
 
 	def _sync_status(self):
 		self.status.setText(self.ex.status_line())
@@ -978,6 +1011,11 @@ class ExplorerWindow(object):
 	def show(self):
 		from pivy.sogui import SoGui
 		self.mw.show()
+		QtWidgets.QApplication.processEvents()
+		if self.renderer.camera is None:
+			# Framed again at the viewer's final size: framed before the window was laid out,
+			# in a narrow viewer, the scene came out small.
+			self.viewer.viewAll()
 		# The GL view can stay black until something redraws it: redraw it a few times while
 		# the window settles.
 		def redraw():

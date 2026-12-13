@@ -863,11 +863,18 @@ class TestExplorerScene(unittest.TestCase):
 		self.assertFalse(ex.boxes_shown('kd'))
 		ex.set_boxes('boundaries', True)
 		self.assertTrue(ex.boxes_shown('boundaries'))
-		# Without boundaries or a Kd-tree.
-		self.assertEqual(list(self.ex.box_layers), ['boundaries'])
-		self.ex.set_boxes('boundaries', True)
-		self.assertFalse(self.ex.boxes_shown('boundaries'))
-		self.assertIn('no boundary boxes', self.ex.message)
+		# Traced without accel: a tree is built from the boundaries for display.
+		engine.Kd_Tree = None
+		ex = Renderer(engine, axes=False).explorer()
+		ex.set_boxes('kd', True)
+		self.assertTrue(ex.boxes_shown('kd'))
+		self.assertIn('Kd-tree built for display', ex.message)
+		# Without boundaries: nothing to show.
+		self.assertEqual(sorted(self.ex.box_layers), ['boundaries', 'kd'])
+		for name, label in (('boundaries', 'no boundary boxes'), ('kd', 'no kd-tree cells')):
+			self.ex.set_boxes(name, True)
+			self.assertFalse(self.ex.boxes_shown(name))
+			self.assertIn(label, self.ex.message)
 
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
@@ -914,7 +921,7 @@ class TestQtPanel(unittest.TestCase):
 
 	def test_boxes_and_explode_controls(self):
 		p, ex = self.panel, self.ex
-		self.assertEqual(sorted(p.box_checks), ['boundaries'])
+		self.assertEqual(sorted(p.box_checks), ['boundaries', 'kd'])
 		p.explode_sliders['surfaces'].setValue(100)
 		self.assertEqual(ex.explode['surfaces'], 1.)
 		t = ex._explode_nodes[id(self.side)]
@@ -927,6 +934,9 @@ class TestQtPanel(unittest.TestCase):
 		ex = self.ex
 		st = SceneTree(ex)
 		self.assertEqual(st.tree.topLevelItemCount(), 1) # the top assembly
+		from PySide2 import QtWidgets
+		hd = st.tree.header() # columns resized with the mouse
+		self.assertTrue(all(hd.sectionResizeMode(k) == QtWidgets.QHeaderView.Interactive for k in range(hd.count())))
 		top = st.tree.topLevelItem(0)
 		self.assertIn('top Assembly', top.text(0))
 		self.assertEqual(sorted(top.child(k).text(0) for k in range(top.childCount())),

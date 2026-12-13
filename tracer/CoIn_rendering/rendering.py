@@ -24,6 +24,7 @@ Reference:
 """
 import sys
 
+import logging
 import numpy as N
 from pivy import coin
 
@@ -639,12 +640,20 @@ class Renderer(object):
 		self.r.addChild(ex.overlay_node)
 		asm = self.sim._asm
 		ex.add_box_layer('boundaries', 'Boundary boxes', lambda: wire_boxes(boundary_boxes(asm), (0., 0., 0.)))
-		kd = getattr(self.sim, 'Kd_Tree', None)
-		if kd is not None:
-			def kd_cells():
-				boxes, levels = kd_tree_cells(kd)
-				return wire_boxes(boxes, levels=levels)
-			ex.add_box_layer('kd', 'Kd-tree cells', kd_cells)
+		def kd_cells():
+			# The tree of the trace (accel=True), or one built now from the objects' boundary
+			# boxes as the engine would.
+			kd = getattr(self.sim, 'Kd_Tree', None)
+			if kd is None:
+				if not len(boundary_boxes(asm)):
+					return None
+				from tracer.accel_tree import KdTree
+				num_surfs = len(asm.get_surfaces())
+				kd = KdTree(asm, 8 + 1.3*N.log(max(num_surfs, 1)), loglevel=logging.DEBUG, min_leaf=1)
+				ex.message = 'Kd-tree built for display (the trace did not use accel=True)'
+			boxes, levels = kd_tree_cells(kd)
+			return wire_boxes(boxes, levels=levels)
+		ex.add_box_layer('kd', 'Kd-tree cells', kd_cells)
 		def background(rgb):
 			self.background = tuple(rgb)
 			if ex.viewer is not None:
