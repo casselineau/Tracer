@@ -412,6 +412,17 @@ class Renderer(object):
 		widths = [s.lineWidth.getValue() for s in styles]
 		for s, lw in zip(styles, widths):
 			s.lineWidth = max(lw, 1.)*ss
+		# And the font sizes (text of the overlays, which are drawn from their own node).
+		fonts = []
+		for node in [self.r] + [e.overlay for e in [getattr(self, 'explorer_state', None)] if e is not None]:
+			search.reset()
+			search.setType(coin.SoFont.getClassTypeId())
+			search.setInterest(coin.SoSearchAction.ALL)
+			search.apply(node)
+			fonts += [search.getPaths()[k].getTail() for k in range(search.getPaths().getLength())]
+		sizes = [f.size.getValue() for f in fonts]
+		for f, size in zip(fonts, sizes):
+			f.size = size*ss
 		try:
 			if method == 'window':
 				img = self._capture_window(root, w, h, timeout)
@@ -422,6 +433,8 @@ class Renderer(object):
 		finally:
 			for s, lw in zip(styles, widths):
 				s.lineWidth = lw
+			for f, size in zip(fonts, sizes):
+				f.size = size
 
 		if ss > 1:
 			img = img.reshape(h//ss, ss, w//ss, ss, 3).mean(axis=(1, 3)).round().astype(N.uint8)

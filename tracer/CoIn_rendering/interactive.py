@@ -4,7 +4,8 @@ and fluxmaps of a surface or a group of surfaces on one colour scale, with a col
 limits changed from the keyboard. Opened by Renderer.explore().
 
 Tab switches the viewer between viewing (the mouse moves the camera) and selection (a thin
-white fade along the window frame shows this mode). Esc no longer switches modes.
+fade along the window frame shows this mode, light on dark backgrounds and dark on light
+ones). Esc clears the selection (it no longer switches modes).
 
 	click           select the surface under the pointer and show its information (selection mode)
 	shift+click     add or remove a surface (selection mode)
@@ -21,7 +22,7 @@ white fade along the window frame shows this mode). Esc no longer switches modes
 	                Enter applies, Esc or another key cancels
 	drag the bar    move the colour bar
 	r               reset vmin and vmax to the group's flux range
-	c               clear the selection
+	Esc / c         clear the selection (Esc first cancels typing or closes the menu)
 	h               show or hide this help
 
 Keys and the colour bar work in both modes once the viewer is attached (Renderer.explore()).
@@ -50,7 +51,7 @@ HELP = [
 	'[ ]: vmin -/+,  - =: vmax -/+',
 	'v / V or click a limit: type it, Enter',
 	'drag the colour bar to move it',
-	'r: reset limits, c: clear, h: help',
+	'r: reset limits, Esc or c: clear, h: help',
 	'p: show / hide the side panel (Qt)',
 ]
 
@@ -212,8 +213,18 @@ class Explorer(object):
 	"""
 	RESOLUTIONS = (5, 10, 20, 40, 80, 160)
 	MAX_CELLS = 3e6 # set_resolution() refuses more mesh cells than this at once
-	CHAR_PX, LINE_PX = 7., 16. # text metrics of the overlay font, for hit tests and layout
 	FADE_PX = 14. # width of the selection-mode fade along the window frame
+	FONT = 'DejaVu Sans' # overlay font (Coin falls back to its own if it is not found)
+
+	# Text metrics of the overlay font, for hit tests and layout: average character width and
+	# line height in pixels.
+	@property
+	def CHAR_PX(self):
+		return .6*self.font_size
+
+	@property
+	def LINE_PX(self):
+		return round(1.3*self.font_size)
 
 	def __init__(self, registry, groups=None, vmin=None, vmax=None, trans=False, label='Flux',
 			background=(.9, .9, .8), cmap='viridis', lit=False, scene_root=None, resolution=None,
@@ -251,7 +262,11 @@ class Explorer(object):
 		self.transparency = {} # id(surface): transparency set from the viewer
 		self.listeners = []    # functions called after each update (e.g. the Qt panel)
 		self.hooks = {}        # 'menu': f(items) shows a native menu; 'panel': f() shows/hides
-		                       # a panel; 'background': f(rgb) applies a background colour
+		                       # a panel; 'background': f(rgb) applies a background colour;
+		                       # 'drag_outline': f(rect or None) shows where a dragged colour bar
+		                       # goes (x0, y0, x1, y1 in normalised coordinates), the bar then
+		                       # moves on release only; 'cursor': f(None | 'move' | 'grab' |
+		                       # 'text') sets the pointer shape over the overlay
 		self.overlay_info = True   # info panel and status line in the overlay (False: shown
 		self.overlay_status = True # elsewhere, e.g. by the Qt panel)
 		self.rays_shown = False
@@ -262,6 +277,8 @@ class Explorer(object):
 		self.menu = None       # None, or dict(items=[(text, action)], origin=(x, y), hover=index)
 		self.bar_offset = N.zeros(2)
 		self._drag = None      # None, or (start position, start offset) of a colour bar drag
+		self._hover = None     # what of the overlay the pointer is over (for the cursor)
+		self.font_size = 14.
 		self.size = (800, 600) # viewport size in pixels, updated when drawn
 		self._colored = set()
 		self._outlines = {}
@@ -602,8 +619,9 @@ class Explorer(object):
 				self.message = 'cancelled'
 				self.update()
 			return True
-		if ch == 'Escape':
-			return True # used: the viewer's own Esc mode switch is replaced by Tab
+		if ch == 'Escape': # (the viewer's own Esc mode switch is replaced by Tab)
+			self.clear_selection()
+			return True
 		if ch in ('v', 'V'):
 			self.start_typing('vmin' if ch == 'v' else 'vmax')
 		elif ch == '[':
@@ -623,8 +641,7 @@ class Explorer(object):
 		elif ch == 'a':
 			self.widen('assembly')
 		elif ch == 'c':
-			self.selection, self.current, self.message = [], None, ''
-			self.update()
+			self.clear_selection()
 		elif ch == 'h':
 			self.show_help = not self.show_help
 			self.update()
@@ -701,6 +718,9 @@ class Explorer(object):
 			return True
 		if hit and hit[0] == 'bar':
 			self._drag = (N.array(pos, dtype=float), self.bar_offset.copy())
+			self._set_cursor('grab')
+			if 'drag_outline' in self.hooks:
+				self.hooks['drag_outline'](self.bar_rect())
 			return True
 		if self.typing is not None:
 			self.typing = None
@@ -708,11 +728,26 @@ class Explorer(object):
 			self.update()
 		return False
 
+	def bar_rect(self, offset=None):
+		"""Colour bar with its labels, (x0, y0, x1, y1) in normalised coordinates."""
+		ox, oy = self.bar_offset if offset is None else offset
+		x0, x1, y0, y1 = self.BAR
+		px, py = self._px()
+		label_w = 10*self.CHAR_PX*px # room for the tick labels on the left
+		return (x0 + ox - label_w, y0 + oy - 3*self.LINE_PX*py, x1 + ox + 4*px, y1 + oy + 2.5*self.LINE_PX*py)
+
+	def _set_cursor(self, shape):
+		if 'cursor' in self.hooks:
+			self.hooks['cursor'](shape)
+
 	def mouse_move(self, pos):
 		if self._drag is not None:
 			start, off = self._drag
 			self.bar_offset = off + (N.array(pos, dtype=float) - start)
-			self._place_bar()
+			if 'drag_outline' in self.hooks: # outline only: the scene is redrawn on release
+				self.hooks['drag_outline'](self.bar_rect())
+			else:
+				self._place_bar()
 			return True
 		if self.menu is not None:
 			hit = self.overlay_hit(pos)
@@ -721,12 +756,23 @@ class Explorer(object):
 				self.menu['hover'] = hover
 				self._draw_menu_hover()
 			return True
+		hit = self.overlay_hit(pos)
+		hover = None if hit is None else 'text' if hit[0] == 'label' else 'move'
+		if hover != self._hover:
+			self._hover = hover
+			self._set_cursor(hover)
 		return False
 
 	def mouse_release(self, pos, button=1):
 		if button == 1 and self._drag is not None:
-			self.mouse_move(pos)
+			start, off = self._drag
+			self.bar_offset = off + (N.array(pos, dtype=float) - start)
 			self._drag = None
+			if 'drag_outline' in self.hooks:
+				self.hooks['drag_outline'](None)
+			self._place_bar()
+			self._hover = 'move'
+			self._set_cursor('move')
 			return True
 		return button == 2
 
@@ -879,6 +925,30 @@ class Explorer(object):
 		self._text_material.diffuseColor = self.text_rgb
 		if 'background' in self.hooks:
 			self.hooks['background'](self.background)
+		self._layout()
+		self.update()
+
+	def fade_color(self):
+		"""
+		RGB and opacity at the frame of the selection-mode fade, contrasting with the
+		background: dark on light backgrounds, white on dark ones.
+		"""
+		b = self.background
+		lum = .2126*b[0] + .7152*b[1] + .0722*b[2]
+		if lum > .5:
+			return (.1, .1, .15), .55
+		return (1., 1., 1.), .75
+
+	def set_font_size(self, size):
+		"""Size in points of the overlay text (colour bar labels, menu, info and status)."""
+		self.font_size = float(size)
+		self.font.size = self.font_size
+		if self.menu is not None:
+			self._draw_menu()
+		self.update()
+
+	def clear_selection(self):
+		self.selection, self.current, self.message = [], None, ''
 		self.update()
 
 	def set_rays(self, show=None, **settings):
@@ -1063,9 +1133,10 @@ class Explorer(object):
 		lm = coin.SoLightModel()
 		lm.model = coin.SoLightModel.BASE_COLOR
 		self.overlay.addChild(lm)
-		font = coin.SoFont()
-		font.size = 13.
-		self.overlay.addChild(font)
+		self.font = coin.SoFont()
+		self.font.name = self.FONT
+		self.font.size = self.font_size
+		self.overlay.addChild(self.font)
 
 		# Selection-mode fade: white bands along the window frame, from translucent to transparent.
 		self.fade_switch = coin.SoSwitch()
@@ -1139,7 +1210,8 @@ class Explorer(object):
 			self.size = tuple(int(s) for s in size)
 		px, py = self._px()
 		wx, wy = self.FADE_PX*px, self.FADE_PX*py
-		edge, inner = self._rgba((1., 1., 1.), .75), self._rgba((1., 1., 1.), 0.)
+		rgb, alpha = self.fade_color()
+		edge, inner = self._rgba(rgb, alpha), self._rgba(rgb, 0.)
 		quads = [
 			[(-1, -1), (1, -1), (1 - wx, -1 + wy), (-1 + wx, -1 + wy)],  # bottom
 			[(1, -1), (1, 1), (1 - wx, 1 - wy), (1 - wx, -1 + wy)],      # right
@@ -1358,9 +1430,52 @@ class Explorer(object):
 			self._gl_widget.installEventFilter(self._gl_filter)
 			self._tab_filter = cls(self._on_app_event)
 			QtWidgets.QApplication.instance().installEventFilter(self._tab_filter)
+			self._gl_widget.setMouseTracking(True) # hover: pointer shape over the colour bar
+			self._setup_qt_feedback()
 		self.update()
 
 	# Qt events (with PySide2)
+
+	def _setup_qt_feedback(self):
+		"""
+		Light feedback drawn by Qt over the GL widget, without redrawing the scene: an outline
+		where a dragged colour bar goes, and the pointer shape over the bar and its labels.
+		"""
+		QtCore, QtWidgets = self._qt
+		w = self._gl_widget
+		frame = QtWidgets.QFrame(w)
+		frame.setAttribute(QtCore.Qt.WA_TransparentForMouseEvents)
+		r, g, b = (int(round(255*c)) for c in self.HIGHLIGHT)
+		frame.setStyleSheet('QFrame { border: 2px dashed rgb(%i, %i, %i); background: rgba(%i, %i, %i, 40); '
+			'border-radius: 4px; }' % (r, g, b, r, g, b))
+		frame.hide()
+		self._drag_frame = frame
+
+		def outline(rect):
+			if rect is None:
+				frame.hide()
+				return
+			x0, y0, x1, y1 = rect
+			W, H = w.width(), w.height()
+			left, right = (x0 + 1.)/2.*W, (x1 + 1.)/2.*W
+			top, bottom = (1. - y1)/2.*H, (1. - y0)/2.*H
+			frame.setGeometry(int(left), int(top), max(int(right - left), 4), max(int(bottom - top), 4))
+			frame.show()
+			frame.raise_()
+		self.hooks.setdefault('drag_outline', outline)
+
+		shapes = {'move': QtCore.Qt.OpenHandCursor, 'grab': QtCore.Qt.ClosedHandCursor,
+			'text': QtCore.Qt.IBeamCursor}
+		saved = []
+		def cursor(shape):
+			if shape is None:
+				if saved:
+					w.setCursor(saved.pop())
+				return
+			if not saved:
+				saved.append(w.cursor()) # the viewer's own, restored when leaving the bar
+			w.setCursor(shapes[shape])
+		self.hooks.setdefault('cursor', cursor)
 
 	def _qt_key_name(self, ev):
 		Qt = self._qt[0].Qt

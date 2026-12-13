@@ -5,8 +5,9 @@ that matches SoQt).
 The viewer is placed in a QMainWindow with a dock on the left (View > Explorer panel, or p in
 the viewer, shows and hides it; it can also float). The panel holds the surface information,
 the fluxmap controls (show, colour map, lighting, vmin and vmax as sliders and fields), the
-transparency and resolution of the selected surfaces, the background colour, and how rays are
-drawn. Every control calls the Explorer, and the panel follows the Explorer's state (keys,
+transparency and resolution of the selected surfaces, the background colour and text size,
+and how rays are drawn. A View section on top holds the examiner viewer's own controls (its
+side and bottom bars are hidden) and standard views. Each section folds to its title. Every control calls the Explorer, and the panel follows the Explorer's state (keys,
 mouse and menu included) through Explorer.listeners.
 """
 import html
@@ -117,6 +118,69 @@ def _row(*widgets, stretch_last=False):
 		lay.addStretch(1)
 	return w
 
+class Section(QtWidgets.QWidget):
+	"""
+	A panel section that folds to its title (click the title). The folded state is kept
+	between sessions (QSettings 'Tracer', 'Explorer'). Add widgets to self.body (a layout).
+	"""
+	def __init__(self, title, collapsed=False, parent=None):
+		QtWidgets.QWidget.__init__(self, parent)
+		self.key = 'panel/collapsed/' + title
+		settings = QtCore.QSettings('Tracer', 'Explorer')
+		collapsed = settings.value(self.key, collapsed) in (True, 'true')
+		lay = QtWidgets.QVBoxLayout(self)
+		lay.setContentsMargins(0, 0, 0, 0)
+		lay.setSpacing(2)
+		self.header = QtWidgets.QToolButton()
+		self.header.setText(title)
+		self.header.setCheckable(True)
+		self.header.setChecked(not collapsed)
+		self.header.setToolButtonStyle(QtCore.Qt.ToolButtonTextBesideIcon)
+		self.header.setAutoRaise(True)
+		self.header.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed)
+		f = self.header.font()
+		f.setBold(True)
+		self.header.setFont(f)
+		self.header.toggled.connect(self.set_open)
+		lay.addWidget(self.header)
+		self.content = QtWidgets.QFrame()
+		self.content.setFrameShape(QtWidgets.QFrame.StyledPanel)
+		self.body = QtWidgets.QVBoxLayout(self.content)
+		self.body.setContentsMargins(8, 6, 8, 8)
+		lay.addWidget(self.content)
+		self.set_open(not collapsed)
+
+	def set_open(self, on):
+		self.header.setArrowType(QtCore.Qt.DownArrow if on else QtCore.Qt.RightArrow)
+		self.content.setVisible(on)
+		if self.header.isChecked() != on:
+			self.header.setChecked(on)
+		QtCore.QSettings('Tracer', 'Explorer').setValue(self.key, not on)
+
+	def is_open(self):
+		return self.header.isChecked()
+
+VIEWS = [('+X', (-1., 0., 0.), (0., 0., 1.)), ('-X', (1., 0., 0.), (0., 0., 1.)),
+	('+Y', (0., -1., 0.), (0., 0., 1.)), ('-Y', (0., 1., 0.), (0., 0., 1.)),
+	('+Z', (0., 0., -1.), (0., 1., 0.)), ('-Z', (0., 0., 1.), (0., 1., 0.)),
+	('Iso', (-1., 1., -1.), (0., 0., 1.))] # name (seen from), view direction, up
+
+def look(viewer, direction, up=(0., 0., 1.)):
+	"""Turn the viewer's camera to look along direction with up upwards, and fit the scene."""
+	from pivy import coin
+	d = N.asarray(direction, dtype=float)
+	d /= N.linalg.norm(d)
+	u = N.asarray(up, dtype=float)
+	u = u - N.dot(u, d)*d
+	u /= N.linalg.norm(u)
+	z = -d # the camera looks along its -z, up its +y
+	x = N.cross(u, z)
+	m = N.eye(4)
+	m[0, :3], m[1, :3], m[2, :3] = x, u, z # rows: images of the camera axes (Coin: row vectors)
+	cam = viewer.getCamera()
+	cam.orientation = coin.SbRotation(coin.SbMatrix(*m.ravel().tolist()))
+	viewer.viewAll()
+
 class ExplorerPanel(QtWidgets.QWidget):
 	"""Controls of an Explorer (see the module docstring); follows its state."""
 	def __init__(self, explorer, parent=None):
@@ -125,11 +189,51 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self._syncing = False
 		lay = QtWidgets.QVBoxLayout(self)
 		lay.setContentsMargins(8, 8, 8, 8)
-		lay.setSpacing(10)
+		lay.setSpacing(6)
+
+		# View: the examiner viewer's own controls (its side and bottom bars are hidden) and
+		# standard views.
+		self.view_box = None
+		v = ex.viewer
+		if v is not None and hasattr(v, 'viewAll'):
+			box = Section('View')
+			bl = box.body
+			self.mode_button = QtWidgets.QPushButton('Select mode')
+			self.mode_button.setCheckable(True)
+			self.mode_button.setToolTip('Selection mode (Tab): clicks select surfaces; off: the mouse moves the camera')
+			self.mode_button.toggled.connect(lambda on: self._guard(self._set_select_mode, on))
+			b_all = QtWidgets.QPushButton('View all')
+			b_all.clicked.connect(v.viewAll)
+			b_seek = QtWidgets.QPushButton('Seek')
+			b_seek.setToolTip('Then click a point (in view mode) to fly the camera towards it')
+			b_seek.clicked.connect(lambda: (v.setViewing(True), v.setSeekMode(True), ex.update()))
+			bl.addWidget(_row(self.mode_button, b_all, b_seek))
+			b_home = QtWidgets.QPushButton('Home')
+			b_home.clicked.connect(v.resetToHomePosition)
+			b_sethome = QtWidgets.QPushButton('Set home')
+			b_sethome.clicked.connect(v.saveHomePosition)
+			self.persp_check = QtWidgets.QCheckBox('Perspective')
+			self.persp_check.toggled.connect(lambda on: self._guard(self._set_perspective, on))
+			bl.addWidget(_row(b_home, b_sethome, self.persp_check))
+			views = []
+			for name, d, up in VIEWS:
+				b = QtWidgets.QPushButton(name)
+				b.setToolTip('Seen from %s' % name if name != 'Iso' else 'Isometric view')
+				b.setMaximumWidth(b.fontMetrics().horizontalAdvance('Iso') + 22)
+				b.clicked.connect(lambda checked=False, d=d, up=up: look(v, d, up))
+				views.append(b)
+			bl.addWidget(_row('From', *views))
+			if hasattr(v, 'setFeedbackVisibility'):
+				axes = QtWidgets.QCheckBox('Rotation axes')
+				axes.setToolTip("The examiner viewer's axis cross, drawn while orbiting")
+				axes.toggled.connect(v.setFeedbackVisibility)
+				bl.addWidget(axes)
+			lay.addWidget(box)
+			self.view_box = box
 
 		# Selection
-		box = QtWidgets.QGroupBox('Selection')
-		bl = QtWidgets.QVBoxLayout(box)
+		box = Section('Selection')
+		bl = box.body
 		self.sel_label = QtWidgets.QLabel()
 		bl.addWidget(self.sel_label)
 		b_obj = QtWidgets.QPushButton('Object')
@@ -153,10 +257,11 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.info.setOpenLinks(False)
 		bl.addWidget(self.info)
 		lay.addWidget(box)
+		self.sel_box = box
 
 		# Fluxmap
-		box = QtWidgets.QGroupBox('Flux map')
-		bl = QtWidgets.QVBoxLayout(box)
+		box = Section('Flux map')
+		bl = box.body
 		self.flux_check = QtWidgets.QCheckBox('Show the flux map of the selection')
 		self.flux_check.toggled.connect(self._flux_toggled)
 		bl.addWidget(self.flux_check)
@@ -183,8 +288,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.flux_box = box
 
 		# Selected surfaces
-		box = QtWidgets.QGroupBox('Selected surfaces')
-		bl = QtWidgets.QVBoxLayout(box)
+		box = Section('Selected surfaces')
+		bl = box.body
 		self.trans_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		self.trans_slider.setRange(0, 100)
 		self.trans_label = QtWidgets.QLabel()
@@ -229,16 +334,22 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.surf_box = box
 
 		# Scene
-		box = QtWidgets.QGroupBox('Scene')
-		bl = QtWidgets.QVBoxLayout(box)
+		box = Section('Scene')
+		bl = box.body
 		self.bg_button = ColorButton(ex.background, 'Background colour')
 		self.bg_button.changed.connect(ex.set_background)
 		bl.addWidget(_row('Background', self.bg_button))
+		self.font_spin = QtWidgets.QSpinBox()
+		self.font_spin.setRange(8, 32)
+		self.font_spin.setSuffix(' pt')
+		self.font_spin.setToolTip('Size of the text drawn in the 3D view (colour bar labels)')
+		self.font_spin.valueChanged.connect(lambda v: self._guard(ex.set_font_size, v))
+		bl.addWidget(_row('Text size', self.font_spin))
 		lay.addWidget(box)
 
 		# Rays
-		box = QtWidgets.QGroupBox('Rays')
-		bl = QtWidgets.QVBoxLayout(box)
+		box = Section('Rays')
+		bl = box.body
 		rs = ex.ray_settings
 		self.rays_check = QtWidgets.QCheckBox('Show rays')
 		self.rays_check.toggled.connect(lambda on: self._guard(ex.set_rays, show=on))
@@ -277,19 +388,25 @@ class ExplorerPanel(QtWidgets.QWidget):
 		box.setEnabled(ex._rays_builder is not None)
 
 		# Keys
-		keys = QtWidgets.QGroupBox('Keys (in the 3D view)')
-		keys.setCheckable(True)
-		keys.setChecked(False)
-		kl = QtWidgets.QVBoxLayout(keys)
-		klabel = QtWidgets.QLabel('\n'.join(HELP))
-		klabel.setVisible(False)
-		kl.addWidget(klabel)
-		keys.toggled.connect(klabel.setVisible)
+		keys = Section('Keys (in the 3D view)', collapsed=True)
+		keys.body.addWidget(QtWidgets.QLabel('\n'.join(HELP)))
 		lay.addWidget(keys)
+		self.sections = [w for w in self.findChildren(Section)]
 		lay.addStretch(1)
 
 		ex.listeners.append(self.sync)
 		self.sync()
+
+	def _set_select_mode(self, on):
+		if self.ex.viewing == on: # viewing is the opposite of selection
+			self.ex.toggle_viewing()
+
+	def _set_perspective(self, on):
+		from pivy import coin
+		v = self.ex.viewer
+		persp = v.getCamera().isOfType(coin.SoPerspectiveCamera.getClassTypeId())
+		if persp != on:
+			v.toggleCameraType()
 
 	def _guard(self, f, *args, **kw):
 		"""Call an Explorer method from a control, unless the control is being synced."""
@@ -418,6 +535,13 @@ class ExplorerPanel(QtWidgets.QWidget):
 				self._sync_resolution()
 
 			self.bg_button.set_color(ex.background)
+			self.font_spin.setValue(int(round(ex.font_size)))
+			if self.view_box is not None:
+				self.mode_button.setChecked(not ex.viewing)
+				from pivy import coin
+				cam = ex.viewer.getCamera()
+				if cam is not None:
+					self.persp_check.setChecked(cam.isOfType(coin.SoPerspectiveCamera.getClassTypeId()))
 
 			rs = ex.ray_settings
 			self.rays_check.setChecked(ex.rays_shown)
@@ -469,6 +593,9 @@ class ExplorerWindow(object):
 		root.addChild(renderer.r)
 		viewer.setSceneGraph(root)
 		ex.attach(viewer, window=mw)
+		# The viewer's side and bottom bars (thumbwheels, buttons): their actions are in the
+		# panel's View section, so that every control is on the left.
+		viewer.setDecoration(False)
 
 		self.panel = ExplorerPanel(ex)
 		scroll = QtWidgets.QScrollArea()

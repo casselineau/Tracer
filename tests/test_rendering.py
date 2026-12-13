@@ -350,8 +350,10 @@ class TestExplorerControls(unittest.TestCase):
 		self.assertFalse(ex.viewing)
 		self.assertEqual(ex.fade_switch.whichChild.getValue(), coin.SO_SWITCH_ALL) # selection: fade
 		self.assertTrue(ex.status_line().startswith('SELECT'))
+		ex.click(self.entry(self.plate))
 		self.assertTrue(ex.key('Escape')) # used, so that the viewer does not switch modes
 		self.assertFalse(ex.viewing)
+		self.assertEqual((ex.selection, ex.current), ([], None)) # Esc clears the selection
 		# The fade bands follow the viewport size.
 		ex._layout((1000, 500))
 		pts = N.array([tuple(p) for p in ex._fade_nodes[0].vertex.getValues()])
@@ -665,6 +667,62 @@ class TestExplorerAppearance(unittest.TestCase):
 HAS_PYSIDE2 = importlib.util.find_spec('PySide2') is not None
 
 @unittest.skipUnless(HAS_PYSIDE2, 'PySide2 not installed')
+class TestExplorerFeedback(unittest.TestCase):
+	"""Fade colour, overlay font, colour bar drag outline and pointer shapes."""
+	setUp, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
+
+	def fade_rgba(self):
+		c = int(self.ex._fade_nodes[0].orderedRGBA[0])
+		return tuple(((c >> k) & 255)/255. for k in (24, 16, 8, 0))
+
+	def test_fade_contrasts_with_the_background(self):
+		ex = self.ex
+		ex.set_background((.95, .95, .9))
+		r, g, b, a = self.fade_rgba()
+		self.assertLess(max(r, g, b), .2) # dark on light
+		self.assertGreater(a, .3)
+		ex.set_background((.05, .05, .1))
+		self.assertEqual(self.fade_rgba()[:3], (1., 1., 1.)) # white on dark
+		self.assertGreater(self.fade_rgba()[3], .5)
+
+	def test_font(self):
+		ex = self.ex
+		self.assertEqual(ex.font.name.getValue().getString(), 'DejaVu Sans')
+		self.assertEqual(ex.font.size.getValue(), 14.)
+		ex.set_font_size(20)
+		self.assertEqual(ex.font.size.getValue(), 20.)
+		self.assertEqual(ex.LINE_PX, 26)
+		self.assertAlmostEqual(ex.CHAR_PX, 12.)
+
+	def test_drag_outline_and_cursor(self):
+		ex = self.ex
+		ex.click(self.entry(self.plate)); ex.key('f')
+		rects, cursors = [], []
+		ex.hooks['drag_outline'] = rects.append
+		ex.hooks['cursor'] = cursors.append
+		x0, x1, y0, y1 = ex.BAR
+		on_bar = ((x0 + x1)/2., (y0 + y1)/2.)
+		self.assertFalse(ex.mouse_move((0., 0.)))
+		ex.mouse_move(on_bar)
+		self.assertEqual(cursors, ['move'])
+		self.assertTrue(ex.mouse_press(on_bar))
+		self.assertEqual(cursors[-1], 'grab')
+		before = tuple(ex.bar_translation.translation.getValue())
+		ex.mouse_move((on_bar[0] - .3, on_bar[1] + .1))
+		# While dragging, only the outline moves; the bar moves on release.
+		self.assertEqual(tuple(ex.bar_translation.translation.getValue()), before)
+		N.testing.assert_allclose(N.array(rects[-1]) - N.array(rects[0]), (-.3, .1, -.3, .1), atol=1e-9)
+		self.assertTrue(ex.mouse_release((on_bar[0] - .3, on_bar[1] + .1)))
+		self.assertIsNone(rects[-1])
+		N.testing.assert_allclose(tuple(ex.bar_translation.translation.getValue())[:2], (-.3, .1), atol=1e-6)
+		self.assertEqual(cursors[-1], 'move')
+		ex.mouse_move((0., 0.))
+		self.assertIsNone(cursors[-1]) # off the bar: the viewer's cursor back
+		# Over the vmax label: a text cursor.
+		(ax, ay), (ox, oy) = ex._label_pos[2], ex.bar_offset
+		ex.mouse_move((ax + ox - .01, ay + oy + .005))
+		self.assertEqual(cursors[-1], 'text')
+
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
 	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
@@ -673,14 +731,76 @@ class TestQtPanel(unittest.TestCase):
 	def setUpClass(cls):
 		import os
 		from PySide2 import QtWidgets
+		import tempfile
+		from PySide2 import QtCore
 		if QtWidgets.QApplication.instance() is None:
 			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 			cls.app = QtWidgets.QApplication([])
+		# Folded panel sections are kept in QSettings: not in the user's settings here.
+		cls.settings_dir = tempfile.TemporaryDirectory()
+		QtCore.QSettings.setPath(QtCore.QSettings.NativeFormat, QtCore.QSettings.UserScope, cls.settings_dir.name)
+
+	@classmethod
+	def tearDownClass(cls):
+		cls.settings_dir.cleanup()
 
 	def setUp(self):
 		self.setUp_scene()
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel
 		self.panel = ExplorerPanel(self.ex)
+
+	def test_sections_fold_and_remember(self):
+		from tracer.CoIn_rendering.qt_panel import ExplorerPanel, Section
+		p = self.panel
+		titles = [x.header.text() for x in p.sections]
+		self.assertEqual(titles, ['Selection', 'Flux map', 'Selected surfaces', 'Scene', 'Rays', 'Keys (in the 3D view)'])
+		self.assertIsNone(p.view_box) # no viewer
+		rays = p.sections[4]
+		self.assertTrue(rays.is_open())
+		rays.header.click()
+		self.assertFalse(rays.is_open())
+		self.assertTrue(rays.content.isHidden())
+		again = ExplorerPanel(self.ex)
+		self.assertFalse(again.sections[4].is_open()) # remembered
+		self.assertFalse(again.sections[5].is_open()) # keys: folded by default
+		again.sections[4].set_open(True)
+
+	def test_view_section(self):
+		# With a (stub) viewer: mode button, perspective and standard views.
+		from tracer.CoIn_rendering.qt_panel import ExplorerPanel, look
+		calls = []
+		class Viewer(object):
+			viewing = True
+			def __init__(self): self.cam = coin.SoPerspectiveCamera()
+			def isViewing(self): return self.viewing
+			def setViewing(self, v): self.viewing = v
+			def getCamera(self): return self.cam
+			def viewAll(self): calls.append('all')
+			def toggleCameraType(self):
+				self.cam = coin.SoOrthographicCamera() if self.cam.isOfType(coin.SoPerspectiveCamera.getClassTypeId()) \
+					else coin.SoPerspectiveCamera()
+			def resetToHomePosition(self): calls.append('home')
+			def saveHomePosition(self): pass
+			def setSeekMode(self, on): calls.append('seek')
+		ex = self.ex
+		ex.viewer = Viewer()
+		p = ExplorerPanel(ex)
+		self.assertIsNotNone(p.view_box)
+		self.assertFalse(p.mode_button.isChecked())
+		p.mode_button.click()
+		self.assertFalse(ex.viewing)
+		ex.toggle_viewing()
+		self.assertFalse(p.mode_button.isChecked()) # follows Tab
+		self.assertTrue(p.persp_check.isChecked())
+		p.persp_check.setChecked(False)
+		self.assertTrue(ex.viewer.cam.isOfType(coin.SoOrthographicCamera.getClassTypeId()))
+		# Looking along +y from -y, z up: the camera's -z is +y and its +y is +z.
+		look(ex.viewer, (0., 1., 0.), (0., 0., 1.))
+		rot = ex.viewer.cam.orientation.getValue()
+		N.testing.assert_allclose(rot.multVec(coin.SbVec3f(0., 0., -1.)).getValue(), (0., 1., 0.), atol=1e-6)
+		N.testing.assert_allclose(rot.multVec(coin.SbVec3f(0., 1., 0.)).getValue(), (0., 0., 1.), atol=1e-6)
+		self.assertEqual(calls[-1], 'all')
+		ex.viewer = None
 
 	def test_follows_explorer(self):
 		p, ex = self.panel, self.ex
