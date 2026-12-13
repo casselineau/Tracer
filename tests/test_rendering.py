@@ -1113,6 +1113,61 @@ class TestQtPanel(unittest.TestCase):
 		ex.set_explode(surfaces=0.)
 		self.assertEqual(p.explode_sliders['surfaces'].value(), 0) # follows the Explorer
 
+	def test_node_spacing(self):
+		from tracer.geometry_manager import Nodes
+		p, ex = self.panel, self.ex
+		plate = lambda: next(x for x in ex.registry if x.surface is self.plate) # entries are rebuilt
+		e = plate()
+		total = e.meshes[0].flux.sum()*.25 # 4 x 4 cells of 0.5 x 0.5
+		ex.click(e)
+		self.assertTrue(p.law_rows[0][0].isVisibleTo(p))
+		# Cosine along x, from the panel (directions not linked).
+		p.res_link.setChecked(False)
+		p.law_boxes[0].setCurrentIndex(p.law_boxes[0].findData('cosine'))
+		e = plate()
+		self.assertEqual(ex.nodes_of(e), (Nodes(4, 'cosine'), Nodes(4)))
+		self.assertEqual(ex.resolution_text(ex.resolution_of(e)), '4 cosine x 4')
+		x = N.reshape(N.array(e.meshes[0].sep.getChild(0).point.getValues()), (5, 5, 3))[:, 0, 0]
+		N.testing.assert_allclose(x, -1. + 2.*(1. - N.cos(N.pi*N.linspace(0., 1., 5)))/2., atol=1e-6)
+		areas = e.surface.get_geometry_manager().cell_areas(ex.nodes_of(e))
+		N.testing.assert_allclose((e.meshes[0].flux*areas).sum(), total, rtol=1e-9) # the same energy
+		# Counts keep the spacing: spin boxes, x2, the Scene tab.
+		p.res_spins[0].setValue(6)
+		p._apply_resolution()
+		self.assertEqual(ex.nodes_of(plate()), (Nodes(6, 'cosine'), Nodes(4)))
+		p._refine(0, 2.)
+		self.assertEqual(ex.nodes_of(plate()), (Nodes(12, 'cosine'), Nodes(4)))
+		from tracer.CoIn_rendering.qt_panel import SceneTree
+		st = SceneTree(ex)
+		self.assertEqual(st.items[id(self.plate)].text(4), 'cosine x uniform')
+		st.items[id(self.plate)].setText(2, '3')
+		self.assertEqual(ex.nodes_of(plate()), (Nodes(12, 'cosine'), Nodes(3)))
+		# Finer at the end along y, then custom nodes along y.
+		ex.click(plate())
+		p.law_ratios[1].setValue(9.)
+		p.law_boxes[1].setCurrentIndex(p.law_boxes[1].findData('end'))
+		self.assertEqual(ex.nodes_of(plate())[1], Nodes(3, 'end', 9.))
+		p.law_boxes[1].setCurrentIndex(p.law_boxes[1].findData('custom'))
+		self.assertTrue(p.law_rows[1][1].isVisibleTo(p))
+		p.law_fractions[1].setText('0, 0.5, 0.9, 1')
+		p._apply_law(1)
+		self.assertEqual(ex.nodes_of(plate())[1], Nodes(law='custom', fractions=[0., .5, .9, 1.]))
+		p.law_fractions[1].setText('0, 0.5, 0.4, 1')
+		p._apply_law(1)
+		self.assertIn('nodes:', ex.message)
+		# Uniform again: a plain pair.
+		for k in (0, 1):
+			p.law_boxes[k].setCurrentIndex(p.law_boxes[k].findData('uniform'))
+		self.assertEqual(ex.resolution_of(plate()), (12, 3))
+		# Linked: both directions; the context menu's numbers keep the spacing too.
+		p.res_link.setChecked(True)
+		p.law_boxes[0].setCurrentIndex(p.law_boxes[0].findData('cosine'))
+		self.assertEqual(ex.nodes_of(plate()), (Nodes(12, 'cosine'), Nodes(3, 'cosine')))
+		dict(ex.menu_items(plate()))
+		ex.set_counts([plate()], 5)
+		self.assertEqual(ex.nodes_of(plate()), (Nodes(5, 'cosine'), Nodes(5, 'cosine')))
+		self.assertEqual(ex.resolution_of(plate()), (Nodes(5, 'cosine'), Nodes(5, 'cosine')))
+
 	def test_scene_tree(self):
 		from tracer.CoIn_rendering.qt_panel import SceneTree
 		ex = self.ex

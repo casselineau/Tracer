@@ -136,9 +136,9 @@ class RectPlateGM(FiniteFlatGM):
 
 	def _bins(self, resolution):
 		"""Bin edges along x and y of mesh() and get_fluxmap() (default 40 x 40)."""
-		nx, ny = resolution_pair(resolution)
+		nx, ny = self.axis_nodes(resolution)
 		hx, hy = self._half_dims[0,0], self._half_dims[1,0]
-		return N.linspace(-hx, hx, nx+1), N.linspace(-hy, hy, ny+1)
+		return nx.edges(-hx, hx), ny.edges(-hy, hy)
 
 class ExtrudedRectPlateGM(RectPlateGM):
 
@@ -418,9 +418,9 @@ class RoundPlateGM(FiniteFlatGM):
 
 	def _polar_bins(self, resolution):
 		"""Radius and angle bin edges of mesh() and get_fluxmap() (default 40 x 40)."""
-		n_r, n_a = resolution_pair(resolution)
+		n_r, n_a = self.axis_nodes(resolution)
 		r0 = self._Ri if self._Ri is not None else 0.
-		return N.linspace(r0, self._Re, n_r+1), N.linspace(0., 2.*N.pi, n_a+1)
+		return n_r.edges(r0, self._Re), n_a.edges(0., 2.*N.pi)
 
 
 class StraightCutRoundPlateGM(RoundPlateGM):
@@ -444,12 +444,12 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 		towards the round end; columns divide each strip's chord, t in [-1, 1] times the
 		half chord sqrt(Re**2 - x**2). Works for any cut position, and without a cut.
 		"""
-		n_x, n_t = resolution_pair(resolution, default=30, minimum=2)
+		n_x, n_t = self.axis_nodes(resolution)
 		x_max = self._Re if self.x_cut is None else min(self.x_cut, self._Re)
-		u = (1. - N.cos(N.linspace(0., N.pi, n_x+1)))/2.
-		xs = -self._Re + (x_max + self._Re)*u
-		ts = N.linspace(-1., 1., n_t+1)
-		return xs, ts
+		return n_x.edges(-self._Re, x_max), n_t.edges(-1., 1.)
+
+	# Strips finer towards the round end by default.
+	node_defaults = dict(default=30, minimum=2, laws=('cosine', 'uniform'))
 
 	def _half_chord(self, x):
 		return N.sqrt(N.clip(self._Re**2 - x**2, 0., None))

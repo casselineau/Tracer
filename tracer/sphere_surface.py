@@ -93,8 +93,10 @@ class SphericalGM(QuadricGM):
 		Polar (theta, from +z) and azimuth (phi) bin edges of the mesh and fluxmap: a number r
 		gives r x 2r bins (default 40), a pair (n_theta, n_phi) is used as it is.
 		"""
-		n_t, n_p = resolution_pair(resolution, factors=(1, 2))
-		return N.linspace(0., N.pi, n_t+1), N.linspace(0., 2.*N.pi, n_p+1)
+		n_t, n_p = self.axis_nodes(resolution)
+		return n_t.edges(0., N.pi), n_p.edges(0., 2.*N.pi)
+
+	node_defaults = dict(factors=(1, 2))
 
 class HemisphereGM(SphericalGM):
 	"""

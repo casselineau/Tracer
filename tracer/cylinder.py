@@ -111,9 +111,8 @@ class FiniteCylinder(InfiniteCylinder):
 
 	def _bins(self, resolution):
 		"""Height and angle bin edges of mesh() and get_fluxmap() (default 40 x 40)."""
-		n_h, n_a = resolution_pair(resolution)
-		return N.linspace(-self._half_h, self._half_h, n_h+1), \
-			N.linspace(self._ang_range[0], self._ang_range[1], n_a+1)
+		n_h, n_a = self.axis_nodes(resolution)
+		return n_h.edges(-self._half_h, self._half_h), n_a.edges(self._ang_range[0], self._ang_range[1])
 		
 class RectCutCylinder(FiniteCylinder):
 

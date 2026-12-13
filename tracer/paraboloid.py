@@ -110,8 +110,8 @@ class ParabolicDishGM(Paraboloid):
 		Radius and angle bin edges of mesh() and get_fluxmap(): a number of bins along both
 		(default 40) or a pair (radial bins, angular bins).
 		"""
-		n_r, n_a = resolution_pair(resolution)
-		return N.linspace(0., self._R, n_r+1), N.linspace(0., 2.*N.pi, n_a+1)
+		n_r, n_a = self.axis_nodes(resolution)
+		return n_r.edges(0., self._R), n_a.edges(0., 2.*N.pi)
 		
 class HexagonalParabolicDishGM(Paraboloid):
 	"""

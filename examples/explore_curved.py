@@ -17,7 +17,9 @@ In the viewer (Tab: select mode), pick a surface and show its flux map; the pane
 Resolution rows change the bins along each direction of the geometry (dish: radius x angle,
 cylinder: height x angle, dome: theta x phi, lip: radius x angle, floor: x x y; triangles: one
 number, 2 = one value per triangle), also from the right-click menu (finer / coarser in a
-direction). Groups 1-5: cavity, dish, bunny, floor, bunny + floor.
+direction), and the spacing of the nodes along each direction (uniform, cosine, finer at
+the start or the end, or custom positions). Groups 1-5: cavity, dish, bunny, floor,
+bunny + floor.
 
 	--screenshot FILE   save a picture instead of opening the viewer
 	--rays N            number of rays per beam (default 60000, about 20 s)

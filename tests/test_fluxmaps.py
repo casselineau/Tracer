@@ -8,7 +8,7 @@ import numpy as N
 
 from tracer.cylinder import FiniteCylinder, RectCutCylinder
 from tracer.flat_surface import RectPlateGM, RoundPlateGM, StraightCutRoundPlateGM
-from tracer.geometry_manager import resolution_pair
+from tracer.geometry_manager import Nodes, resolution_nodes, resolution_pair
 from tracer.paraboloid import ParabolicDishGM
 from tracer.sphere_surface import CutSphereGM, HemisphereGM, SphericalGM
 from tracer.boundary_shape import BoundarySphere
@@ -134,6 +134,62 @@ class TestResolutionPairs(unittest.TestCase):
 				a = [N.shape(m) for m in gm.get_scene_graph((4, 9))]
 				b = [N.shape(m) for m in gm.get_scene_graph(9)]
 				self.assertEqual(a, b)
+
+class TestNodes(unittest.TestCase):
+	"""Node distributions along each direction of a mesh (Nodes)."""
+	def test_laws(self):
+		N.testing.assert_allclose(Nodes(4).fractions(), [0., .25, .5, .75, 1.])
+		c = Nodes(4, 'cosine').fractions()
+		N.testing.assert_allclose(c, (1. - N.cos(N.pi*N.linspace(0., 1., 5)))/2.)
+		s = Nodes(5, 'start', ratio=8.).fractions()
+		d = N.diff(s)
+		N.testing.assert_allclose(d[-1]/d[0], 8.)
+		self.assertTrue((N.diff(d) > 0.).all()) # finer at the start
+		e = Nodes(5, 'end', ratio=8.).fractions()
+		N.testing.assert_allclose(e, (1. - s)[::-1])
+		f = Nodes(law='custom', fractions=[0., .1, .5, 1.])
+		self.assertEqual(int(f), 3)
+		N.testing.assert_allclose(f.edges(2., 4.), [2., 2.2, 3., 4.])
+		N.testing.assert_allclose(f.with_count(6).fractions(), [0., .05, .1, .3, .5, .75, 1.])
+		self.assertEqual(Nodes(5, 'cosine').with_count(7), Nodes(7, 'cosine'))
+		for bad in (dict(law='spiral'), dict(law='custom'), dict(law='custom', fractions=[0., .6, .5, 1.]),
+				dict(law='custom', fractions=[.1, 1.]), dict(n=4, law='start', ratio=0.)):
+			with self.assertRaises(ValueError):
+				Nodes(**bad)
+
+	def test_resolution_nodes(self):
+		a, b = resolution_nodes((Nodes(6, 'cosine'), 9))
+		self.assertEqual((a, b), (Nodes(6, 'cosine'), Nodes(9)))
+		a, b = resolution_nodes(Nodes(5, 'end', 3.), factors=(1, 2)) # one Nodes for both directions
+		self.assertEqual((a, b), (Nodes(5, 'end', 3.), Nodes(10, 'end', 3.)))
+		self.assertEqual(resolution_pair((Nodes(6, 'cosine'), 9)), (6, 9))
+		self.assertEqual(StraightCutRoundPlateGM(1.).axis_nodes(None), (Nodes(30, 'cosine'), Nodes(30)))
+		self.assertEqual(RectPlateGM(1., 1.).normal_resolution(Nodes(3, 'cosine')), Nodes(3, 'cosine'))
+		self.assertEqual(HemisphereGM(1.).normal_resolution((Nodes(3, 'cosine'), 7)), 7)
+
+	def test_meshes_and_fluxmaps_follow_the_nodes(self):
+		res = (Nodes(6, 'start', ratio=5.), Nodes(law='custom', fractions=[0., .05, .2, .6, 1.]))
+		for gm in TestResolutionPairs().geometries():
+			with self.subTest(gm=type(gm).__name__):
+				x = gm.get_scene_graph(res)[0]
+				self.assertEqual(x.shape, (7, 5))
+				p = surface_points(gm, 3000)
+				e = N.random.RandomState(6).rand(p.shape[1])
+				flux = gm.get_fluxmap(e, p, res)
+				self.assertEqual(flux.shape, (24,))
+				# The exact cell areas: flux times area gives back the energy.
+				N.testing.assert_allclose((flux*gm.cell_areas(res)).sum(), e.sum(), rtol=1e-9)
+				# The areas add up to those of the uniform cells.
+				N.testing.assert_allclose(gm.cell_areas(res).sum(), gm.cell_areas((6, 4)).sum(), rtol=1e-9)
+
+	def test_plate_edges(self):
+		g = RectPlateGM(2., 1.)
+		xs, ys = g._bins((Nodes(4, 'cosine'), Nodes(law='custom', fractions=[0., .25, 1.])))
+		N.testing.assert_allclose(xs, -1. + 2.*(1. - N.cos(N.pi*N.linspace(0., 1., 5)))/2.)
+		N.testing.assert_allclose(ys, [-.5, -.25, .5])
+		x, y, z = g.mesh((Nodes(4, 'cosine'), Nodes(law='custom', fractions=[0., .25, 1.])))
+		N.testing.assert_allclose(x[:, 0], xs)
+		N.testing.assert_allclose(y[0], ys)
 
 if __name__ == '__main__':
 	unittest.main()

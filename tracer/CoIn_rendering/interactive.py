@@ -513,11 +513,94 @@ class Explorer(object):
 
 	@staticmethod
 	def resolution_text(r):
+		from tracer.geometry_manager import Nodes
+		def one(v):
+			if isinstance(v, Nodes):
+				return '%i' % int(v) if v.law == 'uniform' else '%i %s' % (int(v), v.text())
+			return '%g' % v
 		if r is None:
 			return 'default'
-		if N.ndim(r):
-			return '%i x %i' % tuple(r)
-		return '%g' % r
+		if not isinstance(r, Nodes) and N.ndim(r):
+			return '%s x %s' % tuple(one(v) for v in r)
+		return one(r)
+
+	def nodes_of(self, entry):
+		"""The Nodes along the two directions entry is drawn with, or None for geometries without resolution_axes."""
+		gm = entry.surface.get_geometry_manager()
+		if not getattr(gm, 'resolution_axes', None):
+			return None
+		return gm.axis_nodes(gm.normal_resolution(self.resolution_of(entry)))
+
+	@staticmethod
+	def _compact(gm, nodes, number=None):
+		"""The simplest resolution giving nodes on gm: number, a pair of ints, or the Nodes pair."""
+		if number is not None and gm.axis_nodes(number) == tuple(nodes):
+			return number
+		ints = tuple(int(v) for v in nodes)
+		if gm.axis_nodes(ints) == tuple(nodes):
+			return ints
+		return tuple(nodes)
+
+	def set_counts(self, entries, counts, quiet=False):
+		"""
+		Change the numbers of bins of entries, keeping how their nodes are spaced: counts a
+		number (both directions, as a single resolution: a sphere then has n x 2n bins) or a
+		pair (n1, n2), None in it to keep that direction. Geometries without resolution_axes
+		take the number (the larger of the pair).
+		"""
+		groups = {}
+		for e in entries:
+			gm = e.surface.get_geometry_manager()
+			cur = self.nodes_of(e)
+			if cur is None:
+				n = counts if N.ndim(counts) == 0 else max(int(c) for c in counts if c is not None) \
+					if any(c is not None for c in counts) else None
+				if n is None:
+					continue
+				r = int(n)
+			elif N.ndim(counts) == 0:
+				want = gm.axis_nodes(int(counts))
+				r = self._compact(gm, tuple(c.with_count(int(w)) for c, w in zip(cur, want)), int(counts))
+			else:
+				r = self._compact(gm, tuple(c if n is None else c.with_count(int(n)) for c, n in zip(cur, counts)))
+			groups.setdefault(r, []).append(e)
+		changed = []
+		for r, es in groups.items():
+			changed += self.set_resolution(es, r, quiet=True)
+		if not quiet:
+			self.message = 'resolution: %s' % ', '.join(sorted(set(self.resolution_text(self.resolution_of(e))
+				for e in changed))) if changed else 'resolution unchanged'
+			self.update()
+		return changed
+
+	def set_nodes(self, entries, axis, law, ratio=4., fractions=None):
+		"""
+		Space the nodes of entries along direction axis (0, 1, or None for both) by law
+		('uniform', 'cosine', 'start', 'end', or 'custom' with fractions: see Nodes), keeping
+		their numbers of bins (custom: the fractions give the number). Geometries without
+		resolution_axes are left as they are.
+		"""
+		from tracer.geometry_manager import Nodes
+		groups = {}
+		skipped = 0
+		for e in entries:
+			cur = self.nodes_of(e)
+			if cur is None:
+				skipped += 1
+				continue
+			new = list(cur)
+			for k in ((0, 1) if axis is None else (axis,)):
+				new[k] = Nodes(law='custom', fractions=fractions) if law == 'custom' else Nodes(int(cur[k]), law, ratio)
+			r = self._compact(e.surface.get_geometry_manager(), tuple(new))
+			groups.setdefault(r, []).append(e)
+		changed = []
+		for r, es in groups.items():
+			changed += self.set_resolution(es, r, quiet=True)
+		n = len(changed)
+		self.message = 'nodes %s: %i surface%s%s' % (law if law != 'custom' else 'custom',
+			n, 's' if n != 1 else '', '; %i without directions left as they are' % skipped if skipped else '')
+		self.update()
+		return changed
 
 	@staticmethod
 	def axes_of(entries):
@@ -534,17 +617,17 @@ class Explorer(object):
 		groups = {}
 		for e in entries:
 			gm = e.surface.get_geometry_manager()
-			shape = e.meshes[0].shape if e.meshes and getattr(e.meshes[0], 'shape', None) else None
-			if getattr(gm, 'resolution_axes', None) and shape is not None and len(e.meshes) == 1:
-				n = [shape[0] - 1, shape[1] - 1]
+			cur = self.nodes_of(e)
+			if cur is not None:
+				new = list(cur)
 				for k in ((0, 1) if axis is None else (axis,)):
-					n[k] = max(int(round(n[k]*factor)), 1)
-				r = tuple(n)
+					new[k] = cur[k].with_count(max(int(round(int(cur[k])*factor)), 1))
+				r = self._compact(gm, tuple(new))
 			else:
 				cur = self.resolution_of(e)
 				if cur is None:
 					cur = 40
-				cur = max(cur) if N.ndim(cur) else cur
+				cur = max(int(v) for v in cur) if N.ndim(cur) else int(cur)
 				r = max(int(round(cur*factor)), 2)
 			groups.setdefault(r, []).append(e)
 		changed = []
@@ -562,11 +645,13 @@ class Explorer(object):
 		Keeps the selection, group and limits (limits follow the data range if they were not
 		set by hand). Returns the new entries.
 		"""
-		if resolution is not None and N.ndim(resolution):
-			resolution = tuple(int(v) for v in resolution)
+		from tracer.geometry_manager import Nodes
+		if resolution is not None and not isinstance(resolution, Nodes) and N.ndim(resolution):
+			resolution = tuple(v if isinstance(v, Nodes) else int(v) for v in resolution)
 		if resolution is not None:
 			# Rough count of the cells asked for (a sphere has twice as many for a number).
-			cells = len(list(entries))*(resolution[0]*resolution[1] if N.ndim(resolution) else 2*resolution**2)
+			pair = not isinstance(resolution, Nodes) and N.ndim(resolution)
+			cells = len(list(entries))*(int(resolution[0])*int(resolution[1]) if pair else 2*int(resolution)**2)
 			if cells > self.MAX_CELLS:
 				self.message = 'resolution %s refused: about %.3g mesh cells for %i surfaces (limit %.3g); ' \
 					'select fewer surfaces or a lower resolution' % (self.resolution_text(resolution), cells,
@@ -1368,7 +1453,7 @@ class Explorer(object):
 		res = set(self.resolution_of(e) for e in targets)
 		cur = res.pop() if len(res) == 1 else 'mixed'
 		what = 'surface' if len(targets) == 1 else '%i surfaces' % len(targets)
-		sub = [('%i%s' % (r, '   <' if r == cur else ''), lambda r=r, t=targets: self.set_resolution(t, r))
+		sub = [('%i%s' % (r, '   <' if r == cur else ''), lambda r=r, t=targets: self.set_counts(t, r))
 			for r in self.RESOLUTIONS]
 		sub.append(('default%s' % ('   <' if cur is None else ''), lambda t=targets: self.set_resolution(t, None)))
 		axes = self.axes_of(targets)

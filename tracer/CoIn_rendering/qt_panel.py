@@ -302,6 +302,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.res_cells.setWordWrap(True)
 		bl.addWidget(_row('Resolution', self.res_cells, stretch_last=True))
 		self.res_spins, self.res_labels, self.res_rows = [], [], []
+		self.law_boxes, self.law_ratios, self.law_fractions, self.law_rows = [], [], [], []
 		for k in (0, 1):
 			spin = QtWidgets.QSpinBox()
 			spin.setRange(0, 2000)
@@ -319,6 +320,33 @@ class ExplorerPanel(QtWidgets.QWidget):
 			self.res_spins.append(spin)
 			self.res_labels.append(label)
 			self.res_rows.append(row)
+			# How the nodes are spaced along this direction (applied at once).
+			law = QtWidgets.QComboBox()
+			for text, key in (('uniform', 'uniform'), ('cosine (finer at both ends)', 'cosine'),
+					('finer at start', 'start'), ('finer at end', 'end'), ('custom...', 'custom')):
+				law.addItem(text, key)
+			law.setToolTip('Spacing of the mesh nodes along this direction')
+			ratio = QtWidgets.QDoubleSpinBox()
+			ratio.setRange(1.01, 1000.)
+			ratio.setDecimals(2)
+			ratio.setValue(4.)
+			ratio.setPrefix('\u00d7')
+			ratio.setToolTip('Largest bin over the smallest')
+			fr = QtWidgets.QLineEdit()
+			fr.setPlaceholderText('0, 0.1, 0.3, 0.6, 1')
+			fr.setToolTip('Node positions from 0 to 1 along the direction, increasing (Enter applies); '
+				'their number minus one is the number of bins')
+			law.currentIndexChanged.connect(lambda i, k=k: self._law_changed(k))
+			ratio.editingFinished.connect(lambda k=k: self._apply_law(k))
+			fr.returnPressed.connect(lambda k=k: self._apply_law(k))
+			srow = _row('  spacing', law, ratio, stretch_last=True)
+			bl.addWidget(srow)
+			frow = _row('  nodes', fr, stretch_last=True)
+			bl.addWidget(frow)
+			self.law_boxes.append(law)
+			self.law_ratios.append(ratio)
+			self.law_fractions.append(fr)
+			self.law_rows.append((srow, frow))
 		self.res_spins[0].valueChanged.connect(self._res_linked_value)
 		self.res_link = QtWidgets.QCheckBox('Linked')
 		self.res_link.setToolTip('One number for both directions (a sphere then has n x 2n bins)')
@@ -506,9 +534,43 @@ class ExplorerPanel(QtWidgets.QWidget):
 		if self._res_axes() is not None and not self.res_link.isChecked():
 			r2 = self.res_spins[1].value()
 			if r and r2:
-				ex.set_resolution(targets, (r, r2))
+				ex.set_counts(targets, (r, r2))
 				return
-		ex.set_resolution(targets, None if r == 0 else r)
+		if r == 0:
+			ex.set_resolution(targets, None)
+		else:
+			ex.set_counts(targets, r)
+
+	def _law_changed(self, k):
+		if self._syncing:
+			return
+		law = self.law_boxes[k].currentData()
+		self.law_ratios[k].setVisible(law in ('start', 'end'))
+		self.law_rows[k][1].setVisible(law == 'custom')
+		if law == 'custom':
+			self.law_fractions[k].setFocus()
+			return # applied with Enter in the nodes field
+		self._apply_law(k)
+
+	def _apply_law(self, k):
+		if self._syncing:
+			return
+		ex = self.ex
+		law = self.law_boxes[k].currentData()
+		fractions = None
+		if law == 'custom':
+			from tracer.CoIn_rendering.spectral import parse_numbers
+			from tracer.geometry_manager import Nodes
+			try:
+				fractions = parse_numbers(self.law_fractions[k].text())
+				Nodes(law='custom', fractions=fractions)
+			except ValueError as e:
+				ex.message = 'nodes: %s' % e
+				ex.update()
+				return
+		targets = ex.selection or list(ex.registry)
+		axis = None if self.res_link.isChecked() else k
+		ex.set_nodes(targets, axis, law, ratio=self.law_ratios[k].value(), fractions=fractions)
 
 	def _sync_resolution(self):
 		"""Direction names, bins drawn and the resolution of the last selected surface."""
@@ -525,7 +587,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 			for label, name in zip(self.res_labels, axes):
 				label.setText(name)
 			self.res_cells.setText('%s cells (%s x %s)' % (cells, axes[0], axes[1]))
-			linked = not N.ndim(r)
+			from tracer.geometry_manager import Nodes
+			linked = r is None or isinstance(r, Nodes) or not N.ndim(r)
 			self.res_link.setChecked(linked)
 			self.res_spins[1].setEnabled(not linked)
 			if linked:
@@ -534,11 +597,26 @@ class ExplorerPanel(QtWidgets.QWidget):
 			else:
 				self.res_spins[0].setValue(int(r[0]))
 				self.res_spins[1].setValue(int(r[1]))
+			nodes = ex.nodes_of(e)
+			for k in (0, 1):
+				nd = nodes[k] if nodes is not None else None
+				law = nd.law if nd is not None else 'uniform'
+				self.law_boxes[k].setCurrentIndex(self.law_boxes[k].findData(law))
+				if nd is not None and law in ('start', 'end'):
+					self.law_ratios[k].setValue(nd.ratio)
+				if nd is not None and law == 'custom':
+					self.law_fractions[k].setText(', '.join('%g' % v for v in nd.fractions()))
+				self.law_ratios[k].setVisible(law in ('start', 'end'))
+				self.law_rows[k][0].setVisible(True)
+				self.law_rows[k][1].setVisible(law == 'custom')
 		else:
 			self.res_labels[0].setText('number')
 			self.res_cells.setText('%s cells' % cells if cells else '')
 			self.res_link.setChecked(True)
-			self.res_spins[0].setValue(0 if r is None else int(max(r) if N.ndim(r) else r))
+			self.res_spins[0].setValue(0 if r is None else int(max(int(v) for v in r) if N.ndim(r) else r))
+			for srow, frow in self.law_rows:
+				srow.setVisible(False)
+				frow.setVisible(False)
 		tip = 'Mesh and fluxmap resolution passed to the geometry managers (default: their own)'
 		if len(set(ex.axes_of([x]) for x in ex.selection)) > 1:
 			tip += '; the selected surfaces have different directions: one number for all'
@@ -626,7 +704,7 @@ class SceneTree(QtWidgets.QWidget):
 	along the geometry's two directions (Directions column), or its one number in Bins 1 for
 	geometries without directions; on a container row, for all its surfaces; empty: default.
 	"""
-	COLUMNS = ['Name', 'Bins 1', 'Bins 2', 'Directions', 'Geometry', 'Optics']
+	COLUMNS = ['Name', 'Bins 1', 'Bins 2', 'Directions', 'Nodes', 'Geometry', 'Optics']
 	ROLE = QtCore.Qt.UserRole
 
 	def __init__(self, explorer, parent=None):
@@ -684,7 +762,7 @@ class SceneTree(QtWidgets.QWidget):
 				key = id(c)
 				if key not in self.containers:
 					kind = 'object' if isinstance(c, _AssembledObject()) else 'assembly'
-					item = QtWidgets.QTreeWidgetItem([ex._container_label(kind, c, k)[len(kind) + 1:], '', '', '',
+					item = QtWidgets.QTreeWidgetItem([ex._container_label(kind, c, k)[len(kind) + 1:], '', '', '', '',
 						kind, ''])
 					item.setData(0, self.ROLE, ('container', key))
 					item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
@@ -698,7 +776,7 @@ class SceneTree(QtWidgets.QWidget):
 			s = e.surface
 			name = getattr(s, 'name', None) or 'surface %s' % e.index
 			o = s.get_optics_manager()
-			item = QtWidgets.QTreeWidgetItem([name, '', '', '', type(s.get_geometry_manager()).__name__,
+			item = QtWidgets.QTreeWidgetItem([name, '', '', '', '', type(s.get_geometry_manager()).__name__,
 				type(o).__name__ if not isinstance(o, type) else o.__name__])
 			item.setData(0, self.ROLE, ('surface', id(s)))
 			item.setFlags(item.flags() | QtCore.Qt.ItemIsEditable)
@@ -724,14 +802,15 @@ class SceneTree(QtWidgets.QWidget):
 		return {id(e.surface): e for e in self.ex.registry}
 
 	def _values(self, e):
-		"""Bins 1, Bins 2 and Directions texts of a surface entry."""
+		"""Bins 1, Bins 2, Directions and Nodes texts of a surface entry."""
 		ex = self.ex
 		axes = ex.axes_of([e])
 		if axes and e.meshes and e.meshes[0].shape:
 			n1, n2 = e.meshes[0].shape[0] - 1, e.meshes[0].shape[1] - 1
-			return str(n1), str(n2), '%s x %s' % axes
+			nodes = ex.nodes_of(e)
+			return str(n1), str(n2), '%s x %s' % axes, '%s x %s' % tuple(v.text() for v in nodes)
 		r = ex.resolution_of(e)
-		return ('' if r is None else str(max(r) if N.ndim(r) else r)), '', 'one number'
+		return ('' if r is None else str(max(int(v) for v in r) if N.ndim(r) else int(r))), '', 'one number', ''
 
 	def _refresh_values(self):
 		ids = tuple(id(e) for e in self.ex.registry)
@@ -749,13 +828,13 @@ class SceneTree(QtWidgets.QWidget):
 					continue
 				v = self._values(e)
 				values[key] = v
-				for col, text in zip((1, 2, 3), v):
+				for col, text in zip((1, 2, 3, 4), v):
 					item.setText(col, text)
 			for ckey, item in self.containers.items():
 				vs = [values[k] for k in self.below.get(id(item), []) if k in values]
-				for col in (1, 2, 3):
+				for col in (1, 2, 3, 4):
 					texts = set(v[col - 1] for v in vs)
-					item.setText(col, texts.pop() if len(texts) == 1 else ('mixed' if col == 3 else ''))
+					item.setText(col, texts.pop() if len(texts) == 1 else ('mixed' if col in (3, 4) else ''))
 		finally:
 			self.tree.blockSignals(False)
 			self._syncing = False
@@ -828,9 +907,7 @@ class SceneTree(QtWidgets.QWidget):
 			if value is None:
 				r = None
 			elif ex.axes_of([e]) and e.meshes and e.meshes[0].shape:
-				n = [e.meshes[0].shape[0] - 1, e.meshes[0].shape[1] - 1]
-				n[axis] = value
-				r = tuple(n)
+				r = (value, None) if axis == 0 else (None, value) # the node spacing is kept
 			elif axis == 0:
 				r = value
 			else:
@@ -838,7 +915,10 @@ class SceneTree(QtWidgets.QWidget):
 			targets.setdefault(r, []).append(e)
 		n = 0
 		for r, es in targets.items():
-			n += len(ex.set_resolution(es, r, quiet=True))
+			if r is None:
+				n += len(ex.set_resolution(es, None, quiet=True))
+			else:
+				n += len(ex.set_counts(es, r, quiet=True))
 		self._registry_ids = None
 		ex.message = 'bins changed on %i surface%s' % (n, 's' if n != 1 else '') if n else ex.message
 		ex.update()
@@ -846,7 +926,7 @@ class SceneTree(QtWidgets.QWidget):
 	def _filter(self, text):
 		text = text.strip().lower()
 		def visit(item, parent_match=False):
-			match = parent_match or not text or any(text in item.text(c).lower() for c in (0, 4, 5))
+			match = parent_match or not text or any(text in item.text(c).lower() for c in (0, 5, 6))
 			child_shown = False
 			for i in range(item.childCount()):
 				child_shown = visit(item.child(i), match) or child_shown
