@@ -1060,6 +1060,117 @@ class TestSpectral(unittest.TestCase):
 		self.assertIsNone(ex.ensure_bands())
 		self.assertIsNone(ex.selection_spectrum())
 
+class TestPolychromatic(unittest.TestCase):
+	"""Exact spectra of cells from polychromatic rays (a piecewise-linear spectrum per ray)."""
+	def setUp(self):
+		N.random.seed(5)
+		self.wl = N.linspace(300e-9, 2500e-9, 23)
+		# Green paint: absorbs little at 550 nm, much elsewhere; no angular variation.
+		paint = oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver(
+			N.r_[0., N.pi/2.].repeat(3), N.tile(N.r_[.9, .1, .9], 2), N.tile(N.r_[300e-9, 550e-9, 2500e-9], 2))
+		self.plate = Surface(RectPlateGM(2., 2.), paint, name='plate')
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[self.plate])]))
+		n = 3000
+		v = N.vstack((N.random.uniform(-1., 1., n), N.random.uniform(-1., 1., n), N.ones(n)))
+		shape = N.exp(-((self.wl - 700e-9)/400e-9)**2)
+		spectra = N.outer(shape, N.random.uniform(.5, 1.5, n))/n # W/m, absolute
+		b = RayBundle(v, N.tile(N.c_[[0., 0., -1.]], n), energy=N.trapezoid(spectra, self.wl, axis=0),
+			ref_index=N.ones(n), wavelengths=N.tile(self.wl[:, None], (1, n)))
+		b._create_property('spectra', spectra)
+		engine.ray_tracer(b, reps=1, min_energy=1e-15)
+		self.r = Renderer(engine, axes=False)
+		self.ex = self.r.explorer(resolution=4)
+		self.e = self.ex.registry[0]
+		hits = self.plate.get_optics_manager().get_all_hits()
+		self.energy, (self.wls, self.absorbed), self.xyz = hits[0], hits[1], hits[2]
+
+	def test_exact_node_spectra(self):
+		ex = self.ex
+		self.assertEqual(ex.spectral_kind([self.e]), 'polychromatic')
+		ex.click(self.e)
+		sp = ex.selection_spectrum()
+		self.assertTrue(sp['native'])
+		N.testing.assert_allclose(sp['grid'], self.wl)
+		# The whole plate (4 m2): the sum of the absorbed spectra of its hits, over its area.
+		N.testing.assert_allclose(sp['average']*4., self.absorbed.sum(axis=1), rtol=1e-10)
+		N.testing.assert_allclose(sp['total'], self.energy.sum(), rtol=1e-10)
+		# Most absorbed away from 550 nm (green paint).
+		k550, k400 = N.argmin(abs(self.wl - 550e-9)), N.argmin(abs(self.wl - 400e-9))
+		shape = N.exp(-((self.wl - 700e-9)/400e-9)**2)
+		ratio = sp['average']/shape
+		self.assertLess(ratio[k550], ratio[k400]/3.)
+		# One cell: its hits only, over its area.
+		cell = 6 # row 1 (x in [-0.5, 0]), column 2 (y in [0, 0.5])
+		ex.click_cell(self.e, self.e.meshes[0], cell)
+		sp = ex.selection_spectrum()
+		x, y = self.xyz[0], self.xyz[1]
+		inside = (x >= -.5) & (x < 0.) & (y >= 0.) & (y < .5)
+		N.testing.assert_allclose(sp['average'], self.absorbed[:, inside].sum(axis=1)/.25, rtol=1e-10)
+
+	def test_exact_band_integrals(self):
+		from tracer.CoIn_rendering import spectral
+		ex = self.ex
+		ex.click(self.e)
+		# Edges inside the node segments: exact integrals of the piecewise-linear spectra.
+		B = spectral.Bands.parse('333, 777, 1234.5, 2400', 'bands', 'nm')
+		ex.set_bands(B)
+		ex.set_spectral_quantity('band')
+		sp = ex.selection_spectrum()
+		self.assertFalse(sp['native'])
+		total = self.absorbed.sum(axis=1)
+		fine = N.unique(N.r_[self.wl, B.lo, B.hi])
+		tf = N.interp(fine, self.wl, total)
+		for k in range(len(B)):
+			sel = (fine >= B.lo[k]) & (fine <= B.hi[k])
+			N.testing.assert_allclose(sp['power'][k], N.trapezoid(tf[sel], fine[sel]), rtol=1e-10)
+
+	def test_different_grids(self):
+		from tracer.CoIn_rendering import spectral
+		wls = N.array([[1., 2., 3.], [1., 2.5, 4.]]).T*1e-6
+		hits = dict(kind='polychromatic', energy=N.array([1., 3.]), wavelengths=wls,
+			spectra=N.array([[1., 1., 1.], [0., 2., 0.]]).T, scale=1.)
+		x, sides = spectral.node_grid(hits)
+		# The first spectrum ends at 3 um, inside the other's range: a jump there.
+		N.testing.assert_allclose(x, N.r_[1., 2., 2.5, 3., 3., 4.]*1e-6)
+		N.testing.assert_array_equal(sides, [0, 0, 0, -1, 1, 0])
+		D = spectral.node_density(hits, (x, sides))
+		N.testing.assert_allclose(spectral.integrate(x, D.T), [1., 3.], rtol=1e-12) # energy kept
+		N.testing.assert_allclose(D[:, 0], N.r_[1., 1., 1., 1., 0., 0.]/2e-6, rtol=1e-12)
+		N.testing.assert_allclose(D[:, 1], N.r_[0., 4./3., 2., 4./3., 4./3., 0.]*3./3e-6, rtol=1e-12)
+		# Two surfaces on different grids: the union keeps both exact.
+		U, S = spectral.union_nodes([(N.r_[1., 2.], N.r_[0, 0]), (N.r_[1.5, 3.], N.r_[0, 0])])
+		N.testing.assert_allclose(U, [1., 1.5, 1.5, 2., 2., 3.])
+		V = spectral.evaluate(N.r_[1., 2.], N.r_[0, 0], N.r_[[2., 4.]], U, S)
+		N.testing.assert_allclose(V[0], [2., 3., 3., 4., 0., 0.])
+
+	def test_panel_and_csv(self):
+		import os, tempfile
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestPolychromatic.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering import spectral
+		from tracer.CoIn_rendering.qt_panel import SpectrumPanel
+		ex = self.ex
+		p = SpectrumPanel(ex)
+		ex.click(self.e)
+		p.refresh(force=True)
+		self.assertIn('Exact polychromatic spectra', p.info.text())
+		self.assertIn('23 wavelength nodes', p.info.text())
+		line = p.figure.axes[0].lines[-1]
+		N.testing.assert_allclose(line.get_xdata(), self.wl*1e9)
+		with tempfile.TemporaryDirectory() as d:
+			path = os.path.join(d, 's.csv')
+			spectral.write_csv(path, ex.selection_spectrum(), 'density', 'nm')
+			lines = open(path).read().splitlines()
+		self.assertEqual(lines[2], 'wavelength_nm,average,plate')
+		self.assertEqual(len(lines), 3 + 23)
+		row = [float(v) for v in lines[3].split(',')]
+		N.testing.assert_allclose(row[1], ex.selection_spectrum()['average'][0]*1e-9, rtol=1e-8)
+		p.q_band.setChecked(True)
+		p.refresh()
+		self.assertIn('Exact integrals of the piecewise-linear spectra', p.info.text())
+
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
 	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry

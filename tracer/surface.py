@@ -169,7 +169,8 @@ class Surface(HasFrame):
 		if self._fixed_color or not hasattr(o, 'get_all_hits') or not hasattr(g, 'get_fluxmap'):
 			return None
 		hits = o.get_all_hits()
-		xyz = next((h for h in hits[1:] if N.ndim(h) == 2 and N.shape(h)[0] == 3), None) # positions, 3 x n
+		# Positions: the first 3 x n array (not the (wavelengths, spectra) pair of polychromatic optics).
+		xyz = next((h for h in hits[1:] if not isinstance(h, tuple) and N.ndim(h) == 2 and N.shape(h)[0] == 3), None)
 		if xyz is None or not len(hits[0]):
 			return None
 		if hasattr(g, 'normal_resolution'):

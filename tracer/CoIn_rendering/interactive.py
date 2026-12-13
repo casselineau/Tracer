@@ -699,6 +699,7 @@ class Explorer(object):
 			self._apply_transparency(new)
 			self._forget_cells(old)
 			self._spec_cells.pop(id(old), None)
+			self._spec_cells.pop(('nodes', id(old)), None)
 			if self.band is not None:
 				self._set_band_flux(new)
 			self._colored.discard(id(old))
@@ -1243,13 +1244,58 @@ class Explorer(object):
 			return cells, 'cells'
 		return [(e, m, N.arange(len(m.cells))) for e in self.selection for m in e.meshes], 'surfaces'
 
-	def selection_spectrum(self):
+	def entry_node_spectra(self, entry):
 		"""
-		Spectrum of the selected cells (or of the selected surfaces' cells), or None: dict of
-		bands, average (area-weighted flux per band, W/m2), curves [(label, flux per band)]
-		one per surface, cells, surfaces, area (m2), power (W per band), skipped (surfaces
-		without spectral data), what ('cells' or 'surfaces').
+		(grid in metres, [(flux (drawn faces, nodes) in W/m2/m, face areas)] per mesh): the exact
+		piecewise-linear spectra of entry's cells, for polychromatic results; else None.
 		"""
+		from tracer.CoIn_rendering import spectral
+		hits = self.spectral_hits(entry)
+		if hits is None or hits['kind'] != 'polychromatic':
+			return None
+		got = self._spec_cells.get(('nodes', id(entry)))
+		if got is not None and got[0] is entry:
+			return got[2]
+		res = self.resolution_of(entry)
+		got = spectral.cell_node_spectra(entry.surface, res, hits)
+		if got is None:
+			return None
+		grid, cs = got
+		exact = spectral.cell_areas(entry.surface, res)
+		out = []
+		for m in entry.meshes:
+			if m.mesh_index >= len(cs) or len(cs[m.mesh_index]) <= (m.cells.max() if len(m.cells) else -1):
+				out.append(None)
+				continue
+			areas = exact[m.mesh_index][m.cells] if exact is not None and m.mesh_index < len(exact) \
+				and len(exact[m.mesh_index]) == len(cs[m.mesh_index]) else m.face_areas
+			out.append((cs[m.mesh_index][m.cells], areas))
+		self._spec_cells[('nodes', id(entry))] = (entry, None, (grid, out))
+		return grid, out
+
+	def spectral_kind(self, entries=None):
+		"""'spectral', 'polychromatic', 'mixed' or None: the kind of spectral results of entries (default: the spectrum's targets)."""
+		if entries is None:
+			entries = [e for e, m, f in self.spectrum_targets()[0]]
+		kinds = set(h['kind'] for h in (self.spectral_hits(e) for e in entries) if h is not None)
+		return kinds.pop() if len(kinds) == 1 else ('mixed' if kinds else None)
+
+	def selection_spectrum(self, native=None):
+		"""
+		Spectrum of the selected cells (or of the selected surfaces' cells), or None.
+		native (default: polychromatic results shown as W/m2/nm): exact piecewise-linear
+		spectra at the rays' wavelength nodes; else per band (one wavelength per ray: a
+		histogram of the ray wavelengths; polychromatic: exact band integrals).
+		A dict of: native, kind, grid (metres, native) or bands, average (area-weighted: W/m2
+		per metre of wavelength at the nodes, or W/m2 per band), curves [(label, values)] one
+		per surface, cells, surfaces, area (m2), power (W per band, bands only), total (W),
+		skipped (surfaces without spectral data), what ('cells' or 'surfaces').
+		"""
+		kind = self.spectral_kind()
+		if native is None:
+			native = kind == 'polychromatic' and self.spectral_quantity == 'density'
+		if native:
+			return self._node_spectrum(kind)
 		from tracer.CoIn_rendering import spectral
 		bands = self.ensure_bands()
 		if bands is None:
@@ -1271,16 +1317,59 @@ class Explorer(object):
 			by_entry[id(e)][1].append(flux[faces])
 			by_entry[id(e)][2].append(areas[faces])
 		if not order:
-			return dict(bands=bands, average=None, curves=[], cells=0, surfaces=0, area=0., power=None,
-				skipped=len(skipped), what=what)
+			return dict(native=False, kind=kind, bands=bands, average=None, curves=[], cells=0, surfaces=0, area=0.,
+				power=None, total=0., skipped=len(skipped), what=what)
 		F = N.vstack([f for i in order for f in by_entry[i][1]])
 		A = N.concatenate([a for i in order for a in by_entry[i][2]])
 		curves = []
 		for i in order:
 			e, fl, ar = by_entry[i]
 			curves.append((self._surface_name(e), spectral.average(N.vstack(fl), N.concatenate(ar))))
-		return dict(bands=bands, average=spectral.average(F, A), curves=curves, cells=len(A), surfaces=len(order),
-			area=float(A.sum()), power=N.dot(A, F), skipped=len(skipped), what=what)
+		power = N.dot(A, F)
+		return dict(native=False, kind=kind, bands=bands, average=spectral.average(F, A), curves=curves, cells=len(A),
+			surfaces=len(order), area=float(A.sum()), power=power, total=float(power.sum()), skipped=len(skipped),
+			what=what)
+
+	def _node_spectrum(self, kind):
+		"""selection_spectrum() at the wavelength nodes of polychromatic results (exact)."""
+		from tracer.CoIn_rendering import spectral
+		targets, what = self.spectrum_targets()
+		per = {}
+		order = []
+		skipped = set()
+		for e, m, faces in targets:
+			got = self.entry_node_spectra(e)
+			k = e.meshes.index(m)
+			if got is None or got[1][k] is None:
+				skipped.add(id(e))
+				continue
+			grid, data = got
+			flux, areas = data[k]
+			if id(e) not in per:
+				per[id(e)] = (e, grid, [], [])
+				order.append(id(e))
+			per[id(e)][2].append(flux[faces])
+			per[id(e)][3].append(areas[faces])
+		if not order:
+			return dict(native=True, kind=kind, grid=None, average=None, curves=[], cells=0, surfaces=0, area=0.,
+				power=None, total=0., skipped=len(skipped), what=what)
+		# One grid: the union of the surfaces' nodes (piecewise-linear sums stay exact there).
+		grid, sides = spectral.union_nodes([per[i][1] for i in order])
+		Fs, As, curves = [], [], []
+		for i in order:
+			e, (g, gs), fl, ar = per[i]
+			F = N.vstack(fl)
+			if not (len(g) == len(grid) and N.array_equal(g, grid) and N.array_equal(gs, sides)):
+				F = spectral.evaluate(g, gs, F, grid, sides)
+			A = N.concatenate(ar)
+			Fs.append(F)
+			As.append(A)
+			curves.append((self._surface_name(e), spectral.average(F, A)))
+		F, A = N.vstack(Fs), N.concatenate(As)
+		avg = spectral.average(F, A)
+		total = float(spectral.integrate(grid, avg)*A.sum())
+		return dict(native=True, kind=kind, grid=grid, sides=sides, average=avg, curves=curves, cells=len(A), surfaces=len(order),
+			area=float(A.sum()), power=None, total=total, skipped=len(skipped), what=what)
 
 	@staticmethod
 	def _surface_name(e):

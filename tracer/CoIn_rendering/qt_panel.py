@@ -1152,6 +1152,27 @@ class SpectrumPanel(QtWidgets.QWidget):
 		elif s['average'] is None:
 			self.info.setText('Select surfaces, or cells (Ctrl+click), with spectral results.'
 				+ (' %i selected surface(s) without them.' % s['skipped'] if s['skipped'] else ''))
+		elif s['native']:
+			# Polychromatic: exact, piecewise linear between the wavelength nodes of the spectra.
+			scale = sp.WL_UNITS[unit]
+			x = s['grid']/scale
+			many = self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES
+			if many:
+				for name, c in s['curves']:
+					ax.plot(x, c*scale, '-', linewidth=1., label=name)
+			ax.plot(x, s['average']*scale, '-', color='black', linewidth=2.2, label='average',
+				marker='.' if len(x) <= 200 else None, markersize=4)
+			ax.set_xlabel('Wavelength (%s)' % sp.UNIT_TEXT[unit])
+			ax.set_ylabel(sp.quantity_label('density', unit))
+			ax.grid(True, alpha=.3)
+			if many:
+				ax.legend(fontsize='small')
+			self.info.setText('%s: %i cell%s on %i surface%s, area %.4g m\u00b2, absorbed %.4g W. Exact polychromatic '
+				'spectra: piecewise linear between their %i wavelength nodes (dots), no binning; the bands serve the '
+				'W/m\u00b2 per band values and the band fluxmaps.'
+				% ('Selected cells' if s['what'] == 'cells' else 'Selected surfaces', s['cells'],
+				's' if s['cells'] != 1 else '', s['surfaces'], 's' if s['surfaces'] != 1 else '', s['area'], s['total'],
+				len(x)) + (' (%i selected surface(s) without spectral results)' % s['skipped'] if s['skipped'] else ''))
 		else:
 			b = s['bands']
 			scale = sp.WL_UNITS[unit]
@@ -1172,11 +1193,14 @@ class SpectrumPanel(QtWidgets.QWidget):
 			ax.grid(True, alpha=.3)
 			if self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES:
 				ax.legend(fontsize='small')
-			total = float(N.sum(s['power']))
-			self.info.setText('%s: %i cell%s on %i surface%s, area %.4g m\u00b2, absorbed %.4g W in the bands'
+			how = {'spectral': ' Histogram of the ray wavelengths (one per ray) in the bands.',
+				'polychromatic': ' Exact integrals of the piecewise-linear spectra over the bands.',
+				'mixed': ' Bands: histograms of the ray wavelengths and exact integrals of the polychromatic '
+				'spectra.'}.get(s['kind'], '')
+			self.info.setText('%s: %i cell%s on %i surface%s, area %.4g m\u00b2, absorbed %.4g W in the bands.%s'
 				% ('Selected cells' if s['what'] == 'cells' else 'Selected surfaces', s['cells'],
-				's' if s['cells'] != 1 else '', s['surfaces'], 's' if s['surfaces'] != 1 else '', s['area'], total)
-				+ (' (%i selected surface(s) without spectral results)' % s['skipped'] if s['skipped'] else ''))
+				's' if s['cells'] != 1 else '', s['surfaces'], 's' if s['surfaces'] != 1 else '', s['area'], s['total'],
+				how) + (' (%i selected surface(s) without spectral results)' % s['skipped'] if s['skipped'] else ''))
 		self.canvas.draw_idle()
 
 	def export_csv(self):

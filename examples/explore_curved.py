@@ -29,6 +29,11 @@ bunny + floor.
 	                    ray) on spectral optics: a dish mirror absorbing the UV, a green specular
 	                    coating on the bunny; the panel's Spectrum tab plots the spectra of the
 	                    selected surfaces or cells (Ctrl+click, Ctrl+drag in select mode)
+	--polychromatic     every ray carries the sun's spectrum (5778 K blackbody, 45 nodes
+	                    from 300 to 2500 nm, piecewise linear) on polychromatic optics: a grey
+	                    dish mirror, a selective absorber in the cavity, green paint on the
+	                    bunny, white paint on the floor; the Spectrum tab shows the exact
+	                    spectra of cells, piecewise linear between the nodes
 """
 import argparse
 import logging
@@ -57,23 +62,42 @@ NM = 1e-9
 MIRROR = (N.r_[300., 350., 400., 450., 600., 1000., 2500.]*NM, N.r_[.65, .35, .12, .06, .04, .03, .02])
 GREEN = (N.r_[300., 450., 500., 550., 600., 650., 2500.]*NM, N.r_[.9, .85, .35, .1, .4, .85, .9])
 
-def lambertian(absorptance, spectral):
+# Polychromatic absorptances (--polychromatic): wavelengths (m), absorptance at them.
+SELECTIVE = (N.r_[300., 1000., 1500., 2000., 2500.]*NM, N.r_[.95, .93, .5, .15, .08])
+GREEN_PAINT = (N.r_[300., 450., 500., 550., 600., 650., 2500.]*NM, N.r_[.9, .85, .4, .15, .45, .85, .9])
+WHITE_PAINT = (N.r_[300., 400., 450., 1500., 2000., 2500.]*NM, N.r_[.9, .3, .12, .12, .5, .8])
+GREY = (N.r_[300., 2500.]*NM, N.r_[.5, .5])
+
+def paint(table):
+	"""Lambertian polychromatic receiver absorbing table = (wavelengths, absorptances), at any incidence."""
+	wl, a = table
+	return oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver(
+		N.repeat([0., N.pi/2.], len(wl)), N.tile(a, 2), N.tile(wl, 2))
+
+def lambertian(absorptance, spectral, table=None):
+	if spectral == 'polychromatic':
+		return paint(table if table is not None else (GREY[0], N.r_[absorptance, absorptance]))
 	return oc.LambertianSpectralReceiver(absorptance) if spectral else oc.LambertianReceiver(absorptance)
 
 def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3, spectral=False):
 	"""Parabolic dish at the origin (axis +z) and a cavity receiver with its aperture at the focus."""
 	R = diameter/2.
 	depth = R**2/(4.*focal_length)
-	mirror = oc.Reflective_spectralSpectralReceiver(MIRROR[1], MIRROR[0]) if spectral else oc.ReflectiveReceiver(.05)
+	if spectral == 'polychromatic':
+		mirror = oc.ReflectivePolychromaticReceiver(.05)
+	elif spectral:
+		mirror = oc.Reflective_spectralSpectralReceiver(MIRROR[1], MIRROR[0])
+	else:
+		mirror = oc.ReflectiveReceiver(.05)
 	dish = AssembledObject(surfs=[Surface(ParabolicDishGM(diameter, focal_length), mirror,
 		name='dish')], bounds=[BoundaryBox([[-R, -R, -.01], [R, R, depth + .01]])], name='dish')
 	f = focal_length
-	wall = Surface(FiniteCylinder(cavity_d, cavity_h), lambertian(.85, spectral),
+	wall = Surface(FiniteCylinder(cavity_d, cavity_h), lambertian(.85, spectral, SELECTIVE),
 		location=N.r_[0., 0., f + cavity_h/2.], name='wall')
 	top = f + cavity_h
 	# The bounding volume is placed with the surface's frame: the plane z = 0 of the sphere
 	# keeps its upper half.
-	dome = Surface(CutSphereGM(cavity_d/2., BoundaryPlane()), lambertian(.85, spectral),
+	dome = Surface(CutSphereGM(cavity_d/2., BoundaryPlane()), lambertian(.85, spectral, SELECTIVE),
 		location=N.r_[0., 0., top], name='dome')
 	lip = Surface(RoundPlateGM(cavity_d, cavity_d/2.), lambertian(.5, spectral), location=N.r_[0., 0., f],
 		rotation=rotx(N.pi)[:3, :3], name='lip')
@@ -87,11 +111,16 @@ def bunny_on_floor(x0=3.5, scale=4., level=4, spectral=False):
 	v = v*scale
 	v[:, 1] -= v[:, 1].min() # base on y = 0; y up, turned to z up below
 	v[:, [0, 2]] -= v[:, [0, 2]].mean(axis=0)
-	coat = oc.Reflective_spectralSpectralReceiver(GREEN[1], GREEN[0]) if spectral else oc.LambertianReceiver(.7)
+	if spectral == 'polychromatic':
+		coat = paint(GREEN_PAINT)
+	elif spectral:
+		coat = oc.Reflective_spectralSpectralReceiver(GREEN[1], GREEN[0])
+	else:
+		coat = oc.LambertianReceiver(.7)
 	bunny = TriangulatedSurface(v, f, coat, transform=N.dot(translate(x0, 0., 0.), rotx(N.pi/2)),
 		copy_optics=True, name='bunny')
 	bunny.add_boundary(BoundaryBox([v.min(axis=0) - .01, v.max(axis=0) + .01])) # in the bunny's frame
-	floor = AssembledObject(surfs=[Surface(RectPlateGM(1.6, 1.6), lambertian(.9, spectral), name='floor')],
+	floor = AssembledObject(surfs=[Surface(RectPlateGM(1.6, 1.6), lambertian(.9, spectral, WHITE_PAINT), name='floor')],
 		bounds=[BoundaryBox([[-.8, -.8, -.01], [.8, .8, .01]])], transform=translate(x0, 0., 0.), name='floor')
 	return bunny, floor
 
@@ -114,9 +143,19 @@ def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000., spectral=False):
 	dirs = N.tile(d[:, None], (1, n))
 	energy = N.full(n, flux*side**2*abs(d[2])/n)
 	v = N.hstack((sun.get_vertices(), pos))
+	energy = N.r_[sun.get_energy(), energy]
+	if spectral == 'polychromatic':
+		# Every ray carries the sun's spectrum, scaled to its energy (W per metre of wavelength).
+		from ray_trace_utils.electromagnetics import Planck
+		wl = N.linspace(300*NM, 2500*NM, 45)
+		shape = Planck(wl, 5778.)
+		shape /= N.trapezoid(shape, wl)
+		b = RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=energy, ref_index=N.ones(v.shape[1]),
+			wavelengths=N.tile(wl[:, None], (1, v.shape[1])))
+		b._create_property('spectra', N.outer(shape, energy))
+		return b
 	kw = dict(wavelengths=blackbody_wavelengths(v.shape[1])) if spectral else {}
-	return RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=N.r_[sun.get_energy(), energy],
-		ref_index=N.ones(v.shape[1]), **kw)
+	return RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=energy, ref_index=N.ones(v.shape[1]), **kw)
 
 def main():
 	p = argparse.ArgumentParser(description=__doc__.split('\n')[1])
@@ -125,20 +164,24 @@ def main():
 	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
 	p.add_argument('--no-accel', dest='accel', action='store_false',
 		help='trace without the Kd-tree (its cells cannot be shown then)')
-	p.add_argument('--spectral', action='store_true', help='polychromatic sun on spectral optics (Spectrum tab)')
+	g = p.add_mutually_exclusive_group()
+	g.add_argument('--spectral', dest='spectra', action='store_const', const=True,
+		help='one wavelength per ray, from the sun spectrum, on spectral optics (Spectrum tab)')
+	g.add_argument('--polychromatic', dest='spectra', action='store_const', const='polychromatic',
+		help='a spectrum per ray on polychromatic optics (Spectrum tab, exact spectra)')
 	args = p.parse_args()
 	logging.disable(logging.WARNING)
 	N.random.seed(1)
 
-	dish, cavity = dish_and_cavity(spectral=args.spectral)
-	bunny, floor = bunny_on_floor(level=args.level, spectral=args.spectral)
+	dish, cavity = dish_and_cavity(spectral=args.spectra)
+	bunny, floor = bunny_on_floor(level=args.level, spectral=args.spectra)
 	scene = Assembly(objects=[dish, cavity, bunny, floor])
 	engine = TracerEngine(scene)
 	print('tracing %i rays per beam ...' % args.rays)
 	t = time.time()
 	# The Kd-tree over the objects' boundary boxes (cells shown from the panel's Scene
 	# section); --no-accel to trace without it.
-	engine.ray_tracer(beams(args.rays, spectral=args.spectral), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
+	engine.ray_tracer(beams(args.rays, spectral=args.spectra), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
 	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
 
 	groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor], 'bunny + floor': [bunny, floor]}

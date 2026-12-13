@@ -7,6 +7,12 @@ spectrum on every fluxmap cell: the power absorbed in each wavelength band, binn
 as get_fluxmap() bins the total, divided by the cell area (W/m2 per band). A group of cells
 has the area-weighted average spectrum: sum(flux*area)/sum(area) in each band.
 
+Polychromatic spectra are piecewise linear between their wavelength nodes, and binning on
+cells is linear: the spectrum of a cell (sum over its hits of energy * s(wl) / integral(s),
+over its area) is piecewise linear on the rays' nodes, and is computed there exactly
+(cell_node_spectra()), with no wavelength bins; band integrals of it are exact too. With one
+wavelength per ray, the only estimate is a histogram over wavelength bands.
+
 Wavelengths are in metres in Tracer (see ray_trace_utils.electromagnetics.Planck); data in
 nm or um are recognised by their magnitude (data_scale()).
 """
@@ -157,22 +163,26 @@ def _cumulative(wls, spectra):
 	inc = (spectra[1:] + spectra[:-1])/2.*N.diff(wls, axis=0)
 	return N.vstack((N.zeros((1, wls.shape[1])), N.cumsum(inc, axis=0)))
 
-def _at(wls, cum, e):
-	"""cum interpolated at wavelength e for each ray (column), constant outside its grid."""
-	grid = wls[:, 0]
-	if N.allclose(wls, grid[:, None]): # one grid for all rays: interpolated at once
-		return _interp_rows(grid, cum, e)
-	return N.array([N.interp(e, wls[:, j], cum[:, j]) for j in range(wls.shape[1])])
+def _at(wls, spectra, cum, e):
+	"""
+	Integral of each ray's piecewise-linear spectrum from its first wavelength to e (exact:
+	the last part, inside a segment, is a trapezoid to the interpolated value at e).
+	"""
+	if N.allclose(wls, wls[:, :1]): # one grid for all rays: at once
+		return _partial(wls[:, 0], spectra, cum, e)
+	return N.array([_partial(wls[:, j], spectra[:, j:j+1], cum[:, j:j+1], e)[0] for j in range(wls.shape[1])])
 
-def _interp_rows(grid, values, e):
-	"""Linear interpolation at e of the columns of values (k, n), sampled on grid (k)."""
+def _partial(grid, spectra, cum, e):
 	if e <= grid[0]:
-		return values[0].copy()
+		return N.zeros(spectra.shape[1])
 	if e >= grid[-1]:
-		return values[-1].copy()
-	i = int(N.searchsorted(grid, e))
-	t = (e - grid[i-1])/(grid[i] - grid[i-1])
-	return values[i-1] + t*(values[i] - values[i-1])
+		return cum[-1].copy()
+	i = int(N.searchsorted(grid, e, side='right'))
+	g0 = grid[i-1]
+	t = (e - g0)/(grid[i] - g0)
+	s0 = spectra[i-1]
+	se = s0 + t*(spectra[i] - s0)
+	return cum[i-1] + (e - g0)*(s0 + se)/2.
 
 def band_power(hits, bands):
 	"""
@@ -189,12 +199,26 @@ def band_power(hits, bands):
 	cum = _cumulative(wls, spectra)
 	total = cum[-1]
 	frac = N.divide(e, total, out=N.zeros_like(e), where=total != 0.)
-	return N.array([(_at(wls, cum, b) - _at(wls, cum, a))*frac for a, b in zip(lo, hi)])
+	return N.array([(_at(wls, spectra, cum, b) - _at(wls, spectra, cum, a))*frac for a, b in zip(lo, hi)])
 
 def wavelength_range(hits):
 	"""Smallest and largest wavelength of the hits, in metres."""
 	w = hits['wavelengths']
 	return float(N.amin(w))*hits['scale'], float(N.amax(w))*hits['scale']
+
+def _binned(surface, hits, W, resolution):
+	"""Each row of weights W (k, n) binned on the surface's fluxmap cells: a list (one per mesh) of (cells, k)."""
+	g = surface.get_geometry_manager()
+	if hasattr(g, 'normal_resolution'):
+		resolution = g.normal_resolution(resolution)
+	local = surface.global_to_local(hits['positions'])[:3]
+	rows = []
+	for w in W:
+		f = g.get_fluxmap(w, local, resolution)
+		if not hasattr(f[0], '__len__'):
+			f = [f]
+		rows.append([N.ravel(x) for x in f])
+	return [N.stack([rows[b][m] for b in range(len(W))], axis=-1) for m in range(len(rows[0]))]
 
 def cell_spectra(surface, bands, resolution, hits=None):
 	"""
@@ -203,20 +227,118 @@ def cell_spectra(surface, bands, resolution, hits=None):
 	data or a fluxmap.
 	"""
 	hits = spectral_hits(surface) if hits is None else hits
-	g = surface.get_geometry_manager()
-	if hits is None or not hasattr(g, 'get_fluxmap'):
+	if hits is None or not hasattr(surface.get_geometry_manager(), 'get_fluxmap'):
 		return None
-	if hasattr(g, 'normal_resolution'):
-		resolution = g.normal_resolution(resolution)
-	local = surface.global_to_local(hits['positions'])[:3]
-	P = band_power(hits, bands)
-	per_band = []
-	for b in range(len(bands)):
-		f = g.get_fluxmap(P[b], local, resolution)
-		if not hasattr(f[0], '__len__'):
-			f = [f]
-		per_band.append([N.ravel(x) for x in f])
-	return [N.stack([per_band[b][m] for b in range(len(bands))], axis=-1) for m in range(len(per_band[0]))]
+	return _binned(surface, hits, band_power(hits, bands), resolution)
+
+# Grids of piecewise-linear functions that may jump: wavelengths x (increasing, a jump
+# repeated: once for the value just below it, side -1, once for just above, side +1) and
+# their sides (0 where the function is continuous). A spectrum is 0 outside its nodes, so
+# sums of spectra on different grids jump where one of them starts or ends.
+
+def union_nodes(grids):
+	"""
+	(x, sides) holding every node of grids, a list of (x, sides), with a jump wherever one
+	of them starts, ends or jumps inside the others' range: functions on the grids keep
+	their exact values there (see evaluate()).
+	"""
+	x0, s0 = grids[0]
+	if all(len(x) == len(x0) and N.array_equal(x, x0) and N.array_equal(s, s0) for x, s in grids):
+		return N.asarray(x0, dtype=float), N.asarray(s0, dtype=int)
+	allx = N.unique(N.concatenate([x for x, s in grids]))
+	lo, hi = allx[0], allx[-1]
+	breaks = set()
+	for x, s in grids:
+		breaks.update((float(x[0]), float(x[-1])))
+		breaks.update(float(v) for v in N.asarray(x)[N.asarray(s) != 0])
+	breaks.discard(float(lo))
+	breaks.discard(float(hi))
+	U, S = [], []
+	for u in allx:
+		if float(u) in breaks:
+			U += [u, u]
+			S += [-1, 1]
+		else:
+			U.append(u)
+			S.append(0)
+	return N.array(U), N.array(S, dtype=int)
+
+def evaluate(x, sides, values, U, U_sides):
+	"""
+	Rows of values (..., len(x)), piecewise linear on the grid (x, sides) and 0 outside it,
+	at the points U on the sides U_sides (the limit from below for -1, from above for +1).
+	"""
+	x = N.asarray(x, dtype=float)
+	V = N.atleast_2d(values)
+	out = N.zeros((V.shape[0], len(U)))
+	for j, (u, su) in enumerate(zip(U, U_sides)):
+		a = int(N.searchsorted(x, u, side='left'))
+		b = int(N.searchsorted(x, u, side='right'))
+		if a < b: # on nodes of x: below or above if repeated, else the node (0 just outside the ends)
+			if (a == 0 and su < 0) or (b == len(x) and su > 0):
+				continue
+			out[:, j] = V[:, a] if su < 0 or b - a == 1 else V[:, b - 1]
+		elif 0 < a < len(x):
+			t = (u - x[a-1])/(x[a] - x[a-1])
+			out[:, j] = V[:, a-1] + t*(V[:, a] - V[:, a-1])
+	return out
+
+def node_grid(hits):
+	"""
+	The wavelength nodes (metres) of polychromatic hits, as (x, sides) (see union_nodes()):
+	their common grid, or the union of their grids.
+	"""
+	wls = hits['wavelengths']*hits['scale']
+	if N.allclose(wls, wls[:, :1], rtol=1e-12, atol=0.):
+		return wls[:, 0].copy(), N.zeros(len(wls), dtype=int)
+	grids = {}
+	for j in range(wls.shape[1]):
+		grids.setdefault(wls[:, j].tobytes(), wls[:, j])
+	z = N.zeros(len(wls), dtype=int)
+	return union_nodes([(g, z) for g in grids.values()])
+
+def node_density(hits, grid):
+	"""
+	Spectral power density (W per metre of wavelength) of each polychromatic hit on grid
+	(x, sides) (k, n): energy * s(wl) / integral(s), s piecewise linear between the ray's
+	nodes and 0 outside them.
+	"""
+	scale = hits['scale']
+	wls, spectra, e = hits['wavelengths']*scale, hits['spectra'], hits['energy']
+	total = _cumulative(wls, spectra)[-1]
+	frac = N.divide(e, total, out=N.zeros_like(e), where=total != 0.)
+	U, S = grid
+	if N.allclose(wls, wls[:, :1], rtol=1e-12, atol=0.) and len(U) == len(wls) and N.allclose(U, wls[:, 0]):
+		return spectra*frac[None]
+	z = N.zeros(len(wls), dtype=int)
+	cols = {}
+	out = N.empty((len(U), len(e)))
+	for j in range(len(e)):
+		key = wls[:, j].tobytes()
+		if key not in cols:
+			cols[key] = [j]
+		else:
+			cols[key].append(j)
+	for key, js in cols.items():
+		out[:, js] = evaluate(wls[:, js[0]], z, spectra[:, js].T, U, S).T*frac[js][None]
+	return out
+
+def integrate(x, values):
+	"""Integral of rows of piecewise-linear values over the grid x (repeated nodes add nothing)."""
+	return N.trapezoid(values, x, axis=-1)
+
+def cell_node_spectra(surface, resolution, hits=None):
+	"""
+	Exact spectra of the fluxmap cells of a surface with polychromatic hits: (grid (x in
+	metres, sides; see union_nodes()), a list (one per mesh) of (cells, nodes) arrays in W/m2
+	per metre of wavelength), piecewise linear between the nodes; None without polychromatic
+	data or a fluxmap.
+	"""
+	hits = spectral_hits(surface) if hits is None else hits
+	if hits is None or hits['kind'] != 'polychromatic' or not hasattr(surface.get_geometry_manager(), 'get_fluxmap'):
+		return None
+	grid = node_grid(hits)
+	return grid, _binned(surface, hits, node_density(hits, grid), resolution)
 
 def cell_areas(surface, resolution):
 	"""Exact areas of the fluxmap cells (a list, one array per mesh), or None if the geometry does not give them."""
@@ -255,6 +377,29 @@ def quantity_label(quantity, unit):
 	return 'Spectral flux (W/m²/%s)' % UNIT_TEXT[unit]
 
 def write_csv(path, spectrum, quantity='density', unit='nm'):
+	if spectrum.get('native'):
+		return _write_node_csv(path, spectrum, unit)
+	return _write_band_csv(path, spectrum, quantity, unit)
+
+def _header(f, spectrum):
+	f.write('# Tracer spectrum: %i cells on %i surfaces, area %.6g m2, %.6g W\n'
+		% (spectrum['cells'], spectrum['surfaces'], spectrum['area'], spectrum['total']))
+
+def _write_node_csv(path, spectrum, unit):
+	"""Exact polychromatic spectra: one row per wavelength node, piecewise linear between rows."""
+	s = WL_UNITS[unit]
+	names = ['average'] + [name.replace(',', ' ') for name, c in spectrum['curves']]
+	cols = [spectrum['average']] + [c for name, c in spectrum['curves']]
+	with open(path, 'w') as f:
+		_header(f, spectrum)
+		f.write('# values: %s at the wavelength nodes of the spectra, linear between them (a repeated '
+			'wavelength: the value just below, then just above); average: area-weighted over the cells\n'
+			% quantity_label('density', unit))
+		f.write(','.join(['wavelength_%s' % unit] + names) + '\n')
+		for k, w in enumerate(spectrum['grid']):
+			f.write(','.join('%.9g' % v for v in [w/s] + [c[k]*s for c in cols]) + '\n')
+
+def _write_band_csv(path, spectrum, quantity, unit):
 	"""
 	Write a selection spectrum (Explorer.selection_spectrum()) as CSV: comment lines (#) with
 	what was selected, then one row per band: its edges and centre in unit, the average and
@@ -267,10 +412,10 @@ def write_csv(path, spectrum, quantity='density', unit='nm'):
 		[to_quantity(c, bands, quantity, unit) for name, c in spectrum['curves']]
 	names = ['average'] + [name.replace(',', ' ') for name, c in spectrum['curves']]
 	with open(path, 'w') as f:
-		f.write('# Tracer spectrum: %i %s, %i cells on %i surfaces, area %.6g m2\n'
-			% (len(spectrum['curves']) if spectrum['what'] == 'surfaces' else spectrum['cells'],
-			spectrum['what'], spectrum['cells'], spectrum['surfaces'], spectrum['area']))
-		f.write('# values: %s; average: area-weighted over the cells\n' % q)
+		_header(f, spectrum)
+		f.write('# values: %s%s; average: area-weighted over the cells\n' % (q,
+			', histogram of the ray wavelengths' if spectrum.get('kind') == 'spectral' else
+			', exact integrals of the piecewise-linear spectra'))
 		f.write(','.join(['lo_%s' % unit, 'hi_%s' % unit, 'center_%s' % unit] + names) + '\n')
 		for k in range(len(bands)):
 			row = [bands.lo[k]/s, bands.hi[k]/s, bands.centers[k]/s] + [c[k] for c in cols]
