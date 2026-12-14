@@ -395,7 +395,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 			bl.addWidget(c)
 		b_exp = QtWidgets.QPushButton('Export 3D...')
 		b_exp.setToolTip('Write the scene with its results to a 3D file: ParaView (.vtm, all data), glTF (.glb), '
-			'PLY, OBJ or STL. Faces are the fluxmap cells, coloured as shown, with their flux, area, power and spectra.')
+			'PLY, OBJ or STL. Faces are the fluxmap cells, coloured as shown, with their flux, area, power and spectra. '
+			'Not yet checked with other programs (ParaView, Blender): check the files there before relying on them.')
 		b_exp.clicked.connect(self.export_3d)
 		self.export_only = QtWidgets.QCheckBox('Only the selection')
 		self.export_only.setToolTip('Export only the surfaces selected now')

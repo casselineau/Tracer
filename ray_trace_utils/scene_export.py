@@ -21,6 +21,9 @@ from the interactive explorer, the colours shown on screen.
 	export_scene('scene.vtm', engine, resolution=20) # ParaView, all data
 	export_scene('scene.glb', engine)                 # browsers, Blender, PowerPoint
 	Renderer(engine).explorer_state.export_scene('view.glb') # what the explorer shows
+
+TO CHECK: the exported files have not yet been opened by another program (ParaView,
+Blender, a glTF viewer...); see mesh_io.
 """
 import numpy as N
 

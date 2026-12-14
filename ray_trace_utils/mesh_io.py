@@ -20,6 +20,11 @@ metadata. Writers:
 
 Readers (read_stl(), read_ply(), read_obj(), read_triangles()) return the geometry, e.g. to
 build Tracer surfaces from triangles (see ray_trace_utils.stl_utils).
+
+TO CHECK: the files written here have only been read back by this module's own readers
+(tests/test_mesh_io.py, written to the formats' specifications). They have not yet been
+opened by another program: check each format in ParaView (.vtm, .vtp, .ply, .stl, .obj),
+Blender or a glTF viewer (.glb), MeshLab (.ply) before relying on them.
 """
 import base64
 import json
