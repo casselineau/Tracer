@@ -100,6 +100,19 @@ class RayBundle:
 		if init_val is not None:
 			self.__dict__['set_' + propname](init_val)
 
+	def __getstate__(self):
+		"""
+		Pickled as its properties (names, and the values of those set) only: the get_/set_
+		methods are rebuilt on loading.
+		"""
+		return dict(properties=list(self._check_attr),
+			values=dict((attr, self.__dict__[attr]) for attr in self._check_attr if attr in self.__dict__))
+
+	def __setstate__(self, state):
+		self.__dict__['_check_attr'] = []
+		for attr in state['properties']:
+			self._create_property(attr[1:], state['values'].get(attr))
+
 	def has_property(self, propname):
 		"""
 		Checks whether the looked-after property ``propname`` exists for this
@@ -214,6 +227,10 @@ class RayBundleView(RayBundle):
 		for attr in parent._check_attr:
 			self._view_property(attr)
 
+	def __reduce__(self):
+		"""Pickled as a plain RayBundle of its rays."""
+		return (_bundle_from_state, (self.inherit().__getstate__(),))
+
 	def _view_property(self, attr):
 		parent, rel, copied = self._parent, self._rel, self._copied
 		def getter(selector=None):
@@ -268,6 +285,11 @@ class RayBundleView(RayBundle):
 			if v is None and self._has_values('_' + p):
 				base_vals[p] = self.__dict__['get_' + p](selector)
 		return RayBundle(**base_vals)
+
+def _bundle_from_state(state):
+	b = RayBundle.__new__(RayBundle)
+	b.__setstate__(state)
+	return b
 
 def concatenate_rays(bundles):
 	"""

@@ -22,6 +22,8 @@ the start or the end, or custom positions). Groups 1-5: cavity, dish, bunny, flo
 bunny + floor.
 
 	--screenshot FILE   save a picture instead of opening the viewer
+	--save FILE         save the traced simulation; --load FILE opens it without tracing
+	                    (also: python -m tracer.CoIn_rendering.explore FILE)
 	--export FILE       write the scene with its results to a 3D file (.vtm for ParaView,
 	                    .glb, .ply, .obj, .stl) instead of opening the viewer; the viewer
 	                    exports what it shows from the Scene section (Export 3D...)
@@ -166,6 +168,9 @@ def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000., spectral=False):
 def main():
 	p = argparse.ArgumentParser(description=__doc__.split('\n')[1])
 	p.add_argument('--screenshot')
+	p.add_argument('--save', metavar='FILE', help='save the traced simulation (open it again with --load, or '
+		'python -m tracer.CoIn_rendering.explore FILE)')
+	p.add_argument('--load', metavar='FILE', help='open a simulation saved with --save instead of tracing')
 	p.add_argument('--export', help='3D file of the scene and its results (.vtm, .glb, .ply, .obj, .stl)')
 	p.add_argument('--rays', type=int, default=60000)
 	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
@@ -180,18 +185,30 @@ def main():
 	logging.disable(logging.WARNING)
 	N.random.seed(1)
 
-	dish, cavity = dish_and_cavity(spectral=args.spectra)
-	bunny, floor = bunny_on_floor(level=args.level, spectral=args.spectra)
-	scene = Assembly(objects=[dish, cavity, bunny, floor])
-	engine = TracerEngine(scene)
-	print('tracing %i rays per beam ...' % args.rays)
-	t = time.time()
-	# The Kd-tree over the objects' boundary boxes (cells shown from the panel's Scene
-	# section); --no-accel to trace without it.
-	engine.ray_tracer(beams(args.rays, spectral=args.spectra), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
-	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
-
-	groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor], 'bunny + floor': [bunny, floor]}
+	if args.load:
+		from ray_trace_utils.simulation_data_io import load_simulation
+		t = time.time()
+		sim = load_simulation(args.load)
+		engine, groups = sim.engine, sim.groups
+		print('loaded %s in %.1f s (saved with %s)' % (args.load, time.time() - t, sim.info))
+	else:
+		dish, cavity = dish_and_cavity(spectral=args.spectra)
+		bunny, floor = bunny_on_floor(level=args.level, spectral=args.spectra)
+		scene = Assembly(objects=[dish, cavity, bunny, floor])
+		engine = TracerEngine(scene)
+		print('tracing %i rays per beam ...' % args.rays)
+		t = time.time()
+		# The Kd-tree over the objects' boundary boxes (cells shown from the panel's Scene
+		# section); --no-accel to trace without it.
+		engine.ray_tracer(beams(args.rays, spectral=args.spectra), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
+		print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
+		groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor],
+			'bunny + floor': [bunny, floor]}
+	if args.save:
+		from ray_trace_utils.simulation_data_io import save_simulation
+		save_simulation(args.save, engine, groups=groups, info=dict(example='explore_curved', rays=args.rays,
+			level=args.level, spectra=str(args.spectra)))
+		print('saved to %s' % args.save)
 	if args.export:
 		from ray_trace_utils.scene_export import export_scene
 		bands = None

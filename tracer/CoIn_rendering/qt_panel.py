@@ -1652,6 +1652,12 @@ class ExplorerWindow(object):
 		except (TypeError, ValueError):
 			self.panel_width = self.PANEL_WIDTH
 		splitter.splitterMoved.connect(self._splitter_moved)
+		file_menu = mw.menuBar().addMenu('&File')
+		act = file_menu.addAction('Save simulation...')
+		act.setShortcut('Ctrl+S')
+		act.setToolTip('Save the traced simulation (scene, hits, rays) to open it again without tracing')
+		act.triggered.connect(self.save_simulation)
+		file_menu.addAction('Export 3D...').triggered.connect(self.panel.export_3d)
 		view = mw.menuBar().addMenu('&View')
 		self.panel_action = act = view.addAction('Explorer panel')
 		act.setCheckable(True)
@@ -1675,6 +1681,40 @@ class ExplorerWindow(object):
 		self.set_panel_open(panel)
 
 	PANEL_WIDTH = 400 # first width of the panel (then: the last one dragged, remembered)
+
+	def save_simulation(self, path=None, rays=None):
+		"""
+		Save the simulation shown (ray_trace_utils.simulation_data_io.save_simulation()), with
+		the explorer's groups; asks for the file (and whether to keep the rays) when not given.
+		"""
+		from ray_trace_utils.simulation_data_io import save_simulation, SIMULATION_EXTENSION
+		ex = self.ex
+		if path is None:
+			path, _ = QtWidgets.QFileDialog.getSaveFileName(self.mw, 'Save the simulation', 'simulation' +
+				SIMULATION_EXTENSION, 'Tracer simulation (*%s);;All files (*)' % SIMULATION_EXTENSION)
+			if not path:
+				return None
+		if rays is None:
+			tree = getattr(self.renderer.sim, 'tree', None)
+			rays = True
+			if tree is not None and len(getattr(tree, '_bunds', [])):
+				answer = QtWidgets.QMessageBox.question(self.mw, 'Save the simulation', 'Keep the rays (to draw '
+					'them)? Without them the file is much smaller.', QtWidgets.QMessageBox.Yes |
+					QtWidgets.QMessageBox.No | QtWidgets.QMessageBox.Cancel, QtWidgets.QMessageBox.Yes)
+				if answer == QtWidgets.QMessageBox.Cancel:
+					return None
+				rays = answer == QtWidgets.QMessageBox.Yes
+		groups = dict((name, [e.surface for e in entries]) for name, entries in ex.groups)
+		QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+		try:
+			save_simulation(path, self.renderer.sim, groups=groups, rays=rays)
+			ex.message = 'simulation saved to %s' % path
+		except Exception as err:
+			ex.message = 'saving failed: %s' % err
+		finally:
+			QtWidgets.QApplication.restoreOverrideCursor()
+		ex.update()
+		return path
 
 	def _splitter_moved(self, pos, index):
 		if self.panel_open:
