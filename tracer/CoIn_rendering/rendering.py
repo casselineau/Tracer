@@ -639,7 +639,8 @@ class Renderer(object):
 		self.r.insertChild(ex.background_node, 0) # gradient background, drawn first
 		self.r.addChild(ex.overlay_node)
 		asm = self.sim._asm
-		ex.add_box_layer('boundaries', 'Boundary boxes', lambda: wire_boxes(boundary_boxes(asm), (0., 0., 0.)))
+		if not getattr(self.sim, 'results_only', False): # exported results: no boundaries
+			ex.add_box_layer('boundaries', 'Boundary boxes', lambda: wire_boxes(boundary_boxes(asm), (0., 0., 0.)))
 		kd = getattr(self.sim, 'Kd_Tree', None)
 		if kd is not None: # only after a trace with accel=True: the tree that was used
 			def kd_cells():
@@ -697,6 +698,8 @@ class Renderer(object):
 		fluxmaps; 'lights': the scene lights) and shading (depth of 'shaded', default .4), lit
 		(True: 'lights', False: 'flat'), light_intensity, infinite_size, bounding_boxes, and
 		rays() arguments.
+		Exported results (results.load_results()) open the same way, without what needs the
+		simulation (greyed out in the panel).
 		Returns the Explorer, whose state (selection, group, vmin, vmax) is kept after closing.
 		"""
 		ex = self.explorer(groups, resolution, trans, vmin, vmax, rays, max_rays, label, **kw)

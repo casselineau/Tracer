@@ -189,6 +189,18 @@ def explorer_meshes(explorer, entries=None, spectra=True):
 	bands = explorer.ensure_bands() if explorer.has_spectra() else None
 	meshes = []
 	for e in (explorer.registry if entries is None else entries):
+		if explorer.is_stored(e): # exported results opened again: their meshes, as stored
+			for me in e.meshes:
+				m = me.stored
+				out = mesh_io.Mesh(m.vertices, m.faces, m.name, m.cell_data, explorer.face_rgb(me)[:len(m.faces)]
+					if me.binding.value.getValue() == coin.SoMaterialBinding.PER_FACE else
+					N.tile(explorer.face_rgb(me)[0], (len(m.faces), 1)), m.field_data, m.path)
+				view = getattr(explorer, 'flux_view', dict(kind='total'))
+				if view['kind'] not in ('total', 'exported') and me.flux is not None and len(me.flux) == len(m.faces):
+					out.cell_data['shown'] = N.asarray(me.flux, dtype=float)
+					out.field_data['shown'] = explorer.label
+				meshes.append(out)
+			continue
 		ms = surface_meshes(e.surface, explorer.resolution_of(e), e.parents, e.index, bands, spectra)
 		shown = dict((m.mesh_index, m) for m in e.meshes)
 		for m in ms:

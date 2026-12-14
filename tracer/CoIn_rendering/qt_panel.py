@@ -369,8 +369,13 @@ class ExplorerPanel(QtWidgets.QWidget):
 		b_default.clicked.connect(lambda: self.ex.set_resolution(self.ex.selection, None))
 		b_res = QtWidgets.QPushButton('Apply')
 		b_res.clicked.connect(self._apply_resolution)
-		bl.addWidget(_row(self.res_link, b_default, b_res))
+		link_row = _row(self.res_link, b_default, b_res)
+		bl.addWidget(link_row)
 		self.res_spin = self.res_spins[0] # the first (or only) direction
+		if ex.results_only: # the exported cells: no other resolution
+			for w in self.res_rows + [r for pair in self.law_rows for r in pair] + [link_row]:
+				w.setEnabled(False)
+				w.setToolTip(RESULTS_TIP)
 		lay.addWidget(box)
 		self.surf_box = box
 
@@ -401,10 +406,16 @@ class ExplorerPanel(QtWidgets.QWidget):
 				c.setToolTip("The objects' BoundaryBox boundaries (used by the acceleration tree)")
 			self.box_checks[name] = c
 			bl.addWidget(c)
-		if 'kd' not in ex.box_layers:
-			c = QtWidgets.QCheckBox('Kd-tree cells (trace with accel=True)')
+		if ex.results_only:
+			c = QtWidgets.QCheckBox('Boundary boxes')
 			c.setEnabled(False)
-			c.setToolTip('The trace did not use the acceleration tree: ray_tracer(..., accel=True) builds it')
+			c.setToolTip(RESULTS_TIP)
+			bl.addWidget(c)
+		if 'kd' not in ex.box_layers:
+			c = QtWidgets.QCheckBox('Kd-tree cells' if ex.results_only else 'Kd-tree cells (trace with accel=True)')
+			c.setEnabled(False)
+			c.setToolTip(RESULTS_TIP if ex.results_only else
+				'The trace did not use the acceleration tree: ray_tracer(..., accel=True) builds it')
 			bl.addWidget(c)
 		b_exp = QtWidgets.QPushButton('Export 3D...')
 		b_exp.setToolTip('Write the scene with its results to a 3D file: ParaView (.vtm, all data), glTF (.glb), '
@@ -477,6 +488,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 		lay.addWidget(box)
 		self.rays_box = box
 		box.setEnabled(ex._rays_builder is not None)
+		if ex.results_only:
+			box.setToolTip(RESULTS_TIP)
 
 		# Keys
 		keys = Section('Keys (in the 3D view)', collapsed=True)
@@ -615,6 +628,13 @@ class ExplorerPanel(QtWidgets.QWidget):
 		"""Direction names, bins drawn and the resolution of the last selected surface."""
 		ex = self.ex
 		e = ex.selection[-1]
+		if ex.is_stored(e):
+			self.res_cells.setText('%s cells (as exported)' % ', '.join(str(len(m.cells)) for m in e.meshes))
+			self.res_rows[1].setVisible(False)
+			for srow, frow in self.law_rows:
+				srow.setVisible(False)
+				frow.setVisible(False)
+			return
 		axes = self._res_axes()
 		r = ex.resolution_of(e)
 		shape = e.meshes[0].shape if e.meshes and e.meshes[0].shape else None
@@ -802,7 +822,7 @@ class SceneTree(QtWidgets.QWidget):
 			for depth, (c, k) in enumerate(e.parents):
 				key = id(c)
 				if key not in self.containers:
-					kind = 'object' if isinstance(c, _AssembledObject()) else 'assembly'
+					kind = 'object' if _is_object(c) else 'assembly'
 					item = QtWidgets.QTreeWidgetItem([ex._container_label(kind, c, k)[len(kind) + 1:], '', '', '', '',
 						kind, ''])
 					item.setData(0, self.ROLE, ('container', key))
@@ -1030,6 +1050,11 @@ class SpectrumPanel(QtWidgets.QWidget):
 		form.addWidget(apply, 2, 2)
 		lay.addLayout(form)
 		self.mode.currentIndexChanged.connect(lambda i: self.width.setEnabled(self.mode.currentData() == 'values'))
+		if ex.bands_fixed(): # exported band values only: their bands
+			for w in (self.mode, self.text, self.width, apply):
+				w.setEnabled(False)
+				w.setToolTip('Exported band values: the bands are those of the export (export the exact spectra of '
+					'polychromatic results, or open the saved simulation, for other bands)')
 
 		row = QtWidgets.QHBoxLayout()
 		self.q_density = QtWidgets.QRadioButton('W/m\u00b2/nm')
@@ -1052,7 +1077,14 @@ class SpectrumPanel(QtWidgets.QWidget):
 		row.addWidget(QtWidgets.QLabel('Fluxmap'))
 		self.view_box = QtWidgets.QComboBox()
 		for key, text in ex.FLUX_VIEWS.items():
-			self.view_box.addItem(text, key)
+			if key == 'exported' and not ex.results_only:
+				continue
+			self.view_box.addItem(text if key != 'exported' or not ex.exported_view() else '%s: %s'
+				% (text, ex.exported_view()), key)
+			if not ex.flux_view_available(key): # greyed: not in the exported values
+				item = self.view_box.model().item(self.view_box.count() - 1)
+				item.setEnabled(False)
+				item.setToolTip(RESULTS_TIP)
 		self.view_box.setToolTip('What the fluxmaps of the surfaces with spectral results show:\n'
 			'Total flux: as traced (every surface).\nOne band: the flux in a band (W/m\u00b2).\n'
 			'At a wavelength: the spectral flux there, exact for polychromatic results (one wavelength per '
@@ -1103,8 +1135,10 @@ class SpectrumPanel(QtWidgets.QWidget):
 		self.curve_mode = QtWidgets.QComboBox()
 		self.curve_mode.addItem('Average only', 'none')
 		self.curve_mode.addItem('One per surface (up to %i)' % self.MAX_CURVES, 'surfaces')
-		if ex.has_directions():
+		if ex.has_directions() or ex.results_only:
 			self.curve_mode.addItem('One per direction range', 'directions')
+			if not ex.has_directions():
+				self.curve_mode.model().item(self.curve_mode.count() - 1).setEnabled(False)
 		self.curve_mode.setCurrentIndex(1)
 		self.curve_mode.setToolTip('Curves drawn with the average of the selection: one per selected surface, or '
 			'the light from each direction range (its flux over the whole selection area: ranges sharing out the '
@@ -1671,22 +1705,41 @@ class AnalysisPanel(QtWidgets.QScrollArea):
 		lay.addWidget(hint)
 		self.directions = self.spectrum = None
 		self.sections = {}
+		def unavailable(title, text):
+			box = Section(title)
+			label = QtWidgets.QLabel(text)
+			label.setWordWrap(True)
+			box.body.addWidget(label)
+			box.content.setEnabled(False)
+			box.header.setStyleSheet('color: gray')
+			box.setToolTip(text)
+			lay.addWidget(box)
+			return box
 		if explorer.has_directions():
 			self.directions = DirectionPanel(explorer, hint=False)
 			box = Section('Directions')
 			box.body.addWidget(self.directions)
 			lay.addWidget(box)
 			self.sections['directions'] = box
+		elif explorer.results_only:
+			self.sections['directions'] = unavailable('Directions', 'Not available for exported results: the '
+				'directions of the light need the hits. Open the saved simulation instead.')
 		if explorer.has_spectra():
 			self.spectrum = SpectrumPanel(explorer, hint=False)
 			box = Section('Spectrum')
 			box.body.addWidget(self.spectrum)
 			lay.addWidget(box)
 			self.sections['spectrum'] = box
+		elif explorer.results_only:
+			self.sections['spectrum'] = unavailable('Spectrum', 'No spectral values in this file: export with bands '
+				'(.vtm keeps them all), or open the saved simulation.')
 		if self.directions is not None and self.spectrum is not None:
 			self.directions.on_add_range = self.spectrum.add_direction_range
 		lay.addStretch(1)
 		self.setWidget(inner)
+
+RESULTS_TIP = ('Not available for exported results: this needs the simulation (its hits and rays). Open the saved '
+	'simulation (File > Save simulation... in the explorer of the traced scene) instead.')
 
 def export_filters():
 	"""File dialog filters of the 3D formats (mesh_io.FORMATS), the most complete first."""
@@ -1696,6 +1749,10 @@ def export_filters():
 def _AssembledObject():
 	from tracer.object import AssembledObject
 	return AssembledObject
+
+def _is_object(c):
+	from tracer.CoIn_rendering.results import is_object
+	return is_object(c)
 
 def wrap_widget(swig_widget):
 	"""PySide2 QWidget of a pivy (SWIG) QWidget, such as viewer.getWidget()."""
@@ -1758,7 +1815,7 @@ class ExplorerWindow(object):
 		self.scene_tree = SceneTree(ex)
 		self.tabs.addTab(self.scene_tree, 'Scene')
 		self.analysis = self.spectrum = self.directions = None
-		if ex.has_spectra() or ex.has_directions():
+		if ex.has_spectra() or ex.has_directions() or ex.results_only:
 			self.analysis = AnalysisPanel(ex)
 			self.spectrum, self.directions = self.analysis.spectrum, self.analysis.directions
 			self.tabs.addTab(self.analysis, 'Analysis')
@@ -1786,6 +1843,10 @@ class ExplorerWindow(object):
 		act.setShortcut('Ctrl+S')
 		act.setToolTip('Save the traced simulation (scene, hits, rays) to open it again without tracing')
 		act.triggered.connect(self.save_simulation)
+		if ex.results_only: # no simulation here
+			act.setEnabled(False)
+			act.setToolTip(RESULTS_TIP)
+		file_menu.setToolTipsVisible(True)
 		file_menu.addAction('Export 3D...').triggered.connect(self.panel.export_3d)
 		view = mw.menuBar().addMenu('&View')
 		self.panel_action = act = view.addAction('Explorer panel')

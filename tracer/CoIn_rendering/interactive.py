@@ -44,6 +44,7 @@ from pivy import coin
 
 from tracer.surface import face_colors
 from tracer.object import AssembledObject
+from tracer.CoIn_rendering.results import is_object
 
 __all__ = ['Explorer', 'surface_info', 'entry_for_path']
 
@@ -144,7 +145,8 @@ def path_label(entry):
 	"""Place of the surface in the assembly tree, e.g. "Assembly / AssembledObject 2 'dish' / surface 1"."""
 	parts = []
 	for c, k in entry.parents:
-		label = type(c).__name__ + ('' if k is None else ' %i' % k)
+		kind = getattr(c, 'kind', None) # exported results: 'assembly' or 'object'
+		label = (kind or type(c).__name__) + ('' if k is None else ' %i' % k)
 		if getattr(c, 'name', None):
 			label += " '%s'" % c.name
 		parts.append(label)
@@ -159,7 +161,9 @@ def surface_info(entry, max_lines=45):
 	label = path_label(entry)
 	if label:
 		lines.append('  ' + label)
-	frame = getattr(s, '_temp_frame', s.get_transform())
+	frame = getattr(s, '_temp_frame', None)
+	if frame is None:
+		frame = s.get_transform()
 	lines.append('  position = %s' % N.array2string(frame[:3, 3], precision=4, separator=', '))
 	axis, angle = _axis_angle(frame[:3, :3])
 	if axis is None:
@@ -167,6 +171,11 @@ def surface_info(entry, max_lines=45):
 	else:
 		lines.append('  rotation = %.4g deg about %s' % (N.degrees(angle), N.array2string(axis, precision=3, separator=', ')))
 	g, o = s.get_geometry_manager(), s.get_optics_manager()
+	if hasattr(s, 'info_lines'): # exported results: classes and values only
+		lines = lines[:2] + s.info_lines() + ['Geometry: %s' % type(g).__name__, 'Optics: %s' % type(o).__name__]
+		if not entry.has_flux():
+			lines.append('(no fluxmap exported)')
+		return lines[:max_lines]
 	lines.append('Geometry: %s' % type(g).__name__)
 	lines.extend(describe(g))
 	lines.append('Optics: %s' % type(o).__name__)
@@ -270,6 +279,8 @@ class Explorer(object):
 			background=(.9, .9, .8), cmap='viridis', lit=None, scene_root=None, resolution=None,
 			infinite_size=None, lighting=None, shading=.4):
 		self.registry = registry
+		# Exported results opened again (results.py): what needs the hits is not available.
+		self.results_only = any(self.is_stored(e) for e in registry)
 		if lighting is None:
 			lighting = 'shaded' if lit is None else ('lights' if lit else 'flat')
 		if lighting not in self.LIGHTINGS:
@@ -358,6 +369,18 @@ class Explorer(object):
 			self._prepare(e)
 		self.update()
 
+	@staticmethod
+	def is_stored(entry):
+		"""True for a surface of exported results (results.StoredSurface): values, no hits."""
+		return hasattr(entry.surface, 'stored_kind')
+
+	def _refuse_stored(self, entries):
+		if any(self.is_stored(e) for e in entries):
+			self.message = 'exported results: resolution as exported'
+			self.update()
+			return True
+		return False
+
 	# Selection
 
 	def entries_of(self, members):
@@ -412,11 +435,11 @@ class Explorer(object):
 			return self.update()
 		chain = self.current.parents
 		if kind == 'object':
-			objs = [c for c, k in chain if isinstance(c, AssembledObject)]
+			objs = [c for c, k in chain if is_object(c)]
 			container = objs[-1] if objs else None
 			self.asm_level = 0
 		else:
-			asms = [c for c, k in chain if not isinstance(c, AssembledObject)]
+			asms = [c for c, k in chain if not is_object(c)]
 			if not asms:
 				container = None
 			else:
@@ -579,6 +602,9 @@ class Explorer(object):
 		pair (n1, n2), None in it to keep that direction. Geometries without resolution_axes
 		take the number (the larger of the pair).
 		"""
+		entries = list(entries)
+		if self._refuse_stored(entries):
+			return []
 		groups = {}
 		for e in entries:
 			gm = e.surface.get_geometry_manager()
@@ -611,6 +637,9 @@ class Explorer(object):
 		their numbers of bins (custom: the fractions give the number). Geometries without
 		resolution_axes are left as they are.
 		"""
+		entries = list(entries)
+		if self._refuse_stored(entries):
+			return []
 		from tracer.geometry_manager import Nodes
 		groups = {}
 		skipped = 0
@@ -645,6 +674,9 @@ class Explorer(object):
 		None: both) by factor (e.g. 2 or 0.5), from the bins they are drawn with. Geometries
 		without resolution_axes change their single number.
 		"""
+		entries = list(entries)
+		if self._refuse_stored(entries):
+			return []
 		groups = {}
 		for e in entries:
 			gm = e.surface.get_geometry_manager()
@@ -677,6 +709,9 @@ class Explorer(object):
 		set by hand). Returns the new entries.
 		"""
 		from tracer.geometry_manager import Nodes
+		entries = list(entries)
+		if self._refuse_stored(entries):
+			return []
 		if resolution is not None and not isinstance(resolution, Nodes) and N.ndim(resolution):
 			resolution = tuple(v if isinstance(v, Nodes) else int(v) for v in resolution)
 		if resolution is not None:
@@ -1200,6 +1235,9 @@ class Explorer(object):
 		"""
 		from tracer.CoIn_rendering import spectral
 		s = entry.surface
+		if self.is_stored(entry): # exported values: the kind only (see entry_spectra())
+			kind = s.stored_kind()
+			return None if kind is None or self.direction_filter is not None else dict(kind=kind, stored=True)
 		got = self._spec_hits.get(id(s))
 		if got is None or got[0] is not s:
 			got = (s, spectral.spectral_hits(s))
@@ -1373,6 +1411,21 @@ class Explorer(object):
 	def ensure_bands(self):
 		"""The bands; first: 20 even bands over the wavelengths of the data."""
 		from tracer.CoIn_rendering import spectral
+		if self.bands is None and self.results_only:
+			stored = [e.surface for e in self.spectral_entries() if self.is_stored(e)]
+			got = next((b for b in (s.stored_bands() for s in stored) if b is not None), None)
+			if got is not None:
+				lo = float(got.lo.min())
+				self.wl_unit = self.wl_unit or ('um' if got.hi.max() > 20e-6 else 'nm')
+				got.unit = self.wl_unit
+				self.bands = got
+				return got
+			grids = [g for g in (s.stored_nodes() for s in stored) if g is not None]
+			if grids:
+				lo, hi = min(g[0][0] for g in grids), max(g[0][-1] for g in grids)
+				self.wl_unit = self.wl_unit or ('um' if hi > 20e-6 else 'nm')
+				self.bands = spectral.Bands.even(lo, hi*(1. + 1e-9), 20, self.wl_unit)
+			return self.bands
 		if self.bands is None:
 			rng = [spectral.wavelength_range(self.spectral_hits(e)) for e in self.spectral_entries()]
 			if not rng:
@@ -1423,6 +1476,10 @@ class Explorer(object):
 		got = self._spec_cells.get(id(entry))
 		if got is not None and got[0] is entry and got[1] == bands.key():
 			return got[2]
+		if hits.get('stored'):
+			out = [self._stored_bands(entry.surface, m, bands) for m in entry.meshes]
+			self._spec_cells[id(entry)] = (entry, bands.key(), out)
+			return out
 		res = self.resolution_of(entry)
 		cs = spectral.cell_spectra(entry.surface, bands, res, hits)
 		if cs is None:
@@ -1439,6 +1496,31 @@ class Explorer(object):
 			out.append((flux, areas))
 		self._spec_cells[id(entry)] = (entry, bands.key(), out)
 		return out
+
+	@staticmethod
+	def _node_hits(x, S):
+		"""Cell spectra S (faces, nodes) on the grid x as polychromatic 'hits' of spectral.py (one per cell)."""
+		total = N.trapezoid(S, x, axis=1)
+		return dict(kind='polychromatic', energy=total, wavelengths=N.tile(x[:, None], (1, len(S))), spectra=S.T,
+			scale=1.)
+
+	def _stored_bands(self, surface, m, bands):
+		"""(flux (faces, bands) W/m2 per band, areas) of an exported mesh: exact from its spectra, else its band values."""
+		from tracer.CoIn_rendering import spectral
+		S = surface.stored_spectra(m.stored)
+		if S is not None:
+			x = surface.stored_nodes()[0]
+			return spectral.band_power(self._node_hits(x, S), bands).T, m.face_areas
+		F = surface.stored_band_flux(m.stored)
+		b = surface.stored_bands()
+		if F is None or b is None or b.key() != bands.key():
+			return None
+		return F, m.face_areas
+
+	def bands_fixed(self):
+		"""True when the bands cannot change: exported band values without the exact spectra."""
+		return self.results_only and any(self.is_stored(e) and e.surface.stored_kind() == 'spectral'
+			for e in self.registry)
 
 	def spectrum_targets(self):
 		"""[(entry, mesh entry, drawn face indices)]: the selected cells, else every cell of the selected surfaces."""
@@ -1459,6 +1541,14 @@ class Explorer(object):
 		got = self._spec_cells.get(('nodes', id(entry)))
 		if got is not None and got[0] is entry:
 			return got[2]
+		if hits.get('stored'):
+			grid = entry.surface.stored_nodes()
+			out = []
+			for m in entry.meshes:
+				S = entry.surface.stored_spectra(m.stored)
+				out.append(None if S is None else (S, m.face_areas))
+			self._spec_cells[('nodes', id(entry))] = (entry, None, (grid, out))
+			return grid, out
 		res = self.resolution_of(entry)
 		got = spectral.cell_node_spectra(entry.surface, res, hits)
 		if got is None:
@@ -1605,7 +1695,30 @@ class Explorer(object):
 		'wavelength': 'At a wavelength',
 		'weighted': 'Weighted average of the bands',
 		'mean_wavelength': 'Mean wavelength',
+		'exported': 'As exported',
 	}
+
+	def exported_view(self):
+		"""What the exported 'shown' values are (the spectral view shown at export), or None."""
+		for e in self.registry:
+			if self.is_stored(e) and any('shown' in m.stored.cell_data for m in e.meshes):
+				return str(e.surface.fields.get('shown') or 'as exported')
+		return None
+
+	def flux_view_available(self, kind):
+		"""Whether a flux view can be shown (exported results: from the values in the file)."""
+		if kind == 'exported':
+			return self.exported_view() is not None
+		if kind == 'total':
+			return True
+		if not self.has_spectra():
+			return False
+		if not self.results_only:
+			return True
+		kinds = set(e.surface.stored_kind() for e in self.registry if self.is_stored(e)) - {None}
+		if kind == 'mean_wavelength':
+			return 'polychromatic' in kinds
+		return bool(kinds)
 
 	def show_band(self, k):
 		"""Colour the fluxmaps by the flux in band k (None: the total flux, as traced)."""
@@ -1661,8 +1774,8 @@ class Explorer(object):
 	def _show_view(self, view, quiet=False):
 		from tracer.CoIn_rendering import spectral
 		kind = view['kind']
-		bands = self.ensure_bands() if kind != 'total' else self.bands
-		if kind != 'total' and bands is None:
+		bands = self.ensure_bands() if kind not in ('total', 'exported') else self.bands
+		if kind not in ('total', 'exported') and bands is None:
 			self.message = 'no spectral results'
 			return self.update()
 		unit = self._unit()
@@ -1685,6 +1798,10 @@ class Explorer(object):
 					else 'W/m\u00b2/%s' % ut)
 			elif kind == 'mean_wavelength':
 				label = 'Mean wavelength (%s)' % ut
+			elif kind == 'exported':
+				label = self.exported_view()
+				if label is None:
+					raise ValueError('no view exported')
 			else:
 				label = None
 		except (ValueError, OSError) as err:
@@ -1703,7 +1820,7 @@ class Explorer(object):
 			label += ' [%s]' % directional.filter_text(self.direction_filter)
 		self.label = label
 		self._auto_limits = True
-		group = self.group or (self.spectral_entries() if kind != 'total' else [])
+		group = self.group or (self.spectral_entries() if kind not in ('total', 'exported') else [])
 		if kind != 'total' or self.direction_filter is not None:
 			group = [e for e in group if e.has_flux()] or group
 		self.show_group(group, reset=True)
@@ -1730,19 +1847,30 @@ class Explorer(object):
 		values = [None]*len(e.meshes)
 		unit = self._unit()
 		scale = spectral.WL_UNITS[unit]
-		if kind == 'mean_wavelength':
-			key = ('mean', id(e))
-			got = self._spec_cells.get(key)
-			if got is None or got[0] is not e:
-				hits = self.spectral_hits(e)
-				cm = spectral.cell_mean_wavelengths(e.surface, self.resolution_of(e), hits) if hits is not None else None
-				got = (e, None, cm)
-				self._spec_cells[key] = got
-			cm = got[2]
-			if cm is not None:
+		if kind == 'exported':
+			for k, m in enumerate(e.meshes):
+				v = m.stored.cell_data.get('shown') if self.is_stored(e) else None
+				values[k] = None if v is None else N.asarray(v, dtype=float).ravel()
+		elif kind == 'mean_wavelength':
+			hits = self.spectral_hits(e)
+			if hits is not None and hits.get('stored'): # exported exact spectra, per drawn face
+				x = e.surface.stored_nodes()
 				for k, m in enumerate(e.meshes):
-					if m.mesh_index < len(cm) and len(cm[m.mesh_index]) > (m.cells.max() if len(m.cells) else -1):
-						values[k] = cm[m.mesh_index][m.cells]/scale
+					S = e.surface.stored_spectra(m.stored)
+					if S is not None:
+						values[k] = spectral.hit_mean_wavelengths(self._node_hits(x[0], S))/scale
+			else:
+				key = ('mean', id(e))
+				got = self._spec_cells.get(key)
+				if got is None or got[0] is not e:
+					cm = spectral.cell_mean_wavelengths(e.surface, self.resolution_of(e), hits) if hits is not None else None
+					got = (e, None, cm)
+					self._spec_cells[key] = got
+				cm = got[2]
+				if cm is not None:
+					for k, m in enumerate(e.meshes):
+						if m.mesh_index < len(cm) and len(cm[m.mesh_index]) > (m.cells.max() if len(m.cells) else -1):
+							values[k] = cm[m.mesh_index][m.cells]/scale
 		elif kind == 'wavelength' and self.spectral_kind([e]) == 'polychromatic':
 			got = self.entry_node_spectra(e)
 			if got is not None:
@@ -1880,7 +2008,7 @@ class Explorer(object):
 					self.select_container(c, kind)
 				return act
 			for c, k in reversed(entry.parents):
-				kind = 'object' if isinstance(c, AssembledObject) else 'assembly'
+				kind = 'object' if is_object(c) else 'assembly'
 				items.append(('  Select ' + self._container_label(kind, c, k), pick(c, kind)))
 			targets = self.selection if entry in self.selection else [entry]
 		else:
@@ -1895,6 +2023,10 @@ class Explorer(object):
 		if self.selection:
 			shown = self.group and set(map(id, self.group)) == set(map(id, self.selection))
 			items.append(('  %s fluxmap of the selection' % ('Hide' if shown else 'Show'), self.toggle_flux))
+		if any(self.is_stored(e) for e in targets):
+			items.append(('  Resolution: as exported', None))
+			items.append(('Close', self.close_menu))
+			return items
 		res = set(self.resolution_of(e) for e in targets)
 		cur = res.pop() if len(res) == 1 else 'mixed'
 		what = 'surface' if len(targets) == 1 else '%i surfaces' % len(targets)
@@ -2567,6 +2699,11 @@ void main() {
 				return ['%i surfaces selected' % len(self.selection)]
 			return []
 		lines = surface_info(self.current)
+		if self.is_stored(self.current):
+			lines.insert(1, '  cells: %s (as exported)' % ', '.join(str(len(m.cells)) for m in self.current.meshes))
+			if len(self.selection) > 1:
+				lines = ['%i surfaces selected; last clicked:' % len(self.selection)] + lines
+			return lines
 		res = self.resolution_of(self.current)
 		cells = ', '.join('%i x %i' % (m.shape[0] - 1, m.shape[1] - 1) for m in self.current.meshes
 			if getattr(m, 'shape', None))

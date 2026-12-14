@@ -76,7 +76,14 @@ class TestFormats(unittest.TestCase):
 		N.testing.assert_array_equal(props['surface'], [0, 1])
 		N.testing.assert_allclose(props['flux'], [2.5, 7.])
 		N.testing.assert_array_equal(props['red'], [255, 0])
-		self.assertNotIn('spectrum_0', props) # only the data that every mesh has
+		N.testing.assert_array_equal(props['spectrum_0'], [1., N.nan]) # NaN on the mesh without it
+		back = mesh_io.read_meshes(self.path('a.ply')) # split back into the meshes, arrays rejoined
+		self.assertEqual([(m.path, m.name) for m in back], [(('assembly', 'object 0'), 'square'),
+			(('assembly', 'object 1'), 'triangle')])
+		self.assertEqual(back[0].cell_data['spectrum'].shape, (1, 3))
+		N.testing.assert_array_equal(back[1].faces, [[0, 1, 2, 2]])
+		N.testing.assert_allclose(back[0].colors, [[1., 0., 0.]])
+
 		header = open(self.path('a.ply'), 'rb').read().split(b'end_header')[0].decode()
 		self.assertIn('comment surface 1: assembly/object 1/triangle', header)
 		self.assertEqual(mesh_io.read_triangles(self.path('a.ply')).shape, (3, 3, 3))
@@ -85,6 +92,22 @@ class TestFormats(unittest.TestCase):
 				'element face 1\nproperty list uchar int vertex_indices\nend_header\n0 0 0\n1 0 0\n0 1 0\n3 0 1 2\n')
 		V, faces, props = mesh_io.read_ply(self.path('b.ply'))
 		N.testing.assert_array_equal(faces[0], [0, 1, 2])
+
+	def test_read_meshes(self):
+		for ext in ('vtm', 'vtp', 'glb'):
+			mesh_io.write(self.path('a.' + ext), [self.sq, self.tri])
+			back = mesh_io.read_meshes(self.path('a.' + ext))
+			self.assertEqual([(m.path, m.name) for m in back], [(('assembly', 'object 0'), 'square'),
+				(('assembly', 'object 1'), 'triangle')], ext)
+			if ext != 'glb': # glb: triangles (rejoined into faces by their 'cell' value, not set here)
+				N.testing.assert_allclose(back[0].vertices[back[0].faces[0]], self.sq.vertices, atol=1e-6, err_msg=ext)
+			else:
+				N.testing.assert_allclose(back[0].vertices[back[0].faces[0]], self.sq.vertices[:3], atol=1e-6)
+				self.assertEqual(len(back[0].faces), 2)
+			N.testing.assert_allclose([m.cell_data['flux'][0] for m in back], [2.5, 7.], err_msg=ext)
+			N.testing.assert_allclose(back[0].cell_data['spectrum'][:1], [[1., 2., 3.]], err_msg=ext)
+			self.assertNotIn('spectrum', back[1].cell_data if ext != 'vtp' else {}) # vtp: NaN (results.py drops it)
+			self.assertEqual(str(back[0].field_data.get('note')), 'a square', ext)
 
 	def test_vtp_and_vtm(self):
 		for binary in (True, False):

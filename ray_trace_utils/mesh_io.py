@@ -19,7 +19,10 @@ metadata. Writers:
 - write(): any of these, from the file extension.
 
 Readers (read_stl(), read_ply(), read_obj(), read_triangles()) return the geometry, e.g. to
-build Tracer surfaces from triangles (see ray_trace_utils.stl_utils).
+build Tracer surfaces from triangles (see ray_trace_utils.stl_utils); read_meshes() reads the
+meshes of any of these files back with their names, paths, data and metadata (as far as the
+format keeps them), e.g. to open exported results in the explorer
+(tracer.CoIn_rendering.results).
 
 TO CHECK: the files written here have only been read back by this module's own readers
 (tests/test_mesh_io.py, written to the formats' specifications). They have not yet been
@@ -189,14 +192,13 @@ def write_ply(path, meshes, comments=()):
 	"""
 	Binary PLY of meshes (polygons kept): per-face red, green, blue (if every mesh has
 	colours), 'surface' (index of the mesh, named in the header comments) and the per-face
-	scalars that all the meshes have (multi-component arrays as name_0, name_1...).
+	scalars of the meshes (NaN on the faces of meshes without them; multi-component arrays
+	as name_0, name_1...); the field data all the meshes share as 'field' comments (JSON).
 	"""
 	ms = _meshes(meshes)
-	names = None
-	for m in ms:
-		cols = [k for k, v in _scalar_columns(m)]
-		names = cols if names is None else [k for k in names if k in cols]
-	names = names or []
+	names = []
+	for m in ms: # every column of any mesh (NaN on the faces of meshes without it)
+		names += [k for k, v in _scalar_columns(m) if k not in names]
 	colors = all(m.colors is not None for m in ms) and ms
 	k = max(m.faces.shape[1] for m in ms) if ms else 3
 	V = N.concatenate([m.vertices for m in ms]) if ms else N.zeros((0, 3))
@@ -218,12 +220,13 @@ def write_ply(path, meshes, comments=()):
 		rec['surface'] = s
 		cols = dict(_scalar_columns(m))
 		for n in names:
-			rec[_safe(n)] = cols[n]
+			rec[_safe(n)] = cols[n] if n in cols else N.nan
 		F.append(rec)
 		offset += len(m.vertices)
 	F = N.concatenate(F) if F else N.zeros(0, dtype=fdt)
 	head = ['ply', 'format binary_little_endian 1.0', 'comment Tracer scene']
 	head += ['comment %s' % c for c in comments]
+	head += ['comment field %s %s' % (k, json.dumps(_gltf_value(v))) for k, v in _common_fields(ms).items()]
 	head += ['comment surface %i: %s' % (s, '/'.join(m.path + (m.name,))) for s, m in enumerate(ms)]
 	head += ['element vertex %i' % len(V), 'property double x', 'property double y', 'property double z',
 		'element face %i' % len(F), 'property list uchar int vertex_indices']
@@ -235,9 +238,33 @@ def write_ply(path, meshes, comments=()):
 		f.write(N.ascontiguousarray(V, dtype='<f8').tobytes())
 		f.write(F.tobytes())
 
+def _common_fields(meshes):
+	"""Field data equal in every mesh that has it (e.g. the bands, the wavelength nodes)."""
+	out, differ = {}, set()
+	for m in meshes:
+		for k, w in m.field_data.items():
+			if k in differ:
+				continue
+			if k not in out:
+				out[k] = w
+				continue
+			v = out[k]
+			if (isinstance(v, str) != isinstance(w, str)) or (isinstance(v, str) and v != w) or \
+					(not isinstance(v, str) and not (N.shape(v) == N.shape(w) and N.array_equal(v, w))):
+				differ.add(k)
+				del out[k]
+	return out
+
 _PLY_TYPES = {'char': 'i1', 'int8': 'i1', 'uchar': 'u1', 'uint8': 'u1', 'short': 'i2', 'int16': 'i2',
 	'ushort': 'u2', 'uint16': 'u2', 'int': 'i4', 'int32': 'i4', 'uint': 'u4', 'uint32': 'u4',
 	'float': 'f4', 'float32': 'f4', 'double': 'f8', 'float64': 'f8'}
+
+def ply_comments(path):
+	"""The comment lines of a PLY header."""
+	with open(path, 'rb') as f:
+		data = f.read(1 << 20)
+	end = data.index(b'end_header')
+	return [l[8:] for l in data[:end].decode('ascii', 'replace').splitlines() if l.startswith('comment ')]
 
 def read_ply(path):
 	"""
@@ -248,7 +275,7 @@ def read_ply(path):
 		data = f.read()
 	end = data.index(b'end_header') + len('end_header')
 	end = data.index(b'\n', end) + 1
-	header = data[:end].decode('ascii').splitlines()
+	header = data[:end].decode('ascii', 'replace').splitlines()
 	fmt = header[1].split()[1]
 	elements = []
 	for line in header:
@@ -576,7 +603,8 @@ def write(path, meshes, **kw):
 def merge(meshes, name='scene'):
 	"""
 	One mesh of several: their faces (padded to the largest corner count by repeating the
-	last corner), the cell data they all have, a 'surface' index per face and their colours.
+	last corner), their cell data (NaN on the faces of meshes without it), a 'surface' index
+	per face, their colours and the field data they share.
 	"""
 	ms = _meshes(meshes)
 	if len(ms) == 1:
@@ -584,8 +612,17 @@ def merge(meshes, name='scene'):
 		return Mesh(m.vertices, m.faces, m.name, dict(m.cell_data, surface=N.zeros(len(m.faces), dtype=N.int64)),
 			m.colors, m.field_data, m.path)
 	k = max(m.faces.shape[1] for m in ms)
-	keys = [key for key in ms[0].cell_data if all(key in m.cell_data and N.shape(m.cell_data[key])[1:]
-		== N.shape(ms[0].cell_data[key])[1:] for m in ms)]
+	# Cell data of any mesh, NaN on the faces of the others (one trailing shape per name).
+	shapes = {}
+	for m in ms:
+		for key, v in m.cell_data.items():
+			shapes.setdefault(key, set()).add(N.shape(v)[1:])
+	keys = [key for key, sh in shapes.items() if len(sh) == 1]
+	def column(m, key):
+		v = m.cell_data.get(key)
+		if v is not None:
+			return v if all(key in x.cell_data for x in ms) else N.asarray(v, dtype=float)
+		return N.full((len(m.faces),) + shapes[key].copy().pop(), N.nan)
 	V, F, off = [], [], 0
 	for m in ms:
 		f = m.faces + off
@@ -594,8 +631,149 @@ def merge(meshes, name='scene'):
 		V.append(m.vertices)
 		F.append(f)
 		off += len(m.vertices)
-	cd = dict((key, N.concatenate([m.cell_data[key] for m in ms])) for key in keys)
+	cd = dict((key, N.concatenate([column(m, key) for m in ms])) for key in keys)
 	cd['surface'] = N.concatenate([N.full(len(m.faces), i, dtype=N.int64) for i, m in enumerate(ms)])
 	colors = N.concatenate([m.colors for m in ms]) if all(m.colors is not None for m in ms) else None
 	names = '\n'.join('/'.join(m.path + (m.name,)) for m in ms)
-	return Mesh(N.concatenate(V), N.concatenate(F), name, cd, colors, dict(surfaces=names))
+	return Mesh(N.concatenate(V), N.concatenate(F), name, cd, colors, dict(_common_fields(ms), surfaces=names))
+
+# ---------------------------------------------------------------- meshes of any file
+
+def read_vtm(path):
+	"""Meshes of a .vtm file written by write_vtm() (its .vtp files), with their names, paths, data and colours."""
+	root = ET.parse(path).getroot()
+	here = os.path.dirname(os.path.abspath(path))
+	out = []
+	def walk(el, parents):
+		for child in el:
+			if child.tag == 'Block':
+				walk(child, parents + (child.get('name') or 'block %s' % child.get('index'),))
+			elif child.tag == 'DataSet' and child.get('file'):
+				V, F, cells, fields = read_vtp(os.path.join(here, child.get('file')))
+				name = fields.pop('name', None) or child.get('name') or 'mesh'
+				fpath = fields.pop('path', None)
+				p = tuple(x for x in fpath.split('/') if x) if isinstance(fpath, str) else parents
+				rgb = cells.pop('RGB', None)
+				out.append(Mesh(V, F, name, cells, None if rgb is None else rgb/255., fields, p))
+	walk(root.find('vtkMultiBlockDataSet'), ())
+	return out
+
+def _split(V, faces, cells, colors, names, fields):
+	"""Meshes of one mesh whose faces carry a 'surface' index (merge(), write_ply()), names: 'path/name' per index."""
+	idx = N.asarray(cells.pop('surface')).astype(int)
+	out = []
+	for s in N.unique(idx):
+		sel = N.flatnonzero(idx == s)
+		F = faces[sel]
+		used, inv = N.unique(F, return_inverse=True)
+		full = names[s] if s < len(names) else 'surface %i' % s
+		parts = full.split('/')
+		out.append(Mesh(V[used], inv.reshape(F.shape), parts[-1], dict((k, v[sel]) for k, v in cells.items()),
+			None if colors is None else colors[sel], dict(fields), tuple(parts[:-1])))
+	return out
+
+def _columns_to_arrays(cols):
+	"""Columns name_0, name_1... joined back into (m, c) arrays."""
+	groups = {}
+	out = {}
+	for k, v in cols.items():
+		base, _, tail = k.rpartition('_')
+		if base and tail.isdigit():
+			groups.setdefault(base, {})[int(tail)] = v
+		else:
+			out[k] = v
+	for base, parts in groups.items():
+		if sorted(parts) == list(range(len(parts))) and base not in out:
+			out[base] = N.stack([parts[i] for i in range(len(parts))], axis=-1)
+		else:
+			out.update(('%s_%i' % (base, i), v) for i, v in parts.items())
+	return out
+
+def read_meshes(path):
+	"""
+	Meshes (names, paths, faces, per-face data, colours and metadata as far as the format
+	keeps them) of a file written by write(): .vtm (everything), .vtp (one block, split back
+	by its 'surface' index), .ply (every column, NaN where a mesh has none), .glb (up to 8
+	scalars per mesh; the triangles of a face, with the same 'cell' value, rejoined into
+	it), .obj and .stl (geometry only).
+	"""
+	ext = os.path.splitext(path)[1].lower()
+	if ext == '.vtm':
+		return read_vtm(path)
+	if ext == '.vtp':
+		V, F, cells, fields = read_vtp(path)
+		rgb = cells.pop('RGB', None)
+		colors = None if rgb is None else rgb/255.
+		names = fields.pop('surfaces', None)
+		name = fields.pop('name', None) or os.path.splitext(os.path.basename(path))[0]
+		fpath = fields.pop('path', '')
+		if 'surface' in cells and isinstance(names, str):
+			return _split(V, F, cells, colors, names.split('\n'), fields)
+		return [Mesh(V, F, name, cells, colors, fields, tuple(x for x in fpath.split('/') if x))]
+	if ext == '.ply':
+		V, faces, props = read_ply(path)
+		k = max((len(f) for f in faces), default=3)
+		F = N.array([N.r_[f, N.repeat(f[-1:], k - len(f))] for f in faces], dtype=N.int64).reshape(-1, k)
+		names, fields = [], {}
+		for c in ply_comments(path):
+			if c.startswith('surface ') and ': ' in c:
+				names.append(c.split(': ', 1)[1])
+			elif c.startswith('field '):
+				_, key, val = c.split(' ', 2)
+				val = json.loads(val)
+				fields[key] = val if isinstance(val, str) else N.asarray(val, dtype=float)
+		colors = None
+		if all(c in props for c in ('red', 'green', 'blue')):
+			colors = N.c_[props.pop('red'), props.pop('green'), props.pop('blue')]/255.
+		cells = _columns_to_arrays(dict((k, N.asarray(v, dtype=float)) for k, v in props.items() if k != 'surface'))
+		if 'surface' in props:
+			cells['surface'] = props['surface']
+			return _split(V, F, cells, colors, names, fields)
+		return [Mesh(V, F, 'mesh', cells, colors, fields)]
+	if ext == '.glb':
+		return _read_glb_meshes(path)
+	if ext == '.obj':
+		return read_obj(path)
+	if ext == '.stl':
+		T = read_stl(path)
+		return [Mesh(T.reshape(-1, 3), N.arange(len(T)*3).reshape(-1, 3), os.path.splitext(os.path.basename(path))[0])]
+	raise ValueError('cannot read meshes from %s files' % ext)
+
+def _read_glb_meshes(path):
+	doc, binary = read_glb(path)
+	nodes = doc.get('nodes', [])
+	out = []
+	# Positions as stored: write_glb() keeps the scene's coordinates and turns z-up scenes y-up
+	# by the root node's rotation only, for display.
+	def walk(i, parents):
+		n = nodes[i]
+		if 'mesh' in n:
+			prim = doc['meshes'][n['mesh']]['primitives'][0]
+			attrs = prim['attributes']
+			P = gltf_accessor(doc, binary, attrs['POSITION']).astype(float)
+			ntri = len(P)//3
+			extras = dict(n.get('extras', {}))
+			names = extras.pop('attributes', {})
+			cols = dict((names.get(k, k[1:].lower()), gltf_accessor(doc, binary, a)[::3].astype(float))
+				for k, a in attrs.items() if k.startswith('_'))
+			color = gltf_accessor(doc, binary, attrs['COLOR_0'])[::3, :3].astype(float) if 'COLOR_0' in attrs else None
+			# Triangles fanned from one face follow each other and share its 'cell' value.
+			cell = cols.get('cell')
+			starts = N.r_[0, N.flatnonzero(N.diff(cell) != 0) + 1] if cell is not None and ntri else N.arange(ntri)
+			counts = N.diff(N.r_[starts, ntri])
+			k = int(counts.max()) + 2 if len(counts) else 3
+			T = N.arange(ntri*3).reshape(-1, 3)
+			faces = []
+			for s0, c in zip(starts, counts):
+				f = list(T[s0]) + [T[s0 + j, 2] for j in range(1, c)]
+				faces.append(f + [f[-1]]*(k - len(f)))
+			F = N.array(faces, dtype=N.int64).reshape(-1, k)
+			cells = _columns_to_arrays(dict((key, v[starts]) for key, v in cols.items()))
+			fields = dict((key, v if isinstance(v, str) else N.asarray(v, dtype=float)) for key, v in extras.items())
+			out.append(Mesh(P, F, n.get('name', 'mesh'), cells, None if color is None else color[starts], fields, parents))
+		for c in n.get('children', []):
+			walk(c, parents + ((n.get('name') or 'node %i' % i),) if 'mesh' not in n and i != root else parents)
+	scene = doc.get('scenes', [dict(nodes=[0])])[doc.get('scene', 0)]
+	for root in scene['nodes']:
+		walk(root, ())
+	return out
