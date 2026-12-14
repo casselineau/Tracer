@@ -6,7 +6,8 @@ from tracer.surface import *
 from tracer.object import *
 from tracer.boundary_shape import BoundaryBox
 from tracer.spatial_geometry import roty, rotz
-from vector_manipulations import AABB, get_plane_normal
+from ray_trace_utils.vector_manipulations import AABB
+from ray_trace_utils import mesh_io
 
 def cylinder_verts_faces(radius, length, angbins=24, lbins=10, capped=False):
 	'''
@@ -155,25 +156,18 @@ def rectangle_verts_faces(lx, ly, xbins, ybins):
 
 def load_stl(stl_file):
 	'''
-	Load a STL file and creates a list of triangles.
+	Load a STL file (binary or ASCII; also PLY and OBJ files, by their extension) as an
+	array of triangles (n, 3, 3), corners on axis 1.
 	'''
-	from stl import mesh
-	data = mesh.Mesh.from_file(stl_file)
-	triangles = []
-	for t in range(len(data.vectors)):
-		triangles.append(data.vectors[t])
-	return N.array(triangles)
+	return mesh_io.read_triangles(stl_file)
 
 def make_stl(verts, faces, filename):
 	'''
-	Makes a STL file from a list of vertices and faces.
+	Makes a binary STL file from a list of vertices and (triangle or quad) faces. Other
+	formats: see ray_trace_utils.mesh_io and, for Tracer scenes with their results,
+	ray_trace_utils.scene_export.
 	'''
-	from stl import mesh
-	data = mesh.Mesh(N.zeros(faces.shape[0], dtype=mesh.Mesh.dtype))
-	for i, f in enumerate(faces):
-		for j in range(3):
-			data.vectors[i][j] = verts[f[j],:]
-	data.save(filename)
+	mesh_io.write_stl(filename, mesh_io.Mesh(verts, faces))
 
 def stl_to_tracer_geom(triangles, option='polygon'):
 	'''
@@ -189,7 +183,8 @@ def stl_to_tracer_geom(triangles, option='polygon'):
  
 	for i, triangle in enumerate(triangles):
 		A, B, C = triangle
-		normal = get_plane_normal(B-A, C-B)
+		normal = N.cross(B-A, C-B)
+		normal = normal/N.linalg.norm(normal)
 		phi_n = N.arctan2(normal[1], normal[0])
 		th_n = N.arccos(normal[2])
 		back_rot = N.dot(roty(-th_n), rotz(-phi_n))[:3,:3]
@@ -227,6 +222,7 @@ def make_stl_tracer_object(triangles, optics, optics_args, option='polygon'):
 	return AssembledObject(surfs=surfs, bounds=bounds)
 
 def load_stl_into_tracer(stl_file, optics, optics_args, option='polygon'):
+	'''Tracer object of the triangles of a STL, PLY or OBJ file (see make_stl_tracer_object()).'''
 	triangles = load_stl(stl_file)
 	return make_stl_tracer_object(triangles, optics, optics_args, option)
 

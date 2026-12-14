@@ -1371,6 +1371,26 @@ class Explorer(object):
 		return dict(native=True, kind=kind, grid=grid, sides=sides, average=avg, curves=curves, cells=len(A), surfaces=len(order),
 			area=float(A.sum()), power=None, total=total, skipped=len(skipped), what=what)
 
+	def export_scene(self, path, selection=False, spectra=True):
+		"""
+		Write the scene (selection=True: the selected surfaces) with its results to a 3D file,
+		in the format of its extension (.vtm, .vtp, .glb, .ply, .obj, .stl; see
+		ray_trace_utils.mesh_io): faces are the fluxmap cells at the current resolutions,
+		coloured as shown, with their flux, area, power, band fluxes (the Spectrum tab's bands)
+		and exact spectra of polychromatic results. Returns the meshes written.
+		"""
+		from ray_trace_utils import mesh_io, scene_export
+		entries = list(self.selection) if selection else None
+		if selection and not entries:
+			self.message = 'nothing selected to export'
+			self.update()
+			return []
+		meshes = scene_export.explorer_meshes(self, entries, spectra)
+		mesh_io.write(path, meshes)
+		self.message = '%i surface mesh%s written to %s' % (len(meshes), 'es' if len(meshes) != 1 else '', path)
+		self.update()
+		return meshes
+
 	@staticmethod
 	def _surface_name(e):
 		s = e.surface

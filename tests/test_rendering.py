@@ -1143,6 +1143,26 @@ class TestPolychromatic(unittest.TestCase):
 		V = spectral.evaluate(N.r_[1., 2.], N.r_[0, 0], N.r_[[2., 4.]], U, S)
 		N.testing.assert_allclose(V[0], [2., 3., 3., 4., 0., 0.])
 
+	def test_export_scene(self):
+		import os, tempfile
+		from ray_trace_utils import mesh_io
+		ex = self.ex
+		ex.click(self.e)
+		ex.show_group([self.e])
+		m = self.e.meshes[0]
+		shown = N.array([c.getValue() for c in m.material.diffuseColor.getValues()])[:len(m.cells)]
+		with tempfile.TemporaryDirectory() as d:
+			ms = ex.export_scene(os.path.join(d, 's.vtm'), selection=True)
+			self.assertEqual(len(ms), 1)
+			N.testing.assert_allclose(ms[0].colors, shown, atol=1e-6) # the colours on screen
+			self.assertEqual(ms[0].cell_data['spectrum'].shape, (16, 23))
+			self.assertEqual(ms[0].cell_data['band_flux'].shape[0], 16)
+			N.testing.assert_allclose(ms[0].cell_data['power'].sum(), self.energy.sum(), rtol=1e-12)
+			V, F, cells, fields = mesh_io.read_vtp(os.path.join(d, 's', '0000_plate.vtp'))
+			N.testing.assert_array_equal(cells['RGB'], N.round(shown*255))
+			ex.clear_selection()
+			self.assertEqual(ex.export_scene(os.path.join(d, 's.glb'), selection=True), [])
+
 	def test_panel_and_csv(self):
 		import os, tempfile
 		from PySide2 import QtWidgets
@@ -1196,6 +1216,20 @@ class TestQtPanel(unittest.TestCase):
 		self.setUp_scene()
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel
 		self.panel = ExplorerPanel(self.ex)
+
+	def test_export_button(self):
+		import os, tempfile
+		from unittest import mock
+		from PySide2 import QtWidgets
+		from ray_trace_utils import mesh_io
+		with tempfile.TemporaryDirectory() as d:
+			# No extension typed: the chosen filter's.
+			with mock.patch.object(QtWidgets.QFileDialog, 'getSaveFileName',
+					return_value=(os.path.join(d, 'view'), 'glTF binary (colours, scalars as attributes, metadata) (*.glb)')):
+				self.panel.export_3d()
+			doc, binary = mesh_io.read_glb(os.path.join(d, 'view.glb'))
+			self.assertEqual(len(doc['meshes']), sum(len(e.meshes) for e in self.ex.registry))
+			self.assertIn('written to', self.ex.message)
 
 	def test_sections_fold_and_remember(self):
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel, Section

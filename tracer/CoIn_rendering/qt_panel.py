@@ -393,6 +393,13 @@ class ExplorerPanel(QtWidgets.QWidget):
 			c.setEnabled(False)
 			c.setToolTip('The trace did not use the acceleration tree: ray_tracer(..., accel=True) builds it')
 			bl.addWidget(c)
+		b_exp = QtWidgets.QPushButton('Export 3D...')
+		b_exp.setToolTip('Write the scene with its results to a 3D file: ParaView (.vtm, all data), glTF (.glb), '
+			'PLY, OBJ or STL. Faces are the fluxmap cells, coloured as shown, with their flux, area, power and spectra.')
+		b_exp.clicked.connect(self.export_3d)
+		self.export_only = QtWidgets.QCheckBox('Only the selection')
+		self.export_only.setToolTip('Export only the surfaces selected now')
+		bl.addWidget(_row(b_exp, self.export_only))
 		lay.addWidget(box)
 
 		# Exploded view
@@ -466,6 +473,24 @@ class ExplorerPanel(QtWidgets.QWidget):
 
 		ex.listeners.append(self.sync)
 		self.sync()
+
+	def export_3d(self):
+		"""Ask for a file and export the scene (or the selection) there, in the format of the filter chosen."""
+		import os
+		from ray_trace_utils.mesh_io import FORMATS
+		path, chosen = QtWidgets.QFileDialog.getSaveFileName(self, 'Export the 3D scene', 'scene.vtm', export_filters())
+		if not path:
+			return
+		if os.path.splitext(path)[1].lower() not in FORMATS: # the extension of the filter chosen
+			path += next((ext for ext in FORMATS if ext in chosen), '.vtm')
+		QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
+		try:
+			self.ex.export_scene(path, selection=self.export_only.isChecked())
+		except Exception as err:
+			self.ex.message = 'export failed: %s' % err
+			self.ex.update()
+		finally:
+			QtWidgets.QApplication.restoreOverrideCursor()
 
 	def _background_menu(self):
 		ex = self.ex
@@ -1211,6 +1236,11 @@ class SpectrumPanel(QtWidgets.QWidget):
 			self.spectral.write_csv(path, self.spectrum, self.ex.spectral_quantity, self.ex.wl_unit or 'nm')
 			self.ex.message = 'spectrum written to %s' % path
 			self.ex.update()
+
+def export_filters():
+	"""File dialog filters of the 3D formats (mesh_io.FORMATS), the most complete first."""
+	from ray_trace_utils.mesh_io import FORMATS
+	return ';;'.join('%s (*%s)' % (text, ext) for ext, text in FORMATS.items())
 
 def _AssembledObject():
 	from tracer.object import AssembledObject

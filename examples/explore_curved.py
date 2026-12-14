@@ -22,6 +22,9 @@ the start or the end, or custom positions). Groups 1-5: cavity, dish, bunny, flo
 bunny + floor.
 
 	--screenshot FILE   save a picture instead of opening the viewer
+	--export FILE       write the scene with its results to a 3D file (.vtm for ParaView,
+	                    .glb, .ply, .obj, .stl) instead of opening the viewer; the viewer
+	                    exports what it shows from the Scene section (Export 3D...)
 	--rays N            number of rays per beam (default 60000, about 20 s)
 	--no-accel          trace without the Kd-tree acceleration (used by default, so that its
 	                    cells can be shown from the panel's Scene section)
@@ -160,6 +163,7 @@ def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000., spectral=False):
 def main():
 	p = argparse.ArgumentParser(description=__doc__.split('\n')[1])
 	p.add_argument('--screenshot')
+	p.add_argument('--export', help='3D file of the scene and its results (.vtm, .glb, .ply, .obj, .stl)')
 	p.add_argument('--rays', type=int, default=60000)
 	p.add_argument('--level', type=int, default=4, help='bunny level: 4 (948 triangles) or 3 (3851)')
 	p.add_argument('--no-accel', dest='accel', action='store_false',
@@ -185,6 +189,15 @@ def main():
 	print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))
 
 	groups = {'cavity': [cavity], 'dish': [dish], 'bunny': [bunny], 'floor': [floor], 'bunny + floor': [bunny, floor]}
+	if args.export:
+		from ray_trace_utils.scene_export import export_scene
+		bands = None
+		if args.spectra:
+			from tracer.CoIn_rendering.spectral import Bands
+			bands = Bands.even(300*NM, 2500*NM, 22, 'nm')
+		ms = export_scene(args.export, engine, resolution=24, bands=bands)
+		print('%i surface meshes written to %s' % (len(ms), args.export))
+		return
 	r = Renderer(engine, axes=True)
 	kw = dict(groups=groups, resolution=24, rays=True, max_rays=300, label='Absorbed flux (W/m2)')
 	if args.screenshot:
