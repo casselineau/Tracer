@@ -192,11 +192,12 @@ def explorer_meshes(explorer, entries=None, spectra=True):
 		for m in ms:
 			me = shown.get(m.mesh_index)
 			rgb = None
-			if me is not None and me.material.diffuseColor.getNum() >= len(m.faces) \
-					and me.binding.value.getValue() == coin.SoMaterialBinding.PER_FACE:
-				rgb = N.array([c.getValue() for c in me.material.diffuseColor.getValues()])[:len(m.faces)]
-			elif me is not None:
-				rgb = N.tile(N.array(me.material.diffuseColor[0].getValue()), (len(m.faces), 1))
+			if me is not None:
+				shown_rgb = explorer.face_rgb(me) # face-on colours, whatever the lighting
+				if len(shown_rgb) >= len(m.faces) and me.binding.value.getValue() == coin.SoMaterialBinding.PER_FACE:
+					rgb = shown_rgb[:len(m.faces)]
+				else:
+					rgb = N.tile(shown_rgb[0], (len(m.faces), 1))
 			m.colors = rgb if rgb is not None and len(rgb) == len(m.faces) else \
 				N.tile(N.asarray(m.base_color, float).ravel()[:3], (len(m.faces), 1))
 		meshes += ms

@@ -604,7 +604,7 @@ class Renderer(object):
 
 	def explorer(self, groups=None, resolution=None, trans=False, vmin=None, vmax=None, rays=False,
 			max_rays=None, label='Flux', bounding_boxes=None, light_intensity=.35, infinite_size=None,
-			cmap='viridis', lit=False, **ray_kw):
+			cmap='viridis', lit=None, lighting=None, shading=.4, **ray_kw):
 		"""
 		Build the scene for interactive exploration, without opening a window (see explore()).
 		Adds the geometry (with a registry of the drawn surfaces), optionally the rays (not
@@ -634,7 +634,7 @@ class Renderer(object):
 		self.r.addChild(sep)
 		ex = Explorer(registry, groups=groups, vmin=vmin, vmax=vmax, trans=trans, label=label,
 			background=self.background, cmap=cmap, lit=lit, scene_root=self.r, resolution=resolution,
-			infinite_size=infinite_size)
+			infinite_size=infinite_size, lighting=lighting, shading=shading)
 		self.r.insertChild(ex.events, 0)
 		self.r.insertChild(ex.background_node, 0) # gradient background, drawn first
 		self.r.addChild(ex.overlay_node)
@@ -692,9 +692,11 @@ class Renderer(object):
 		panel - with PySide2: show the side panel at start (View > Explorer panel or p shows
 			and hides it). Without PySide2 the viewer opens alone, controlled from the keyboard
 			and the overlay menu.
-		Other arguments go to explorer(): cmap (colour map name), lit (shade fluxmap faces
-		with the scene lights; default False: unlit, colours exactly those of the colour bar),
-		light_intensity, infinite_size, bounding_boxes, and rays() arguments.
+		Other arguments go to explorer(): cmap (colour map name), lighting ('shaded', the
+		default: shaded by the view direction, exact fluxmap colours face-on, smooth normals; 'flat': unlit
+		fluxmaps; 'lights': the scene lights) and shading (depth of 'shaded', default .4), lit
+		(True: 'lights', False: 'flat'), light_intensity, infinite_size, bounding_boxes, and
+		rays() arguments.
 		Returns the Explorer, whose state (selection, group, vmin, vmax) is kept after closing.
 		"""
 		ex = self.explorer(groups, resolution, trans, vmin, vmax, rays, max_rays, label, **kw)

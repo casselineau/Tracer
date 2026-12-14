@@ -268,10 +268,23 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.cmap_combo = QtWidgets.QComboBox()
 		self.cmap_combo.addItems(COLORMAPS)
 		self.cmap_combo.currentTextChanged.connect(lambda name: self._guard(ex.set_cmap, name))
-		self.lit_check = QtWidgets.QCheckBox('Lit')
-		self.lit_check.setToolTip('Shade the flux map with the scene lights (its colours then differ from the colour bar)')
-		self.lit_check.toggled.connect(lambda on: self._guard(ex.set_lit, on))
-		bl.addWidget(_row('Colour map', self.cmap_combo, self.lit_check))
+		bl.addWidget(_row('Colour map', self.cmap_combo))
+		self.light_combo = QtWidgets.QComboBox()
+		for key, text in (('shaded', 'Shaded'), ('flat', 'Flat'), ('lights', 'Scene lights')):
+			self.light_combo.addItem(text, key)
+		self.light_combo.setToolTip('Shaded: faces seen face-on show their exact colour-bar colour, darker at '
+			'grazing angles; smooth normals on curved surfaces.\nFlat: fluxmap colours unlit (exact, '
+			'but no shape cue).\nScene lights: six fixed lights and the headlight (fluxmap colours lighter than '
+			'the colour bar where lit face-on).')
+		self.light_combo.currentIndexChanged.connect(
+			lambda i: self._guard(ex.set_lighting, self.light_combo.itemData(i)))
+		self.shading_spin = QtWidgets.QSpinBox()
+		self.shading_spin.setRange(0, 100)
+		self.shading_spin.setSuffix(' %')
+		self.shading_spin.setToolTip('Shading depth (Shaded lighting): how much darker faces seen edge-on are '
+			'than faces seen face-on (0: flat colours)')
+		self.shading_spin.valueChanged.connect(lambda v: self._guard(ex.set_lighting, shading=v/100.))
+		bl.addWidget(_row('Lighting', self.light_combo, self.shading_spin))
 		self.vmin_ctl = LimitControl('vmin')
 		self.vmax_ctl = LimitControl('vmax')
 		self.vmin_ctl.changed.connect(lambda v: self._guard(ex.set_limits, vmin=v))
@@ -670,7 +683,9 @@ class ExplorerPanel(QtWidgets.QWidget):
 			if self.cmap_combo.findText(ex.cmap) < 0:
 				self.cmap_combo.addItem(ex.cmap)
 			self.cmap_combo.setCurrentText(ex.cmap)
-			self.lit_check.setChecked(ex.lit)
+			self.light_combo.setCurrentIndex(self.light_combo.findData(ex.lighting))
+			self.shading_spin.setValue(int(round(100*ex.shading)))
+			self.shading_spin.setEnabled(ex.lighting == 'shaded')
 			dr = ex.data_range() if shown else None
 			for ctl in (self.vmin_ctl, self.vmax_ctl):
 				ctl.setEnabled(dr is not None)

@@ -30,8 +30,10 @@ ones). Esc clears the selection (it no longer switches modes).
 
 Keys and the colour bar work in both modes once the viewer is attached (Renderer.explore()).
 
-Fluxmap faces are drawn unlit by default, so that their colours are exactly those of the
-colour bar (Renderer.explore(lit=True) shades them with the scene lights).
+Surfaces are shaded by the view direction by default: faces seen face-on show their
+exact fluxmap colour (that of the colour bar), faces seen at grazing angles are darker, and
+curved surfaces get smooth normals (see Explorer.set_lighting(): 'flat' draws the fluxmaps
+unlit, 'lights' under the scene lights).
 
 Explorer holds the state and is driven through click(), key(), mouse_press(), mouse_move(),
 mouse_release() and menu_choose(), which take no Coin events: the callbacks only translate
@@ -223,8 +225,10 @@ class Explorer(object):
 	label - title of the colour bar.
 	background - RGB background colour, for the text colour.
 	cmap - matplotlib colour map name.
-	lit - shade fluxmap faces with the scene lights. False (default): unlit, so that face
-		colours are exactly those of the colour bar.
+	lighting - 'shaded' (default), 'flat' or 'lights' (see set_lighting()); lit=True is
+		'lights', lit=False 'flat' (the earlier options).
+	shading - depth of the 'shaded' lighting, in [0, 1]: colour c*(1 - shading +
+		shading*|cos|) (default .4: 60 % of the colour at grazing angles).
 	scene_root - the scene graph holding the geometry, where surfaces are rebuilt when their
 		resolution changes (set_resolution()).
 	resolution - resolution the geometry was built with (None: each geometry's default).
@@ -250,12 +254,31 @@ class Explorer(object):
 	def LINE_PX(self):
 		return round(1.3*self.font_size)
 
+	# Lighting of the surfaces (see set_lighting()).
+	LIGHTINGS = {
+		'shaded': 'Shaded: colours exact where faces face the view, darker edge-on',
+		'flat': 'Flat: fluxmap colours unlit (no shape cue)',
+		'lights': 'Scene lights (fluxmap colours differ from the colour bar)',
+	}
+	CREASE_ANGLE = .8 # radians: smooth normals across mesh edges up to this angle (shaded, lights)
+
+	@property
+	def lit(self):
+		return self.lighting != 'flat'
+
 	def __init__(self, registry, groups=None, vmin=None, vmax=None, trans=False, label='Flux',
-			background=(.9, .9, .8), cmap='viridis', lit=False, scene_root=None, resolution=None,
-			infinite_size=None):
+			background=(.9, .9, .8), cmap='viridis', lit=None, scene_root=None, resolution=None,
+			infinite_size=None, lighting=None, shading=.4):
 		self.registry = registry
-		self.lit = lit
+		if lighting is None:
+			lighting = 'shaded' if lit is None else ('lights' if lit else 'flat')
+		if lighting not in self.LIGHTINGS:
+			raise ValueError('lighting is one of %s, not %r' % (', '.join(self.LIGHTINGS), lighting))
+		self.lighting = lighting
+		self.shading = float(N.clip(shading, 0., 1.))
 		self._unlit_switches = {}
+		self._shader_switches = {}
+		self._shader = None    # (shader program, depth parameter), made on first use
 		self.build_trans = trans
 		self.trans = trans is True
 		self.label = label
@@ -328,6 +351,8 @@ class Explorer(object):
 		self._build_overlay()
 		self._build_background()
 		self._build_events()
+		for e in self.registry:
+			self._prepare(e)
 		self.update()
 
 	# Selection
@@ -696,6 +721,7 @@ class Explorer(object):
 						lst[i] = new
 			if self.current is old:
 				self.current = new
+			self._prepare(new)
 			self._apply_transparency(new)
 			self._forget_cells(old)
 			self._spec_cells.pop(id(old), None)
@@ -1645,13 +1671,93 @@ class Explorer(object):
 
 	def set_lit(self, lit):
 		"""Shade fluxmap faces with the scene lights (True) or draw their colours unlit (False)."""
-		self.lit = bool(lit)
+		self.set_lighting('lights' if lit else 'flat')
+
+	def set_lighting(self, lighting=None, shading=None):
+		"""
+		Lighting of the surfaces (see LIGHTINGS):
+		- 'shaded' (default): every surface drawn with colour c*(1 - shading + shading*|cos|),
+		  cos between the surface normal and the view direction (a GLSL shader): faces seen
+		  face-on show their exact colour (the colour bar's), faces seen at grazing angles are
+		  darker by the shading depth (0: flat colours, 1: black edge-on); smooth normals
+		  across mesh edges up to CREASE_ANGLE. Independent of the scene lights.
+		- 'flat': fluxmap faces unlit, exactly their colour bar colour (no shape cue); other
+		  surfaces under the scene lights.
+		- 'lights': everything under the six scene lights and the headlight, which add up: the
+		  fluxmap colours are lighter than the colour bar's where lit face-on.
+		"""
+		if lighting is not None:
+			if lighting not in self.LIGHTINGS:
+				raise ValueError('lighting is one of %s, not %r' % (', '.join(self.LIGHTINGS), lighting))
+			self.lighting = lighting
+		if shading is not None:
+			self.shading = float(N.clip(shading, 0., 1.))
 		for e in self.registry:
-			if id(e) in self._colored:
-				for m in e.meshes:
-					if m.flux is not None:
-						self._unlit(m).whichChild = coin.SO_SWITCH_NONE if self.lit else coin.SO_SWITCH_ALL
+			self._prepare(e)
 		self.update()
+
+	# GLSL of the 'shaded' lighting: the face colour (sent by Coin as the vertex colour) times
+	# 1 - depth + depth*|cos|, cos between the (interpolated) normal and the view direction.
+	SHADED_VERTEX = """
+varying vec3 normal_eye; varying vec3 pos_eye; varying vec4 color;
+void main() {
+	normal_eye = gl_NormalMatrix*gl_Normal;
+	pos_eye = (gl_ModelViewMatrix*gl_Vertex).xyz;
+	color = gl_Color;
+	gl_Position = ftransform();
+}"""
+	SHADED_FRAGMENT = """
+uniform float depth; varying vec3 normal_eye; varying vec3 pos_eye; varying vec4 color;
+void main() {
+	float k = abs(dot(normalize(normal_eye), normalize(-pos_eye)));
+	gl_FragColor = vec4(color.rgb*(1.0 - depth + depth*k), color.a);
+}"""
+
+	def _shaded(self, m):
+		"""Switch, first in the mesh's separator, with the shared 'shaded' shader program (made on first use)."""
+		if self._shader is None:
+			sp = coin.SoShaderProgram()
+			vs, fs = coin.SoVertexShader(), coin.SoFragmentShader()
+			for obj, src in ((vs, self.SHADED_VERTEX), (fs, self.SHADED_FRAGMENT)):
+				obj.sourceType = coin.SoShaderObject.GLSL_PROGRAM
+				obj.sourceProgram = src
+			depth = coin.SoShaderParameter1f()
+			depth.name = 'depth'
+			depth.value = self.shading
+			fs.parameter.set1Value(0, depth)
+			sp.shaderObject.set1Value(0, vs)
+			sp.shaderObject.set1Value(1, fs)
+			self._shader = (sp, depth)
+		if id(m) not in self._shader_switches:
+			sw = coin.SoSwitch() # does not isolate its state: the shader applies to the mesh
+			sw.addChild(self._shader[0])
+			sw.whichChild = coin.SO_SWITCH_NONE
+			m.sep.insertChild(sw, 0)
+			self._shader_switches[id(m)] = sw
+		return self._shader_switches[id(m)]
+
+	def _prepare(self, entry):
+		"""Normals, shader and unlit switches of entry's meshes for the current lighting."""
+		if self._shader is not None:
+			self._shader[1].value = self.shading
+		crease = self.CREASE_ANGLE if self.lighting != 'flat' else 0.
+		for m in entry.meshes:
+			for i in range(m.sep.getNumChildren()):
+				c = m.sep.getChild(i)
+				if c.isOfType(coin.SoShapeHints.getClassTypeId()):
+					c.creaseAngle = crease
+			if self.lighting == 'shaded':
+				self._shaded(m).whichChild = coin.SO_SWITCH_ALL
+			elif id(m) in self._shader_switches:
+				self._shader_switches[id(m)].whichChild = coin.SO_SWITCH_NONE
+			if id(m) in self._unlit_switches:
+				self._unlit_switches[id(m)].whichChild = coin.SO_SWITCH_ALL \
+					if self.lighting == 'flat' and id(entry) in self._colored else coin.SO_SWITCH_NONE
+
+	@staticmethod
+	def face_rgb(m):
+		"""The colours mesh m shows where seen face-on: (faces, 3), or (1, 3) for one colour."""
+		return N.array([c.getValue() for c in m.material.diffuseColor.getValues()])
 
 	def transparency_of(self, entry):
 		return self.transparency.get(id(entry.surface), entry.meshes[0].base.get('transparency', 0.))
@@ -1833,7 +1939,7 @@ class Explorer(object):
 					else:
 						m.material.transparency.setValue(m.base.get('transparency', 0.))
 					m.binding.value = coin.SoMaterialBinding.PER_FACE
-					if not self.lit:
+					if self.lighting == 'flat':
 						self._unlit(m).whichChild = coin.SO_SWITCH_ALL
 			elif id(e) in self._colored:
 				for m in e.meshes:

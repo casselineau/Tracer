@@ -270,10 +270,9 @@ class TestExplorer(unittest.TestCase):
 		ex.set_limits(vmin=lo + 1., vmax=hi - 1.)
 		m = p.meshes[0]
 		self.assertEqual(m.binding.value.getValue(), coin.SoMaterialBinding.PER_FACE)
-		got = N.array([tuple(c) for c in m.material.diffuseColor.getValues()])
+		got = ex.face_rgb(m) # shaded (default): diffuse + emissive
 		want = matplotlib.colormaps['viridis'](N.clip((m.flux - lo - 1.)/(hi - lo - 2.), 0., 1.))[:, :3]
 		N.testing.assert_allclose(got, want, atol=1e-6)
-		self.assertEqual(ex._unlit(m).whichChild.getValue(), coin.SO_SWITCH_ALL)
 		# The side plate is coloured on the same scale when it joins the group; leaving it
 		# restores the plain material.
 		ex.key('1')
@@ -283,7 +282,7 @@ class TestExplorer(unittest.TestCase):
 		ex.key('f')
 		self.assertEqual(s.meshes[0].binding.value.getValue(), coin.SoMaterialBinding.OVERALL)
 		self.assertEqual(s.meshes[0].material.diffuseColor.getNum(), 1)
-		self.assertEqual(ex._unlit(s.meshes[0]).whichChild.getValue(), coin.SO_SWITCH_NONE)
+		N.testing.assert_allclose(ex.face_rgb(s.meshes[0]), [s.meshes[0].base['diffuseColor']], atol=1e-6)
 		ex.key('f') # same selection as the group: hidden
 		self.assertEqual(ex.group, [])
 		self.assertEqual(m.binding.value.getValue(), coin.SoMaterialBinding.OVERALL)
@@ -566,16 +565,43 @@ class TestExplorerAppearance(unittest.TestCase):
 		ex.key('f')
 		ex.set_cmap('inferno')
 		m = p.meshes[0]
-		got = N.array([tuple(c) for c in m.material.diffuseColor.getValues()])
+		got = ex.face_rgb(m)
 		norm = (m.flux - ex.vmin)/(ex.vmax - ex.vmin)
 		N.testing.assert_allclose(got, matplotlib.colormaps['inferno'](norm)[:, :3], atol=1e-6)
 		top = tuple(ex._bar_material.diffuseColor[ex._bar_material.diffuseColor.getNum() - 1])
 		N.testing.assert_allclose(top, matplotlib.colormaps['inferno'](1.)[:3], atol=1e-6)
 		with self.assertRaises(KeyError):
 			ex.set_cmap('no such map')
+		want = matplotlib.colormaps['inferno'](norm)[:, :3]
+		# Shaded (default): the exact colours, the shared shader on, smooth normals.
+		self.assertEqual(ex.lighting, 'shaded')
+		N.testing.assert_allclose(ex.face_rgb(m), want, atol=1e-6)
+		self.assertEqual(ex._shaded(m).whichChild.getValue(), coin.SO_SWITCH_ALL)
+		self.assertEqual(int(ex._shaded(m).getChild(0).this), int(ex._shaded(self.entry(self.side).meshes[0]).getChild(0).this))
+		hints = [m.sep.getChild(i) for i in range(m.sep.getNumChildren())
+			if m.sep.getChild(i).isOfType(coin.SoShapeHints.getClassTypeId())]
+		self.assertAlmostEqual(hints[0].creaseAngle.getValue(), ex.CREASE_ANGLE, places=6)
+		ex.set_lighting(shading=.7)
+		self.assertAlmostEqual(ex._shader[1].value.getValue(), .7, places=6)
+		# Flat: unlit fluxmap.
+		ex.set_lighting('flat')
 		self.assertEqual(ex._unlit(m).whichChild.getValue(), coin.SO_SWITCH_ALL)
+		self.assertEqual(ex._shaded(m).whichChild.getValue(), coin.SO_SWITCH_NONE)
+		N.testing.assert_allclose(ex.face_rgb(m), want, atol=1e-6)
+		self.assertEqual(hints[0].creaseAngle.getValue(), 0.)
 		ex.set_lit(True)
+		self.assertEqual(ex.lighting, 'lights')
 		self.assertEqual(ex._unlit(m).whichChild.getValue(), coin.SO_SWITCH_NONE)
+		self.assertEqual(ex._shaded(m).whichChild.getValue(), coin.SO_SWITCH_NONE)
+		self.assertTrue(ex.lit)
+		with self.assertRaises(ValueError):
+			ex.set_lighting('dark')
+		# Rebuilt meshes follow the lighting.
+		ex.set_lighting('shaded')
+		new = ex.set_resolution([p], 6)[0]
+		self.assertEqual(ex._shaded(new.meshes[0]).whichChild.getValue(), coin.SO_SWITCH_ALL)
+		N.testing.assert_allclose(ex.face_rgb(new.meshes[0])[0], matplotlib.colormaps['inferno'](
+			(new.meshes[0].flux[0] - ex.vmin)/(ex.vmax - ex.vmin))[:3], atol=1e-6)
 
 	def test_transparency(self):
 		ex = self.ex
@@ -945,7 +971,7 @@ class TestSpectral(unittest.TestCase):
 		N.testing.assert_allclose(ex.selection_spectrum()['average'], flux[5])
 		ex.key('Escape')
 		self.assertEqual((ex.cells, ex._cell_marks), ({}, {}))
-		self.assertEqual(m.sep.getNumChildren(), 5) # the outline is gone
+		self.assertEqual(m.sep.getNumChildren(), 6) # the outline is gone (shader switch, coordinates, hints, material, binding, faces)
 		# Cells in a box: the four centre cells, seen from above.
 		ex.camera = self.r.set_camera(position=(0., 0., 10.), target=(0., 0., 0.), up=(0., 1., 0.))
 		xy = ex.project_many(N.array([[0., 0., 0.], [.5, .5, 0.]]))
@@ -1150,7 +1176,7 @@ class TestPolychromatic(unittest.TestCase):
 		ex.click(self.e)
 		ex.show_group([self.e])
 		m = self.e.meshes[0]
-		shown = N.array([c.getValue() for c in m.material.diffuseColor.getValues()])[:len(m.cells)]
+		shown = ex.face_rgb(m)[:len(m.cells)]
 		with tempfile.TemporaryDirectory() as d:
 			ms = ex.export_scene(os.path.join(d, 's.vtm'), selection=True)
 			self.assertEqual(len(ms), 1)
@@ -1217,6 +1243,16 @@ class TestQtPanel(unittest.TestCase):
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel
 		self.panel = ExplorerPanel(self.ex)
 
+	def test_lighting_controls(self):
+		p, ex = self.panel, self.ex
+		self.assertEqual(p.light_combo.currentData(), 'shaded')
+		self.assertEqual(p.shading_spin.value(), 40)
+		p.shading_spin.setValue(70)
+		self.assertAlmostEqual(ex.shading, .7)
+		p.light_combo.setCurrentIndex(p.light_combo.findData('flat'))
+		self.assertEqual(ex.lighting, 'flat')
+		self.assertFalse(p.shading_spin.isEnabled())
+
 	def test_export_button(self):
 		import os, tempfile
 		from unittest import mock
@@ -1272,7 +1308,10 @@ class TestQtPanel(unittest.TestCase):
 		e = plate()
 		self.assertEqual(ex.nodes_of(e), (Nodes(4, 'cosine'), Nodes(4)))
 		self.assertEqual(ex.resolution_text(ex.resolution_of(e)), '4 cosine x 4')
-		x = N.reshape(N.array(e.meshes[0].sep.getChild(0).point.getValues()), (5, 5, 3))[:, 0, 0]
+		sep = e.meshes[0].sep
+		coords = next(sep.getChild(i) for i in range(sep.getNumChildren())
+			if sep.getChild(i).isOfType(coin.SoCoordinate3.getClassTypeId()))
+		x = N.reshape(N.array(coords.point.getValues()), (5, 5, 3))[:, 0, 0]
 		N.testing.assert_allclose(x, -1. + 2.*(1. - N.cos(N.pi*N.linspace(0., 1., 5)))/2., atol=1e-6)
 		areas = e.surface.get_geometry_manager().cell_areas(ex.nodes_of(e))
 		N.testing.assert_allclose((e.meshes[0].flux*areas).sum(), total, rtol=1e-9) # the same energy
