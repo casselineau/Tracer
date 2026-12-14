@@ -346,8 +346,10 @@ def face_colors(face_flux, vmin, vmax, trans=False, cmap='viridis'):
 	face_flux = N.asarray(face_flux, dtype=float)
 	norm = colors.Normalize(vmin=vmin, vmax=vmax)
 	rgb = matplotlib.colormaps[cmap](norm(face_flux))[:, :3]
+	bad = ~N.isfinite(face_flux)
+	rgb[bad] = .6 # no value (NaN): grey
 	alpha = None
 	if trans is True:
-		peak = N.amax(face_flux) if len(face_flux) else 0.
-		alpha = 1. - face_flux/peak if peak > 0. else N.zeros(len(face_flux))
+		peak = N.nanmax(face_flux) if len(face_flux) and not bad.all() else 0.
+		alpha = 1. - N.nan_to_num(face_flux)/peak if peak > 0. else N.zeros(len(face_flux))
 	return rgb, alpha

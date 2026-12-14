@@ -342,7 +342,8 @@ class Explorer(object):
 		self.bands = None
 		self.spectral_quantity = 'density'
 		self.wl_unit = None    # 'nm' or 'um' (None: chosen from the data)
-		self.band = None
+		self.band = None       # band shown as fluxmap (flux_view 'band'), else None
+		self.flux_view = dict(kind='total') # what the fluxmaps show (see show_flux_view())
 		self._spec_hits = {}   # id(surface): (surface, hits or None)
 		self._spec_cells = {}  # id(entry): (entry, bands key, [(flux (faces, bands), areas (faces))] per mesh)
 		self._outlines = {}
@@ -442,6 +443,9 @@ class Explorer(object):
 		if not fl or not sum(len(f) for f in fl):
 			return None
 		allf = N.concatenate(fl)
+		allf = allf[N.isfinite(allf)] # NaN: no value (e.g. no mean wavelength without flux)
+		if not len(allf):
+			return None
 		return float(N.amin(allf)), float(N.amax(allf))
 
 	def show_group(self, entries, reset=True):
@@ -726,7 +730,7 @@ class Explorer(object):
 			self._forget_cells(old)
 			self._spec_cells.pop(id(old), None)
 			self._spec_cells.pop(('nodes', id(old)), None)
-			if self.band is not None:
+			if self.flux_view['kind'] != 'total':
 				self._set_band_flux(new)
 			self._colored.discard(id(old))
 			self._outlines.pop(id(old), None)
@@ -1220,8 +1224,14 @@ class Explorer(object):
 		"""Wavelength bands (spectral.Bands, or its text parsed in the current mode and unit)."""
 		self.bands = bands
 		self._spec_cells = {}
-		if self.band is not None:
-			self.show_band(min(self.band, len(bands) - 1))
+		v = dict(self.flux_view)
+		if v['kind'] == 'band':
+			v['band'] = min(v['band'], len(bands) - 1)
+		if v['kind'] == 'weighted' and v.get('weighting') == 'custom' and not isinstance(v.get('weights'), str) \
+				and len(v.get('weights', ())) != len(bands):
+			v = dict(kind='total') # custom weights for other bands
+		if v['kind'] != 'total' or self.flux_view['kind'] != 'total':
+			self._show_view(v, quiet=True)
 		self.message = '%i band%s' % (len(bands), 's' if len(bands) != 1 else '')
 		self.update()
 
@@ -1231,6 +1241,8 @@ class Explorer(object):
 			self.spectral_quantity = quantity
 		if unit is not None:
 			self.wl_unit = unit
+		if self.flux_view['kind'] in ('weighted', 'wavelength', 'mean_wavelength'): # values or units change
+			self._show_view(dict(self.flux_view), quiet=True)
 		self.update()
 
 	def entry_spectra(self, entry):
@@ -1422,42 +1434,145 @@ class Explorer(object):
 		s = e.surface
 		return getattr(s, 'name', None) or '%s %s' % (type(s.get_geometry_manager()).__name__, e.index)
 
+	FLUX_VIEWS = {
+		'total': 'Total flux',
+		'band': 'One band',
+		'wavelength': 'At a wavelength',
+		'weighted': 'Weighted average of the bands',
+		'mean_wavelength': 'Mean wavelength',
+	}
+
 	def show_band(self, k):
 		"""Colour the fluxmaps by the flux in band k (None: the total flux, as traced)."""
-		bands = self.ensure_bands() if k is not None else self.bands
-		if k is not None and (bands is None or not 0 <= k < len(bands)):
-			self.message = 'no band %s' % k
+		return self.show_flux_view('total') if k is None else self.show_flux_view('band', band=k)
+
+	def show_flux_view(self, kind='total', band=None, wavelength=None, weighting='uniform', weights=None):
+		"""
+		What the fluxmaps show, on surfaces with spectral results (others are then plain):
+		- 'total': the absorbed flux, as traced (W/m2; every surface);
+		- 'band': the flux in band number band of the bands (W/m2);
+		- 'wavelength': the spectral flux at wavelength (metres), in W/m2 per wavelength unit:
+		  exact for polychromatic results (their piecewise-linear spectra), for one wavelength
+		  per ray the flux in the band holding it over its width (NaN outside the bands);
+		- 'weighted': the weighted average of the band values (W/m2/unit or W/m2 per band, as
+		  the spectral quantity), weighting 'uniform', 'photopic' (V at the band centres) or
+		  'custom' with weights: one per band, their text, or a CSV file of (wavelength in the
+		  current unit, weight) (see spectral.band_weights());
+		- 'mean_wavelength': the flux-weighted mean wavelength (current unit), exact (NaN, grey,
+		  without flux).
+		"""
+		if kind not in self.FLUX_VIEWS:
+			raise ValueError('flux view is one of %s, not %r' % (', '.join(self.FLUX_VIEWS), kind))
+		return self._show_view(dict(kind=kind, band=band, wavelength=wavelength, weighting=weighting,
+			weights=weights))
+
+	def _unit(self):
+		return self.wl_unit or (self.bands.unit if self.bands is not None else 'nm')
+
+	def _show_view(self, view, quiet=False):
+		from tracer.CoIn_rendering import spectral
+		kind = view['kind']
+		bands = self.ensure_bands() if kind != 'total' else self.bands
+		if kind != 'total' and bands is None:
+			self.message = 'no spectral results'
 			return self.update()
-		self.band = k
+		unit = self._unit()
+		ut = spectral.UNIT_TEXT[unit]
+		try:
+			if kind == 'band':
+				if view['band'] is None or not 0 <= view['band'] < len(bands):
+					raise ValueError('no band %s' % view['band'])
+				label = 'Band %s (W/m\u00b2)' % bands.label(view['band'], unit)
+			elif kind == 'wavelength':
+				if view['wavelength'] is None:
+					raise ValueError('no wavelength given')
+				label = 'Spectral flux at %.6g %s (W/m\u00b2/%s)' % (view['wavelength']/spectral.WL_UNITS[unit], ut, ut)
+			elif kind == 'weighted':
+				view['w'] = spectral.band_weights(bands, view['weighting'], view.get('weights'), unit)
+				if not N.any(view['w']):
+					raise ValueError('the weights add up to 0')
+				name = {'uniform': 'Mean', 'photopic': 'Photopic-weighted mean', 'custom': 'Weighted mean'}[view['weighting']]
+				label = '%s of the bands (%s)' % (name, 'W/m\u00b2 per band' if self.spectral_quantity == 'band'
+					else 'W/m\u00b2/%s' % ut)
+			elif kind == 'mean_wavelength':
+				label = 'Mean wavelength (%s)' % ut
+			else:
+				label = None
+		except (ValueError, OSError) as err:
+			self.message = 'fluxmap: %s' % err
+			return self.update()
+		self.flux_view = view
+		self.band = view['band'] if kind == 'band' else None
 		for e in self.registry:
 			self._set_band_flux(e)
-		if k is None:
+		if label is None:
 			self.label = getattr(self, '_label_total', self.label)
 		else:
 			if not hasattr(self, '_label_total'):
 				self._label_total = self.label
-			self.label = 'Band %s (W/m\u00b2)' % bands.label(k, self.wl_unit)
+			self.label = label
 		self._auto_limits = True
-		group = self.group or self.spectral_entries()
+		group = self.group or (self.spectral_entries() if kind != 'total' else [])
+		if kind != 'total':
+			group = [e for e in group if e.has_flux()] or group
 		self.show_group(group, reset=True)
-		self.message = 'fluxmap: %s' % ('total flux' if k is None else 'band ' + bands.label(k, self.wl_unit))
+		if not quiet:
+			self.message = 'fluxmap: %s' % (label or 'total flux')
 		self.update()
 
 	def _set_band_flux(self, e):
-		"""Set entry's mesh flux to the current band's (or back to the total)."""
+		"""Set entry's mesh flux to what the current flux view shows (None where it has no value)."""
+		from tracer.CoIn_rendering import spectral
 		for m in e.meshes:
 			if not hasattr(m, 'flux_total'):
 				m.flux_total = m.flux
-		if self.band is None:
+		v = self.flux_view
+		kind = v['kind']
+		if kind == 'total':
 			for m in e.meshes:
 				m.flux = m.flux_total
 			return
-		data = self.entry_spectra(e)
-		for k, m in enumerate(e.meshes):
-			if data is not None and data[k] is not None:
-				m.flux = data[k][0][:, self.band]
-			else:
-				m.flux = m.flux_total
+		values = [None]*len(e.meshes)
+		unit = self._unit()
+		scale = spectral.WL_UNITS[unit]
+		if kind == 'mean_wavelength':
+			key = ('mean', id(e))
+			got = self._spec_cells.get(key)
+			if got is None or got[0] is not e:
+				hits = self.spectral_hits(e)
+				cm = spectral.cell_mean_wavelengths(e.surface, self.resolution_of(e), hits) if hits is not None else None
+				got = (e, None, cm)
+				self._spec_cells[key] = got
+			cm = got[2]
+			if cm is not None:
+				for k, m in enumerate(e.meshes):
+					if m.mesh_index < len(cm) and len(cm[m.mesh_index]) > (m.cells.max() if len(m.cells) else -1):
+						values[k] = cm[m.mesh_index][m.cells]/scale
+		elif kind == 'wavelength' and self.spectral_kind([e]) == 'polychromatic':
+			got = self.entry_node_spectra(e)
+			if got is not None:
+				(x, sides), per = got
+				for k, d in enumerate(per):
+					if d is not None:
+						values[k] = spectral.evaluate(x, sides, d[0], [v['wavelength']], [0])[:, 0]*scale
+		else:
+			data = self.entry_spectra(e)
+			bands = self.bands
+			for k, d in enumerate(data or []):
+				if d is None:
+					continue
+				F = d[0] # (faces, bands), W/m2 per band
+				if kind == 'band':
+					values[k] = F[:, v['band']]
+				elif kind == 'wavelength':
+					inside = N.flatnonzero((bands.lo <= v['wavelength']) & (v['wavelength'] < bands.hi))
+					values[k] = F[:, inside[0]]/(bands.widths[inside[0]]/scale) if len(inside) \
+						else N.full(len(F), N.nan)
+				elif kind == 'weighted':
+					Q = spectral.to_quantity(F, bands, self.spectral_quantity, unit)
+					values[k] = spectral.weighted_average(Q, v['w'])
+		for m, val in zip(e.meshes, values):
+			m.flux = val
 
 	# Boxes: boundary boxes, acceleration tree cells
 

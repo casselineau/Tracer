@@ -11,7 +11,9 @@ by the assemblies and objects that hold it. Its faces are the fluxmap cells, wit
   given and the surface has spectral hits;
 - spectrum: the exact spectral flux (W/m2/nm) at the wavelength nodes of polychromatic
   results, one component per node (repeated wavelengths: the values just below and above a
-  jump), with spectra=True.
+  jump), with spectra=True;
+- shown: from the explorer, when its fluxmap shows a spectral view (a band, a wavelength,
+  a weighted average, the mean wavelength), the values shown (field data 'shown': what).
 
 and metadata: surface name, place in the scene, geometry and optics classes, absorbed power,
 the bands and wavelength nodes. Face colours are the fluxmap colours (or the surface colour);
@@ -200,6 +202,10 @@ def explorer_meshes(explorer, entries=None, spectra=True):
 					rgb = N.tile(shown_rgb[0], (len(m.faces), 1))
 			m.colors = rgb if rgb is not None and len(rgb) == len(m.faces) else \
 				N.tile(N.asarray(m.base_color, float).ravel()[:3], (len(m.faces), 1))
+			view = getattr(explorer, 'flux_view', dict(kind='total'))
+			if view['kind'] != 'total' and me is not None and me.flux is not None and len(me.flux) == len(m.faces):
+				m.cell_data['shown'] = N.asarray(me.flux, dtype=float) # what the fluxmap shows
+				m.field_data['shown'] = explorer.label
 		meshes += ms
 	return meshes
 

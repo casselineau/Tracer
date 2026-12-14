@@ -1015,6 +1015,47 @@ class TestSpectral(unittest.TestCase):
 		N.testing.assert_allclose(e.meshes[0].flux, total)
 		self.assertNotIn('Band', ex.label)
 
+	def test_flux_views_one_wavelength_per_ray(self):
+		import matplotlib
+		ex, e = self.ex, self.e
+		ex.set_bands(self.Bands.parse('400:1000:200', 'bands', 'nm'))
+		(flux, areas), = ex.entry_spectra(e)
+		# At a wavelength: its band's flux over the band width (W/m2/nm).
+		ex.show_flux_view('wavelength', wavelength=650e-9)
+		N.testing.assert_allclose(e.meshes[0].flux, flux[:, 1]/200.)
+		self.assertIn('650 nm', ex.label)
+		ex.show_flux_view('wavelength', wavelength=1500e-9) # outside the bands: no value, grey
+		self.assertTrue(N.isnan(e.meshes[0].flux).all())
+		self.assertIsNone(ex.data_range())
+		N.testing.assert_allclose(ex.face_rgb(e.meshes[0]), .6)
+		# Weighted average of the bands, in the spectral quantity.
+		ex.show_flux_view('weighted', weighting='custom', weights='1, 0, 3')
+		N.testing.assert_allclose(e.meshes[0].flux, (flux[:, 0] + 3.*flux[:, 2])/4./200.)
+		ex.set_spectral_quantity('band')
+		N.testing.assert_allclose(e.meshes[0].flux, (flux[:, 0] + 3.*flux[:, 2])/4.)
+		self.assertIn('W/m\u00b2 per band', ex.label)
+		ex.show_flux_view('weighted', weighting='photopic')
+		from tracer.CoIn_rendering.spectral import photopic
+		V = photopic(N.r_[500e-9, 700e-9, 900e-9])
+		N.testing.assert_allclose(e.meshes[0].flux, N.dot(flux, V)/V.sum())
+		N.testing.assert_allclose(photopic(555e-9), 1.019*N.exp(-285.4*.004**2))
+		view = dict(ex.flux_view)
+		ex.show_flux_view('weighted', weighting='custom', weights='1, 2') # 2 weights for 3 bands: refused
+		self.assertIn('2 weights for 3 bands', ex.message)
+		self.assertEqual(ex.flux_view['weighting'], view['weighting'])
+		# Mean wavelength: of the rays' wavelengths, weighted by their absorbed energy.
+		ex.show_flux_view('mean_wavelength')
+		hits = self.plate.get_optics_manager().get_all_hits()
+		x, y = hits[2][0], hits[2][1]
+		inside = (x >= -.5) & (x < 0.) & (y >= 0.) & (y < .5) # cell 6
+		k = list(e.meshes[0].cells).index(6)
+		self.assertAlmostEqual(e.meshes[0].flux[k], N.average(hits[1][inside], weights=hits[0][inside])*1e9, places=6)
+		self.assertEqual(ex.label, 'Mean wavelength (nm)')
+		ex.show_flux_view('total')
+		self.assertIsNone(ex.band)
+		with self.assertRaises(ValueError):
+			ex.show_flux_view('colour')
+
 	def test_polychromatic_split(self):
 		from tracer.CoIn_rendering import spectral
 		wl = N.linspace(400., 1000., 7) # nm
@@ -1042,7 +1083,7 @@ class TestSpectral(unittest.TestCase):
 		p = SpectrumPanel(ex)
 		self.assertEqual(ex.wl_unit, 'nm') # from the data
 		self.assertEqual(ex.bands.text, '400:1000:25') # round edges over the data, about 20 bands
-		self.assertEqual(p.band_box.count(), len(ex.bands) + 1)
+		self.assertEqual(p.band_box.count(), len(ex.bands))
 		p.refresh(force=True)
 		self.assertIn('Select surfaces', p.info.text())
 		ex.click(self.e)
@@ -1058,8 +1099,10 @@ class TestSpectral(unittest.TestCase):
 		p.width.setValue(.1)
 		p.apply_bands()
 		N.testing.assert_allclose(ex.bands.lo, [450e-9, 850e-9])
-		self.assertEqual(p.band_box.count(), 3)
-		p.band_box.setCurrentIndex(2)
+		self.assertEqual(p.band_box.count(), 2)
+		p.view_box.setCurrentIndex(p.view_box.findData('band'))
+		self.assertEqual(ex.band, 0)
+		p.band_box.setCurrentIndex(1)
 		self.assertEqual(ex.band, 1)
 		p.q_band.setChecked(True)
 		self.assertEqual(ex.spectral_quantity, 'band')
@@ -1149,6 +1192,65 @@ class TestPolychromatic(unittest.TestCase):
 		for k in range(len(B)):
 			sel = (fine >= B.lo[k]) & (fine <= B.hi[k])
 			N.testing.assert_allclose(sp['power'][k], N.trapezoid(tf[sel], fine[sel]), rtol=1e-10)
+
+	def test_flux_views_exact(self):
+		import os, tempfile
+		ex, e = self.ex, self.e
+		x, y = self.xyz[0], self.xyz[1]
+		inside = (x >= -.5) & (x < 0.) & (y >= 0.) & (y < .5) # cell 6, 0.25 m2
+		k = list(e.meshes[0].cells).index(6)
+		cell = self.absorbed[:, inside].sum(axis=1)/.25 # W/m2/m at the nodes
+		for lam in (self.wl[5], .5*(self.wl[5] + self.wl[6]), 1234.5e-9):
+			ex.show_flux_view('wavelength', wavelength=lam)
+			self.assertAlmostEqual(e.meshes[0].flux[k], N.interp(lam, self.wl, cell)*1e-9, places=12)
+		# Mean wavelength: exact integral of wl*s over the piecewise-linear spectra.
+		ex.show_flux_view('mean_wavelength')
+		fine = N.linspace(self.wl[0], self.wl[-1], 200001)
+		s = N.interp(fine, self.wl, cell)
+		self.assertAlmostEqual(e.meshes[0].flux[k], N.trapezoid(fine*s, fine)/N.trapezoid(s, fine)*1e9, places=4)
+		# Weights from a CSV curve, interpolated at the band centres.
+		B = ex.ensure_bands()
+		with tempfile.TemporaryDirectory() as d:
+			path = os.path.join(d, 'w.csv')
+			with open(path, 'w') as f:
+				f.write('# wavelength (nm), weight\n300, 0\n3000, 2\n')
+			ex.show_flux_view('weighted', weighting='custom', weights=path)
+		(flux, areas), = ex.entry_spectra(e)
+		w = N.interp(B.centers*1e9, [300., 3000.], [0., 2.], left=0., right=0.) # 0 outside the curve
+		N.testing.assert_allclose(e.meshes[0].flux, N.dot(flux/(B.widths*1e9), w)/w.sum(), rtol=1e-12)
+		# Exported with the 3D scene.
+		with tempfile.TemporaryDirectory() as d:
+			ms = ex.export_scene(os.path.join(d, 's.ply'))
+		N.testing.assert_allclose(ms[0].cell_data['shown'], e.meshes[0].flux)
+		self.assertIn('Weighted mean', ms[0].field_data['shown'])
+
+	def test_flux_view_panel(self):
+		import os
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestPolychromatic.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering.qt_panel import SpectrumPanel
+		ex = self.ex
+		p = SpectrumPanel(ex)
+		p.view_box.setCurrentIndex(p.view_box.findData('wavelength'))
+		self.assertEqual(ex.flux_view['kind'], 'total') # no wavelength typed yet
+		self.assertEqual(p.view_params.currentWidget(), p.wl_edit)
+		p.wl_edit.setText('600')
+		p.wl_edit.returnPressed.emit()
+		self.assertEqual(ex.flux_view['kind'], 'wavelength')
+		self.assertAlmostEqual(ex.flux_view['wavelength'], 600e-9)
+		p.view_box.setCurrentIndex(p.view_box.findData('weighted'))
+		self.assertEqual(ex.flux_view['weighting'], 'uniform')
+		p.weight_box.setCurrentIndex(p.weight_box.findData('custom'))
+		self.assertFalse(p.weight_text.isHidden())
+		p.weight_text.setText(', '.join(['1']*len(ex.bands)))
+		p.weight_text.returnPressed.emit()
+		self.assertEqual(ex.flux_view['weighting'], 'custom')
+		p.view_box.setCurrentIndex(p.view_box.findData('mean_wavelength'))
+		self.assertIn('Mean wavelength', ex.label)
+		p.view_box.setCurrentIndex(p.view_box.findData('total'))
+		self.assertEqual(ex.flux_view['kind'], 'total')
 
 	def test_different_grids(self):
 		from tracer.CoIn_rendering import spectral

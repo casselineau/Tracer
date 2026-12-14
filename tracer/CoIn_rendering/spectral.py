@@ -340,6 +340,82 @@ def cell_node_spectra(surface, resolution, hits=None):
 	grid = node_grid(hits)
 	return grid, _binned(surface, hits, node_density(hits, grid), resolution)
 
+def hit_mean_wavelengths(hits):
+	"""
+	Mean wavelength (metres) of each hit: its wavelength (one per ray), or for polychromatic
+	hits integral(wl*s)/integral(s), exact for s piecewise linear (NaN where integral(s) = 0).
+	"""
+	scale = hits['scale']
+	if hits['kind'] != 'polychromatic':
+		return hits['wavelengths']*scale
+	x, s = hits['wavelengths']*scale, hits['spectra']
+	x0, x1, s0, s1 = x[:-1], x[1:], s[:-1], s[1:]
+	# Per segment: integral of x*s = (x1 - x0)/6*(x0*(2 s0 + s1) + x1*(s0 + 2 s1)).
+	first = N.sum((x1 - x0)/6.*(x0*(2.*s0 + s1) + x1*(s0 + 2.*s1)), axis=0)
+	zeroth = N.sum((x1 - x0)/2.*(s0 + s1), axis=0)
+	return N.divide(first, zeroth, out=N.full_like(first, N.nan), where=zeroth != 0.)
+
+def cell_mean_wavelengths(surface, resolution, hits=None):
+	"""
+	Flux-weighted mean wavelength (metres) of the fluxmap cells of a surface: a list (one per
+	mesh) of arrays, NaN on cells without flux; None without spectral data or a fluxmap.
+	"""
+	hits = spectral_hits(surface) if hits is None else hits
+	if hits is None or not hasattr(surface.get_geometry_manager(), 'get_fluxmap'):
+		return None
+	lam = hit_mean_wavelengths(hits)
+	e = N.where(N.isfinite(lam), hits['energy'], 0.)
+	cells = _binned(surface, hits, N.vstack((e*N.nan_to_num(lam), e)), resolution)
+	return [N.divide(c[:, 0], c[:, 1], out=N.full(len(c), N.nan), where=c[:, 1] != 0.) for c in cells]
+
+def photopic(wavelengths):
+	"""
+	CIE 1924 photopic luminous efficiency V at wavelengths (metres), from the Gaussian
+	approximation V = 1.019 exp(-285.4 (wl[um] - 0.559)^2) (within a few % of the table in
+	the visible; to weigh bands, not for photometry).
+	"""
+	um = N.asarray(wavelengths, dtype=float)*1e6
+	return 1.019*N.exp(-285.4*(um - .559)**2)
+
+# Weightings of band values (see band_weights()).
+WEIGHTINGS = {'uniform': 'Uniform', 'photopic': 'Photopic V(\u03bb)', 'custom': 'Custom...'}
+
+def band_weights(bands, weighting='uniform', custom=None, unit='nm'):
+	"""
+	Weights of the bands: 'uniform' (1 each), 'photopic' (V at the band centres) or 'custom':
+	custom is a list of one weight per band, a text of them ('1, 0.5, ...'), or the path of a
+	CSV file of two columns, wavelength (in unit) and weight, interpolated at the band centres
+	(0 outside it).
+	"""
+	n = len(bands)
+	if weighting == 'uniform':
+		return N.ones(n)
+	if weighting == 'photopic':
+		return photopic(bands.centers)
+	if weighting != 'custom':
+		raise ValueError('weighting is one of %s, not %r' % (', '.join(WEIGHTINGS), weighting))
+	if isinstance(custom, str):
+		import os
+		if os.path.isfile(custom.strip()):
+			d = N.genfromtxt(custom.strip(), delimiter=',', comments='#', invalid_raise=False)
+			d = d[N.all(N.isfinite(d[:, :2]), axis=1)] if d.ndim == 2 else N.zeros((0, 2))
+			if len(d) < 2:
+				raise ValueError('%s: no two columns of numbers (wavelength, weight)' % custom)
+			order = N.argsort(d[:, 0])
+			return N.interp(bands.centers/WL_UNITS[unit], d[order, 0], d[order, 1], left=0., right=0.)
+		custom = parse_numbers(custom)
+	w = N.asarray(custom, dtype=float).ravel()
+	if len(w) != n:
+		raise ValueError('%i weights for %i bands' % (len(w), n))
+	return w
+
+def weighted_average(flux, weights):
+	"""Weighted average over the bands (last axis) of flux (cells, bands)."""
+	weights = N.asarray(weights, dtype=float)
+	if weights.sum() == 0.:
+		raise ValueError('the weights add up to 0')
+	return N.dot(flux, weights)/weights.sum()
+
 def cell_areas(surface, resolution):
 	"""Exact areas of the fluxmap cells (a list, one array per mesh), or None if the geometry does not give them."""
 	g = surface.get_geometry_manager()

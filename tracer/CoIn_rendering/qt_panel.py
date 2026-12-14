@@ -1050,11 +1050,53 @@ class SpectrumPanel(QtWidgets.QWidget):
 
 		row = QtWidgets.QHBoxLayout()
 		row.addWidget(QtWidgets.QLabel('Fluxmap'))
-		self.band_box = QtWidgets.QComboBox()
-		self.band_box.setToolTip('Colour the fluxmaps by the flux in one band')
-		self.band_box.currentIndexChanged.connect(self._band_chosen)
-		row.addWidget(self.band_box, 1)
+		self.view_box = QtWidgets.QComboBox()
+		for key, text in ex.FLUX_VIEWS.items():
+			self.view_box.addItem(text, key)
+		self.view_box.setToolTip('What the fluxmaps of the surfaces with spectral results show:\n'
+			'Total flux: as traced (every surface).\nOne band: the flux in a band (W/m\u00b2).\n'
+			'At a wavelength: the spectral flux there, exact for polychromatic results (one wavelength per '
+			'ray: its band\'s flux over the band width).\nWeighted average of the bands: of the band values '
+			'(W/m\u00b2/nm or per band, as Values), weights uniform, photopic or custom.\n'
+			'Mean wavelength: flux-weighted, exact (grey: no flux).')
+		self.view_box.currentIndexChanged.connect(self._view_chosen)
+		row.addWidget(self.view_box, 1)
 		lay.addLayout(row)
+		# The parameters of the view: a band, a wavelength, a weighting.
+		self.view_params = QtWidgets.QStackedWidget()
+		self.view_params.addWidget(QtWidgets.QWidget()) # none
+		self.band_box = QtWidgets.QComboBox()
+		self.band_box.setToolTip('The band shown')
+		self.band_box.currentIndexChanged.connect(self._band_chosen)
+		self.view_params.addWidget(self.band_box)
+		self.wl_edit = QtWidgets.QLineEdit()
+		self.wl_edit.setPlaceholderText('wavelength, Enter to show')
+		self.wl_edit.setToolTip('Wavelength (in the unit above) of the spectral flux shown')
+		self.wl_edit.returnPressed.connect(self._view_chosen)
+		self.view_params.addWidget(self.wl_edit)
+		w = QtWidgets.QWidget()
+		wl = QtWidgets.QHBoxLayout(w)
+		wl.setContentsMargins(0, 0, 0, 0)
+		self.weight_box = QtWidgets.QComboBox()
+		for key, text in self.spectral.WEIGHTINGS.items():
+			self.weight_box.addItem(text, key)
+		self.weight_box.setToolTip('Weights of the bands: uniform (their mean), photopic V(\u03bb) at the band '
+			'centres, or custom')
+		self.weight_box.currentIndexChanged.connect(self._weighting_chosen)
+		self.weight_text = QtWidgets.QLineEdit()
+		self.weight_text.setPlaceholderText('one weight per band, Enter')
+		self.weight_text.setToolTip('Custom weights: one per band (1, 0.5, ...), or a CSV file of wavelength '
+			'(in the unit above) and weight, interpolated at the band centres')
+		self.weight_text.returnPressed.connect(self._view_chosen)
+		self.weight_file = QtWidgets.QPushButton('CSV...')
+		self.weight_file.setToolTip('A CSV file of wavelength and weight')
+		self.weight_file.clicked.connect(self._weights_file)
+		wl.addWidget(self.weight_box)
+		wl.addWidget(self.weight_text, 1)
+		wl.addWidget(self.weight_file)
+		self.view_params.addWidget(w)
+		self.view_params.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
+		lay.addWidget(self.view_params)
 
 		self.curves = QtWidgets.QCheckBox('One curve per surface (up to %i)' % self.MAX_CURVES)
 		self.curves.setChecked(True)
@@ -1103,13 +1145,75 @@ class SpectrumPanel(QtWidgets.QWidget):
 			self.q_density.setText('W/m\u00b2/%s' % sp.UNIT_TEXT[unit])
 			(self.q_density if ex.spectral_quantity == 'density' else self.q_band).setChecked(True)
 			self.band_box.clear()
-			self.band_box.addItem('Total flux', None)
 			if b is not None:
 				for k in range(len(b)):
 					self.band_box.addItem('Band ' + b.label(k, unit), k)
-			self.band_box.setCurrentIndex(0 if ex.band is None else ex.band + 1)
+			self._sync_view()
 		finally:
 			self._guarding = False
+
+	PARAM_PAGES = {'band': 1, 'wavelength': 2, 'weighted': 3}
+
+	def _sync_view(self):
+		"""The view controls from the explorer's flux view (while guarding)."""
+		ex, sp = self.ex, self.spectral
+		v = ex.flux_view
+		self.view_box.setCurrentIndex(self.view_box.findData(v['kind']))
+		self.view_params.setCurrentIndex(self.PARAM_PAGES.get(v['kind'], 0))
+		if v['kind'] == 'band' and v.get('band') is not None:
+			self.band_box.setCurrentIndex(v['band'])
+		if v.get('wavelength') is not None:
+			self.wl_edit.setText('%.6g' % (v['wavelength']/sp.WL_UNITS[ex.wl_unit or 'nm']))
+		if v['kind'] == 'weighted':
+			self.weight_box.setCurrentIndex(self.weight_box.findData(v.get('weighting', 'uniform')))
+		custom = self.weight_box.currentData() == 'custom'
+		self.weight_text.setVisible(custom)
+		self.weight_file.setVisible(custom)
+
+	def _view_chosen(self, *args):
+		"""Show the view and parameters set in the controls."""
+		if self._guarding:
+			return
+		ex, sp = self.ex, self.spectral
+		kind = self.view_box.currentData()
+		self.view_params.setCurrentIndex(self.PARAM_PAGES.get(kind, 0))
+		kw = {}
+		if kind == 'band':
+			kw['band'] = max(self.band_box.currentIndex(), 0)
+		elif kind == 'wavelength':
+			try:
+				kw['wavelength'] = float(self.wl_edit.text())*sp.WL_UNITS[ex.wl_unit or 'nm']
+			except ValueError:
+				if self.wl_edit.text().strip():
+					ex.message = 'wavelength: a number in %s' % sp.UNIT_TEXT[ex.wl_unit or 'nm']
+					ex.update()
+				self.wl_edit.setFocus()
+				return
+		elif kind == 'weighted':
+			kw['weighting'] = self.weight_box.currentData()
+			if kw['weighting'] == 'custom':
+				if not self.weight_text.text().strip():
+					self.weight_text.setFocus()
+					return
+				kw['weights'] = self.weight_text.text()
+		ex.show_flux_view(kind, **kw)
+		self._guarding = True
+		try:
+			self._sync_view()
+		finally:
+			self._guarding = False
+
+	def _weighting_chosen(self, i):
+		custom = self.weight_box.currentData() == 'custom'
+		self.weight_text.setVisible(custom)
+		self.weight_file.setVisible(custom)
+		self._view_chosen()
+
+	def _weights_file(self):
+		path, _ = QtWidgets.QFileDialog.getOpenFileName(self, 'Weights: wavelength, weight', '', 'CSV (*.csv *.txt);;All (*)')
+		if path:
+			self.weight_text.setText(path)
+			self._view_chosen()
 
 	def _unit_changed(self):
 		if self._guarding:
@@ -1142,9 +1246,8 @@ class SpectrumPanel(QtWidgets.QWidget):
 	def _band_chosen(self, i):
 		if self._guarding or i < 0:
 			return
-		k = self.band_box.itemData(i)
-		if k != self.ex.band:
-			self.ex.show_band(k)
+		if self.view_box.currentData() == 'band' and i != self.ex.band:
+			self.ex.show_band(i)
 
 	def _signature_now(self):
 		ex = self.ex
@@ -1160,7 +1263,7 @@ class SpectrumPanel(QtWidgets.QWidget):
 				unit = self.unit.findData(self.ex.wl_unit or 'nm')
 				if unit != self.unit.currentIndex():
 					self.unit.setCurrentIndex(unit)
-				self.band_box.setCurrentIndex(0 if self.ex.band is None else self.ex.band + 1)
+				self._sync_view()
 			finally:
 				self._guarding = False
 		if self.isVisible():
