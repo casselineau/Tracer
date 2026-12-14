@@ -82,9 +82,21 @@ Doc with renders and measurements: "Backward tracing in Tracer"
 
 ## Spectral and colour
 
-- [ ] Dispersive colour renders take one monochromatic render per wavelength (the prism took
-  31). Hero-wavelength sampling (a few wavelengths per path, with spectral MIS) would give colour
-  in one pass, with dispersion.
+- [ ] **Dispersion with polychromatic rays.** Dispersive colour renders take one monochromatic
+  render per wavelength (the prism took 31), because `Refractive` with material callables
+  refuses polychromatic rays. Plan (2026-12-14), all unbiased, so allowed in exact mode. It
+  replaces hero-wavelength sampling: proxy sampling with a mixture proxy is its full-spectrum
+  form, and neither carries more than one wavelength through a smooth dispersive interface.
+  1. Rough dispersive glass: a dispersive variant of `RoughRefractiveHomogenous` using proxy
+     sampling as in `BRDFTable` (one direction for all wavelengths, weight f(λ)/p_proxy). Use the
+     mixture of the per-wavelength lobes as the proxy, p_mix = (1/n) Σ p_λ. That bounds the
+     weights (f(λ)/p_mix ≤ n f(λ)/p_λ); a single mean-index lobe has unbounded weights in its
+     tails at low roughness. Add a NEE adapter with spectral f_cos and the mixture pdf.
+  2. Smooth dispersive glass: stochastic wavelength collapse instead of refusal. Pick one
+     wavelength from the ray's spectrum and continue monochromatic, with weight 1/probability. A
+     per-band split is the exact alternative if memory allows (see the memory budget). Only rays
+     through such glass lose their spectrum; the rest of the scene stays full-spectrum.
+  3. Validate both against per-wavelength renders (the prism) and against forward tracing.
 - [x] `color_only=True`: XYZ per pixel for renders (74bc3c2). Keep full spectra as the default
   for radiative transfer studies.
 
