@@ -82,21 +82,38 @@ Doc with renders and measurements: "Backward tracing in Tracer"
 
 ## Spectral and colour
 
-- [ ] **Dispersion with polychromatic rays.** Dispersive colour renders take one monochromatic
-  render per wavelength (the prism took 31), because `Refractive` with material callables
-  refuses polychromatic rays. Plan (2026-12-14), all unbiased, so allowed in exact mode. It
-  replaces hero-wavelength sampling: proxy sampling with a mixture proxy is its full-spectrum
-  form, and neither carries more than one wavelength through a smooth dispersive interface.
-  1. Rough dispersive glass: a dispersive variant of `RoughRefractiveHomogenous` using proxy
-     sampling as in `BRDFTable` (one direction for all wavelengths, weight f(λ)/p_proxy). Use the
-     mixture of the per-wavelength lobes as the proxy, p_mix = (1/n) Σ p_λ. That bounds the
-     weights (f(λ)/p_mix ≤ n f(λ)/p_λ); a single mean-index lobe has unbounded weights in its
-     tails at low roughness. Add a NEE adapter with spectral f_cos and the mixture pdf.
-  2. Smooth dispersive glass: stochastic wavelength collapse instead of refusal. Pick one
-     wavelength from the ray's spectrum and continue monochromatic, with weight 1/probability. A
-     per-band split is the exact alternative if memory allows (see the memory budget). Only rays
-     through such glass lose their spectrum; the rest of the scene stays full-spectrum.
-  3. Validate both against per-wavelength renders (the prism) and against forward tracing.
+- [x] **Dispersion with polychromatic rays (2026-12-14).** Unbiased, allowed in exact mode
+  (`tracer/dispersion.py`). It replaces hero-wavelength sampling: proxy sampling with a mixture
+  proxy is its full-spectrum form.
+  1. Smooth dispersive glass (`Refractive`, `RefractiveAbsorbant` with material callables):
+     wavelength collapse. Node j is drawn with probability w_j S_j/E, and the spectrum becomes
+     E/w_j at node j only. Energy is kept exactly, E[S'] = S, and a collapsed ray keeps its node at
+     later interfaces. Absorption is computed per node in dispersive media. Scattering media still
+     refuse polychromatic rays.
+  2. Rough dispersive glass: new `RoughRefractive(material_1, material_2, alpha)`. One direction
+     is sampled per ray, with the indices of a node drawn ∝ w_k S_k. Node k is weighted
+     f_k|cos|/p_mix, with p_mix = Σ c_m p_m (balance heuristic over wavelengths). Wrong-side
+     samples get weight 0, so the mixture density stays exact. `DispersiveRoughAdapter` gives NEE
+     a per-node f_cos and the scalar p_mix for the MIS weights. Per-node values are evaluated in
+     chunks of 8192 rays: peak 231 MB for 100 k rays × 31 nodes (679 MB unchunked).
+  3. Checks (`tests/test_dispersion.py`, `TestDispersion` in `tests/test_backward.py`):
+     - Snell directions and tags per node, exact.
+     - Fresnel transmittance per node within 1.6σ.
+     - Rough angular distributions per node match monochromatic rays (|z| ≤ 2.1).
+     - Glass ball over striped lamps: polychromatic vs one monochromatic camera per node, for smooth,
+       rough and rough + caustic split, all agree. A non-dispersive mutant fails the test (12
+       pixels over 3.5σ at the first node).
+     - Prism 480 × 270, about equal time (295 s vs 254 s): colour means agree within 0.3 %, but the
+       residual noise behind the prism is 1.3× (R) to 1.9× (G, B) higher than with 31 per-node
+       passes. Parts of the image not seen through dispersive glass keep full spectra and stay
+       colour-noise free.
+  Limits: emitters and sensors should be in non-dispersive media (the tally's (n_s/n)² uses the
+  rays' ref_index, given at one wavelength for rays not collapsed). Dispersion is resolved at the
+  grid nodes; refining the grid mid-trace interpolates collapsed spectra.
+- [ ] Lower colour noise behind smooth dispersive glass: draw the collapse node in proportion to
+  S_k times the colour matching functions for colour renders, and stratify the draws over the
+  samples of a pixel. Both stay unbiased (any p_k > 0 where S_k > 0), but a cmf-weighted draw no
+  longer keeps each ray's energy, so make it a rendering option.
 - [x] `color_only=True`: XYZ per pixel for renders (74bc3c2). Keep full spectra as the default
   for radiative transfer studies.
 

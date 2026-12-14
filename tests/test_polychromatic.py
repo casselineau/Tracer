@@ -294,14 +294,18 @@ class TestFresnel(PolychromaticTestCase):
 			R_p, R_s, th = optics.fresnel_conductor(bund.get_directions(), gm.get_normals(), N.full(2, wl), material, n1=1.)
 			N.testing.assert_allclose(out.get_spectra()[i], bund.get_spectra()[i]*(R_p + R_s)/2.)
 
-	def test_dispersive_refraction_rejected(self):
-		bund, L, normal = poly(N.r_[0.], ref_index=N.r_[1.+0j])
+	def test_dispersive_refraction_collapses(self):
+		"""Refractive optics with materials take polychromatic rays, collapsed to one node each (tests/test_dispersion.py)."""
+		from tracer import dispersion
+		bund, L, normal = poly(N.r_[0., .3, .6], ref_index=N.full(3, 1.+0j))
 		gm, sel = hit(bund)
 		for opt in (oc.Refractive(StubMaterial(1.), StubMaterial(1.5)),
 				oc.RefractiveAbsorbant(StubMaterial(1.), StubMaterial(1.5))):
 			with self.subTest(optics=type(opt).__name__):
-				with self.assertRaisesRegex(ValueError, 'does not support polychromatic rays'):
-					opt(gm, bund, sel)
+				out = opt(gm, bund, sel)
+				self.assert_consistent(out)
+				self.assertTrue(N.all(dispersion.single_node(out.get_spectra()) >= 0))
+				N.testing.assert_allclose(out.get_energy(), bund.get_energy()[out.get_parents()])
 
 class TestAttenuation(PolychromaticTestCase):
 	def test_per_wavelength_from_absorption_index(self):

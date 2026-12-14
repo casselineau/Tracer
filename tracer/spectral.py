@@ -11,8 +11,10 @@ Model:
   linear spectra, so the energy is unchanged: grids can be refined on the fly, e.g. when an optics
   whose property is tabulated on its own wavelengths is met (see refine()), or when bundles with
   different grids are concatenated.
-- Polychromatic rays need non-dispersive optics: the ray path must not depend on wavelength. Only
-  the spectral power changes at each interaction.
+- Polychromatic rays share one path: at non-dispersive optics only the spectral power changes at
+  each interaction. Dispersive optics (refractive indices depending on wavelength) collapse the
+  rays to one wavelength (smooth interfaces) or weight each node for a shared sampled direction
+  (rough interfaces): see tracer.dispersion.
 """
 import numpy as N
 

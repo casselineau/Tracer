@@ -32,7 +32,10 @@ memory for the result); keep the spectra for radiative transfer studies.
 Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
 emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin. Monochromatic
 sensors (wavelength=) give the spectral densities at one wavelength, with wavelength-dependent
-optics evaluated there (including dispersive refraction).
+optics evaluated there. Dispersive refraction also works with spectral sensors, in one pass:
+smooth interfaces collapse each ray to one wavelength, rough ones (optics_callables.RoughRefractive)
+keep the spectrum (see tracer.dispersion). Emitters and sensors should be in non-dispersive media
+(the radiance factor (n_sensor/n)**2 uses the rays' ref_index).
 
 Optics are seen by backward tracing through adapters (tracer.backward.bsdf): optics without one
 are treated as delta (correct, no next-event estimation on them). New optics join with

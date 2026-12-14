@@ -714,7 +714,8 @@ class RoughDielectricBSDF(object):
 	microsurface: energy lost to inter-reflections between microfacets is absorbed.
 
 	Arguments:
-	n1, n2 - real refractive indices of the two media (constant: no dispersion).
+	n1, n2 - real refractive indices of the two media (constant; dispersive media give eta_i and
+		eta_o per call instead, see optics_callables.RoughRefractive).
 	alpha - GGX roughness, a number or a function of the incidence angle.
 	G - 'separable' (G1(i) G1(o)) or 'height-correlated' Smith masking-shadowing.
 
@@ -749,14 +750,15 @@ class RoughDielectricBSDF(object):
 	def other_index(self, eta_i):
 		return N.where(N.asarray(eta_i) == self.n1, self.n2, self.n1)
 
-	def evaluate(self, theta_i, theta_o, phi, eta_i=None):
+	def evaluate(self, theta_i, theta_o, phi, eta_i=None, eta_o=None):
 		"""
-		BSDF value (1/sr) for rays coming from the medium of index eta_i (default n1); arguments
-		broadcast together.
+		BSDF value (1/sr) for rays coming from the medium of index eta_i (default n1) towards the
+		medium of index eta_o (default: the other of n1 and n2; given for dispersive media, see
+		optics_callables.RoughRefractive); arguments broadcast together.
 		"""
 		eta_i = self.n1 if eta_i is None else eta_i
-		theta_i, theta_o, phi, eta_i = N.broadcast_arrays(*[N.asarray(a, dtype=float) for a in (theta_i, theta_o, phi, eta_i)])
-		eta_o = self.other_index(eta_i)
+		eta_o = self.other_index(eta_i) if eta_o is None else eta_o
+		theta_i, theta_o, phi, eta_i, eta_o = N.broadcast_arrays(*[N.asarray(a, dtype=float) for a in (theta_i, theta_o, phi, eta_i, eta_o)])
 		alpha = self.alphas(theta_i)
 		w_i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), N.cos(theta_i)])
 		w_o = N.array([N.sin(theta_o)*N.cos(phi), N.sin(theta_o)*N.sin(phi), N.cos(theta_o)])
@@ -777,29 +779,35 @@ class RoughDielectricBSDF(object):
 		f = N.where(refl, N.where(i_h > 0., f_r, 0.), N.where(valid_t, f_t, 0.))
 		return N.where((cos_i > 0.) & (cos_o != 0.), f, 0.)
 
-	def DHR_DHT(self, theta_i, eta_i=None, n_theta=400, n_phi=400):
+	def DHR_DHT(self, theta_i, eta_i=None, n_theta=400, n_phi=400, eta_o=None):
 		"""Directional-hemispherical reflectance and transmittance by Gauss-Legendre quadrature."""
 		out = []
 		for a, b in ((0., N.pi/2.), (N.pi/2., N.pi)):
 			th, wth = _gauss_legendre(a, b, n_theta)
 			ph, wph = _gauss_legendre(0., N.pi, n_phi)
-			f = self.evaluate(theta_i, th[:,None], ph[None,:], eta_i)
+			f = self.evaluate(theta_i, th[:,None], ph[None,:], eta_i, eta_o)
 			out.append(2.*N.sum(f*(N.abs(N.cos(th))*N.sin(th)*wth)[:,None]*wph[None,:]))
 		return tuple(out)
 
-	def value(self, theta_i, o, eta_i):
-		"""evaluate() at local outgoing directions o (3 by n; below the surface: transmission)."""
+	def value(self, theta_i, o, eta_i, eta_o=None):
+		"""
+		evaluate() at local outgoing directions o (3 by ...; below the surface: transmission),
+		broadcast with theta_i and the indices.
+		"""
 		theta_o = N.arccos(N.clip(o[2], -1., 1.))
-		return self.evaluate(theta_i, theta_o, N.arctan2(o[1], o[0]), eta_i)
+		return self.evaluate(theta_i, theta_o, N.arctan2(o[1], o[0]), eta_i, eta_o)
 
-	def pdf(self, theta_i, o, eta_i):
+	def pdf(self, theta_i, o, eta_i, eta_o=None):
 		"""
-		Density per solid angle with which sample_local draws the local direction o (3 by n) for rays
-		coming from the medium of index eta_i: visible normal h, then reflection with probability
-		F(i.h) or refraction, times the Jacobian of o with respect to h.
+		Density per solid angle with which sample_local draws the local direction o (3 by ...) for
+		rays coming from the medium of index eta_i (towards eta_o, default the other index): visible
+		normal h, then reflection with probability F(i.h) or refraction, times the Jacobian of o with
+		respect to h. Directions sampled on the wrong side of the macro-surface (absorbed, weight 0)
+		are not counted.
 		"""
-		theta_i, eta_i = N.broadcast_arrays(N.asarray(theta_i, dtype=float), N.asarray(eta_i, dtype=float))
-		eta_o = self.other_index(eta_i)
+		eta_o = self.other_index(eta_i) if eta_o is None else eta_o
+		theta_i, eta_i, eta_o, _ = N.broadcast_arrays(N.asarray(theta_i, dtype=float), N.asarray(eta_i, dtype=float),
+			N.asarray(eta_o, dtype=float), o[2])
 		alpha = self.alphas(theta_i)
 		cos_i = N.cos(theta_i)
 		i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), cos_i])

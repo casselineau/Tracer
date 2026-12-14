@@ -999,6 +999,101 @@ class TestCaustics(unittest.TestCase):
 		self.assertEqual(backward_trace(engine, cam, [em], nee=True, caustics=100).mode, 'exact')
 		self.assertEqual(backward_trace(engine, cam, [em], nee=True, caustics=100, photons=10, mode='render').mode, 'render')
 
+class TestDispersion(unittest.TestCase):
+	"""
+	Dispersive glass sphere (indices from material callables, see tracer.dispersion) on a lit floor:
+	one polychromatic camera against monochromatic cameras at each node of its grid.
+	"""
+	GRID = N.linspace(400e-9, 700e-9, 4)
+
+	class Glass(object):
+		def m(self, wl):
+			w = N.asarray(wl, dtype=float)*1e6
+			return (1.6 + .06/w**2) + 0j
+
+	class Air(object):
+		def m(self, wl):
+			return N.ones(N.shape(wl), dtype=complex)
+
+	def scene(self, glass):
+		"""Glass ball over a floor of emitting strips (sharp edges, seen through the ball), lamp above."""
+		spec = (self.GRID, N.ones(len(self.GRID)))
+		lamp = Surface(RoundPlateGM(.3), oc.LambertianReceiver(1.), location=N.r_[-.6, 0., 2.])
+		ball = Surface(SphericalGM(.4), glass, location=N.r_[0., 0., .45])
+		surfs = [lamp, ball]
+		ems = [SurfaceEmitter(lamp, exitance=1000., side='back', spectrum=spec)]
+		for k in range(-6, 7):
+			strip = Surface(RectPlateGM(.15, 3.), oc.Lambertian(.3), location=N.r_[.15*k, 0., 0.])
+			surfs.append(strip)
+			if k % 2 == 0:
+				ems.append(SurfaceEmitter(strip, radiance=50., spectrum=spec))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in surfs]))
+		return engine, ems
+
+	def camera(self, **kw):
+		"""The ball fills the frame."""
+		return PinholeCamera(N.r_[0., -.9, 1.6], N.r_[0., 0., .45], up=(0., 0., 1.), height_angle=.45,
+			resolution=(6, 4), spp=120, ref_index=1., **kw)
+
+	def check(self, glass, seed, **kw):
+		engine, ems = self.scene(glass)
+		nb = 10
+		N.random.seed(seed)
+		P = N.array([backward_trace(engine, self.camera(spectral_grid=self.GRID), ems, nee=True, reps=30, roulette=.05,
+			**kw).spectral for i in range(nb)])
+		pm, ps = P.mean(0), P.std(0, ddof=1)/N.sqrt(nb)
+		ref = []
+		for k, lam in enumerate(self.GRID):
+			M = N.array([backward_trace(engine, self.camera(wavelength=lam), ems, nee=True, reps=30, roulette=.05).radiance
+				for i in range(nb)])
+			mm, ms = M.mean(0), M.std(0, ddof=1)/N.sqrt(nb)
+			ref.append((mm, ms))
+			z = (pm[..., k] - mm)/N.hypot(ps[..., k], ms)
+			self.assertLessEqual(N.sum(N.abs(z) > 3.5), 1, (k, kw))
+			self.assertAlmostEqual(pm[..., k].sum()/mm.sum(), 1., delta=4.*N.sqrt((ps[..., k]**2).sum() + (ms**2).sum())/mm.sum())
+		# the nodes differ (the test sees dispersion): first and last node apart somewhere
+		(a, sa), (b, sb) = ref[0], ref[-1]
+		self.assertGreater(N.max(N.abs(a - b)/N.hypot(sa, sb)), 5.)
+
+	def test_smooth(self):
+		self.check(oc.Refractive(self.Air(), self.Glass()), 61)
+
+	def test_rough(self):
+		self.check(oc.RoughRefractive(self.Air(), self.Glass(), alpha=.2), 62)
+
+	def test_rough_caustics(self):
+		"""Caustic split through rough dispersive glass (light traced connections per node)."""
+		self.check(oc.RoughRefractive(self.Air(), self.Glass(), alpha=.2), 63, caustics=20000)
+
+	def test_adapter_pdf(self):
+		"""The adapter's density is the optics' mixture density: MIS weights see what was sampled."""
+		opt = oc.RoughRefractive(self.Air(), self.Glass(), alpha=.3)
+		a = bsdf.adapter_for(opt)
+		self.assertIsInstance(a, bsdf.DispersiveRoughAdapter)
+		from tracer.sources import make_polychromatic
+		n = 200000
+		d = N.tile(N.c_[[N.sin(.5), 0., -N.cos(.5)]], (1, n))
+		b = RayBundle(N.tile(N.c_[[0., 0., 1.]], (1, n)), d, energy=N.ones(n), ref_index=N.ones(n, dtype=complex))
+		make_polychromatic(b, self.GRID, N.r_[1., 2., 1.5, .5])
+		from tracer.flat_surface import FlatGeometryManager
+		gm = FlatGeometryManager()
+		gm.find_intersections(N.eye(4), b)
+		sel = N.arange(n)
+		gm.select_rays(sel)
+		N.random.seed(64)
+		out = opt(gm, b, sel)
+		a.prepare(b, sel)
+		normals = N.tile(N.c_[[0., 0., 1.]], (1, n))
+		w = out.get_directions()
+		ok = out.get_energy() > 0.
+		# importance weights f_cos/pdf per node reproduce the optics' spectra, once the radiance
+		# factor of f_cos for transmission, (n_a/n_light)**2, is taken out
+		fc = a.f_cos(d, w, normals)
+		p = a.pdf(d, w, normals)
+		eta_o = self.Glass().m(self.GRID).real[:,None]
+		fc = N.where(w[2] < 0., fc*eta_o**2, fc)
+		N.testing.assert_allclose((b.get_spectra()*fc/p)[:, ok], out.get_spectra()[:, ok], rtol=1e-9)
+
 class TestRender(unittest.TestCase):
 	def test_bands(self):
 		"""Banded renders cover the whole image: a camera seeing an emitter of radiance L gets L everywhere."""

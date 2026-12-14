@@ -2,7 +2,7 @@
 # A collection of callables and tools for creating them, that may be used for
 # the optics-callable part of a Surface object.
 
-from tracer import optics, ray_bundle, sources, spectral
+from tracer import optics, ray_bundle, sources, spectral, dispersion
 from tracer import reflectance as rf, brdf
 from tracer.reflectance import Constant, Angular, Spectral, AngularSpectral, FresnelConductor, SlopeError, \
 	Specular, Diffuse, SpecularDiffuse, SemiDiffuse
@@ -33,8 +33,9 @@ the order energy, spectral, location, directions. Aliases: Receiver = Location +
 Directional + Location + Absorber, Transmitter = Location + Scatterer.
 
 Not done yet: refractive optics and volume (absorbing, scattering) media in the same part-based form;
-spectrally dependent scattering (mu_s(lambda), g(lambda)); refractive optics with wavelength dependent
-materials reject polychromatic rays (dispersion).
+spectrally dependent scattering (mu_s(lambda), g(lambda)); scattering media with wavelength dependent
+materials reject polychromatic rays. Refractive and RoughRefractive (wavelength dependent materials)
+take polychromatic rays: see tracer.dispersion.
 """
 def copy_optical_manager(opt):
 	'''
@@ -369,6 +370,97 @@ class RoughRefractiveHomogenous(object):
 		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
 			direction=rf.to_global(t, b, n, w_o), ref_index=N.where(trans, eta_o, eta_i))
 
+def _chunks(n, size):
+	"""Slices covering range(n) in pieces of at most size."""
+	return [slice(i, min(i + size, n)) for i in range(0, n, size)]
+
+class RoughRefractive(object):
+	"""
+	Rough interface between two transparent media given by material callables (optics_callables
+	Refractive): GGX microfacet reflection and refraction as RoughRefractiveHomogenous, with refractive
+	indices depending on wavelength (dispersion).
+
+	Monochromatic rays use the indices at their wavelength. Polychromatic rays stay polychromatic:
+	one direction is sampled for the whole spectrum with the indices of a node drawn in proportion
+	to its share of the ray energy, and each node k is weighted f_k |cos theta_o| / p_mix, where
+	f_k is the BSDF with the indices of node k and p_mix the mixture of the nodes' sampling densities
+	(proxy sampling with a mixture proxy, unbiased; see tracer.dispersion). Rays collapsed to one
+	wavelength (by a smooth dispersive interface) are sampled exactly for it.
+
+	Absorption in the media is not modelled (real parts of the indices). The rays' ref_index follows
+	the convention of tracer.dispersion for polychromatic rays.
+
+	material_1, material_2 - objects with m(wavelengths) (complex refractive index).
+	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
+	normals - optional SlopeError of the macro-surface.
+	"""
+	def __init__(self, material_1, material_2, alpha=0.1, G='separable', normals=None):
+		self._materials = [material_1, material_2]
+		self.model = brdf.RoughDielectricBSDF(1., 1.5, alpha, G) # indices given at each call
+		self.normals = normals
+
+	def indices(self, rays, selector):
+		"""
+		Indices of the incident and the other media: (n_wl, n) arrays at the grid nodes for
+		polychromatic rays, (n,) at the rays' wavelengths otherwise; and the incident media (0 or 1).
+		"""
+		mats = self._materials
+		if spectral.is_polychromatic(rays):
+			grid = rays.spectral_grid
+			side = dispersion.media(mats, rays.get_ref_index(selector), rays.get_spectra(selector), grid)
+			return dispersion.node_indices(mats, side, grid), dispersion.node_indices(mats, 1 - side, grid), side
+		wl = rays.get_wavelengths(selector)
+		side = dispersion.mono_media(mats, rays.get_ref_index(selector), wl)
+		m = [N.real(N.asarray(mat.m(wl))*N.ones(len(selector))) for mat in mats]
+		return N.where(side == 0, m[0], m[1]), N.where(side == 0, m[1], m[0]), side
+
+	CHUNK = 8192 # rays per evaluation of the per-node quantities (memory: about 30 arrays of chunk x nodes)
+
+	def mixture_pdf(self, theta_i, o, eta_i, eta_o, c):
+		"""Density of the sampled directions o (3, n): sum over the nodes of c_k pdf_k (n,)."""
+		out = N.empty(o.shape[1])
+		for s in _chunks(o.shape[1], self.CHUNK):
+			out[s] = N.sum(c[:,s]*self.model.pdf(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s]), axis=0)
+		return out
+
+	def node_values(self, theta_i, o, eta_i, eta_o):
+		"""BSDF values (n_wl, n) at the directions o (3, n) with each node's indices."""
+		out = N.empty(eta_i.shape)
+		for s in _chunks(o.shape[1], self.CHUNK):
+			out[:,s] = self.model.value(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s])
+		return out
+
+	def __call__(self, geometry, rays, selector):
+		if len(selector) == 0:
+			return RayBundle().empty_bund()
+		hit = rf.Hit(geometry, rays, selector)
+		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
+		eta_i, eta_o, side = self.indices(rays, selector)
+		mats = self._materials
+		if not hit.polychromatic:
+			w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
+			wl = rays.get_wavelengths(selector)
+			out_side = N.where(trans, 1 - side, side)
+			tag = N.where(out_side == 0, mats[0].m(wl), mats[1].m(wl))
+			return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
+				direction=rf.to_global(t, b, n, w_o), ref_index=tag)
+		ray = N.arange(hit.n)
+		c = dispersion.node_probabilities(hit.spectra, hit.grid)
+		k = dispersion.draw_nodes(c)
+		w_o, g, trans = self.model.sample_local(w_i, eta_i[k, ray], eta_o[k, ray])
+		theta_i = N.arccos(N.clip(cos_i, -1., 1.))
+		f = self.node_values(theta_i, w_o, eta_i, eta_o) # (n_wl, n)
+		p = self.mixture_pdf(theta_i, w_o, eta_i, eta_o, c)
+		# samples on the wrong side of the macro-surface (g = 0) are absorbed, as for one wavelength
+		ok = (g > 0.) & (p > 0.)
+		weight = N.where(ok[None,:], f*N.abs(w_o[2])[None,:]/N.where(ok, p, 1.)[None,:], 0.)
+		spectra = hit.spectra*weight
+		out_side = N.where(trans, 1 - side, side)
+		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
+			direction=rf.to_global(t, b, n, w_o), ref_index=dispersion.tags(mats, out_side, spectra, hit.grid))
+
 class PeriodicBoundary(object):
 	'''
 	The ray intersections incident on the surface are translated by a given period in the direction of the surface normal, creating a perdiodic boundary condition.
@@ -409,6 +501,10 @@ class Refractive(object):
 	"""
 	Represents the optics of a surface bordering media with refractive indices defined by a material callable form the optical_constants module on each side. The specific index in which a
 	refracted ray moves is determined by toggling between the two possible materials.
+
+	Polychromatic rays are collapsed to one wavelength of their grid each (drawn in proportion to
+	its share of the ray energy, unbiased), then refracted or reflected for it: dispersion, see
+	tracer.dispersion (also for the ref_index of polychromatic rays in dispersive media).
 	"""
 
 	def __init__(self, material_1, material_2, single_ray=True, sigma=None):
@@ -438,8 +534,24 @@ class Refractive(object):
 		return N.where(m1 == mat_0, self._materials[1].m(wavelengths), mat_0)
 
 	def _get_ray_data(self, rays, selector):
-		reject_polychromatic(self, rays, 'the refractive indices of its materials depend on wavelength, '
-			'so the ray paths do (dispersion); use the Homogenous refractive optics with fixed indices')
+		"""
+		Directions, wavelengths, refractive index of the medium the rays are in, and energies.
+		Polychromatic rays are collapsed to one wavelength each (unbiased, see tracer.dispersion):
+		the new spectra are kept in self._collapsed for the outgoing bundles.
+		"""
+		self._collapsed = None
+		if spectral.is_polychromatic(rays):
+			if isinstance(self, Scattering):
+				reject_polychromatic(self, rays, 'scattering media with dispersive interfaces are not '
+					'implemented for polychromatic rays')
+			grid = rays.spectral_grid
+			spectra = rays.get_spectra(selector)
+			side = dispersion.media(self._materials, rays.get_ref_index(selector), spectra, grid)
+			j, collapsed = dispersion.collapse(spectra, grid)
+			wavelengths = grid[j]
+			m1 = N.where(side == 0, self._materials[0].m(wavelengths), self._materials[1].m(wavelengths))
+			self._collapsed = collapsed
+			return rays.get_directions(selector), wavelengths, m1, rays.get_energy(selector)
 		return rays.get_directions(selector), rays.get_wavelengths(selector), rays.get_ref_index(selector), rays.get_energy(selector)
 
 	def _get_geom_data(self, geometry):
@@ -457,9 +569,20 @@ class Refractive(object):
 		refr, out_dirs = optics.refractions(N.real(m1), N.real(m2), directions, normals)
 		return refr, out_dirs, m2, normals
 
-	def _make_output_refraction_bundles(self, inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2):
+	def _make_output_refraction_bundles(self, inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2, m1=None):
 		# The output bundle is generated by stacking together the reflected and
 		# refracted rays in that order.
+		# Polychromatic rays collapsed to one wavelength (see _get_ray_data): their new spectra, and
+		# for the reflected rays the index of their medium at that wavelength (m1).
+		spectra, self._collapsed = getattr(self, '_collapsed', None), None
+		def kw(mask, reflected):
+			out = {}
+			if spectra is not None:
+				out['spectra'] = spectra[:, mask]
+				if reflected:
+					out['ref_index'] = m1[mask]
+			return out
+		allr = N.ones(len(selector), dtype=bool)
 		if self._single_ray:
 			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
 			refl = N.random.uniform(size=R.shape) <= R
@@ -473,17 +596,18 @@ class Refractive(object):
 			if len(sel_refl)>0:
 				reflected_rays = rays.inherit(sel_refl, vertices=inters[:, refl],
 					direction=optics.reflections(directions[:, refl], normals[:, refl]),
-					energy=energy[refl], parents=selector[refl])
+					energy=energy[refl], parents=selector[refl], **kw(refl, True))
 			if len(sel_refr)>0:
 				refracted_rays = rays.inherit(sel_refr, vertices=inters[:, ~refl],
-					direction=dirs_refr, parents=selector[~refl], energy=energy[~refl], ref_index=m2[~refl])
-			# With R independent of wavelength, the chosen branch carries the whole spectrum unchanged (unbiased).
+					direction=dirs_refr, parents=selector[~refl], energy=energy[~refl], ref_index=m2[~refl], **kw(~refl, False))
+			# With R independent of wavelength (or polychromatic rays collapsed to one wavelength), the
+			# chosen branch carries the whole spectrum unchanged (unbiased).
 		else:
 			reflected_rays = rays.inherit(selector, vertices=inters,
-				direction=optics.reflections(directions, normals), energy=energy*R, parents=selector)
+				direction=optics.reflections(directions, normals), energy=energy*R, parents=selector, **kw(allr, True))
 			scale_spectra(reflected_rays, R)
 			refracted_rays = rays.inherit(selector[refr], vertices=inters[:, refr],
-				direction=out_dirs, parents=selector[refr], energy=energy[refr]*(1. - R[refr]), ref_index=m2[refr])
+				direction=out_dirs, parents=selector[refr], energy=energy[refr]*(1. - R[refr]), ref_index=m2[refr], **kw(refr, False))
 			scale_spectra(refracted_rays, 1. - R[refr])
 		return reflected_rays, refracted_rays
 
@@ -493,7 +617,7 @@ class Refractive(object):
 		R = N.ones(len(wavelengths))
 		R[refr] = optics.fresnel(directions[:, refr], normals[:, refr], m1[refr], m2[refr])
 		# Make output bundle
-		return self._make_output_refraction_bundles(inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2)
+		return self._make_output_refraction_bundles(inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2, m1)
 
 	def __call__(self, geometry, rays, selector):
 		if len(selector) == 0:
@@ -548,6 +672,16 @@ class Absorbant(object):
 		self._attenuate(previous_bundle, new_bundle, path_ends)
 		self.spectral_attenuations = spectra_before - new_bundle.get_spectra() if poly else None
 
+	def _dispersive(self):
+		"""Media given by material callables (refractive indices depending on wavelength)."""
+		return getattr(self, '_materials', None) is not None and not hasattr(self, '_ref_idxs')
+
+	def _parent_media(self, previous_bundle, parents, grid=None):
+		"""Material (0 or 1) of the medium the parent polychromatic rays travelled through."""
+		# the parents' own grid: their ref_index follows the convention on it
+		return dispersion.media(self._materials, previous_bundle.get_ref_index(parents),
+			previous_bundle.get_spectra(parents), previous_bundle.spectral_grid)
+
 	def _attenuate(self, previous_bundle, new_bundle, path_ends=None):
 		parents = new_bundle.get_parents()
 		prev_inters = previous_bundle.get_vertices(parents)
@@ -558,8 +692,14 @@ class Absorbant(object):
 		if self.a_c is None and spectral.is_polychromatic(new_bundle):
 			# Per wavelength: the medium's absorption index k gives exp(-4 pi k s / lambda) at
 			# each node of the spectral grid.
-			k = previous_bundle.get_ref_index(parents).imag
-			transmittance = N.exp(-4.*N.pi*path_lengths[None,:]*k[None,:]/new_bundle.spectral_grid[:,None])
+			grid = new_bundle.spectral_grid
+			k = previous_bundle.get_ref_index(parents).imag[None,:]
+			if self._dispersive():
+				# Dispersive media: k at each node of the medium travelled (the parent rays' medium;
+				# see tracer.dispersion), the rays' ref_index giving it at one wavelength only.
+				side = self._parent_media(previous_bundle, parents, grid)
+				k = N.array([N.imag(N.asarray(m.m(grid))*N.ones(len(grid))) for m in self._materials])[side].T
+			transmittance = N.exp(-4.*N.pi*path_lengths[None,:]*k/grid[:,None])
 			energy = new_bundle.get_energy()
 			scale_spectra(new_bundle, transmittance)
 			self.attenuations = energy - new_bundle.get_energy()
@@ -571,6 +711,8 @@ class Absorbant(object):
 			if len(self.a_c)>1:
 				if hasattr(self, '_ref_idxs'):
 					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==self._ref_idxs[1], dtype=int)
+				elif spectral.is_polychromatic(previous_bundle):
+					which = self._parent_media(previous_bundle, parents, new_bundle.spectral_grid)
 				else:
 					ref_1 = self._materials[1].m(new_bundle.get_wavelengths())
 					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==ref_1, dtype=int)
