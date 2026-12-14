@@ -32,6 +32,9 @@ bunny + floor.
 	                    ray) on spectral optics: a dish mirror absorbing the UV, a green specular
 	                    coating on the bunny; the panel's Spectrum tab plots the spectra of the
 	                    selected surfaces or cells (Ctrl+click, Ctrl+drag in select mode)
+	All optics record the incident directions of their hits (Directional optics): the
+	Directions tab shows where the absorbed light came from and can keep only some
+	directions in the spectra and fluxmaps.
 	--polychromatic     every ray carries the sun's spectrum (5778 K blackbody, 45 nodes
 	                    from 300 to 2500 nm, piecewise linear) on polychromatic optics: a grey
 	                    dish mirror, a selective absorber in the cavity, green paint on the
@@ -74,24 +77,24 @@ GREY = (N.r_[300., 2500.]*NM, N.r_[.5, .5])
 def paint(table):
 	"""Lambertian polychromatic receiver absorbing table = (wavelengths, absorptances), at any incidence."""
 	wl, a = table
-	return oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver(
+	return oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticDirectionalPolychromaticReceiver(
 		N.repeat([0., N.pi/2.], len(wl)), N.tile(a, 2), N.tile(wl, 2))
 
 def lambertian(absorptance, spectral, table=None):
 	if spectral == 'polychromatic':
 		return paint(table if table is not None else (GREY[0], N.r_[absorptance, absorptance]))
-	return oc.LambertianSpectralReceiver(absorptance) if spectral else oc.LambertianReceiver(absorptance)
+	return oc.LambertianDirectionalSpectralReceiver(absorptance) if spectral else oc.LambertianDirectionalReceiver(absorptance)
 
 def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3, spectral=False):
 	"""Parabolic dish at the origin (axis +z) and a cavity receiver with its aperture at the focus."""
 	R = diameter/2.
 	depth = R**2/(4.*focal_length)
 	if spectral == 'polychromatic':
-		mirror = oc.ReflectivePolychromaticReceiver(.05)
+		mirror = oc.ReflectiveDirectionalPolychromaticReceiver(.05)
 	elif spectral:
-		mirror = oc.Reflective_spectralSpectralReceiver(MIRROR[1], MIRROR[0])
+		mirror = oc.Reflective_spectralDirectionalSpectralReceiver(MIRROR[1], MIRROR[0])
 	else:
-		mirror = oc.ReflectiveReceiver(.05)
+		mirror = oc.ReflectiveDirectionalReceiver(.05)
 	dish = AssembledObject(surfs=[Surface(ParabolicDishGM(diameter, focal_length), mirror,
 		name='dish')], bounds=[BoundaryBox([[-R, -R, -.01], [R, R, depth + .01]])], name='dish')
 	f = focal_length
@@ -117,9 +120,9 @@ def bunny_on_floor(x0=3.5, scale=4., level=4, spectral=False):
 	if spectral == 'polychromatic':
 		coat = paint(GREEN_PAINT)
 	elif spectral:
-		coat = oc.Reflective_spectralSpectralReceiver(GREEN[1], GREEN[0])
+		coat = oc.Reflective_spectralDirectionalSpectralReceiver(GREEN[1], GREEN[0])
 	else:
-		coat = oc.LambertianReceiver(.7)
+		coat = oc.LambertianDirectionalReceiver(.7)
 	bunny = TriangulatedSurface(v, f, coat, transform=N.dot(translate(x0, 0., 0.), rotx(N.pi/2)),
 		copy_optics=True, name='bunny')
 	bunny.add_boundary(BoundaryBox([v.min(axis=0) - .01, v.max(axis=0) + .01])) # in the bunny's frame

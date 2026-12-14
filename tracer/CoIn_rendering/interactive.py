@@ -344,6 +344,7 @@ class Explorer(object):
 		self.wl_unit = None    # 'nm' or 'um' (None: chosen from the data)
 		self.band = None       # band shown as fluxmap (flux_view 'band'), else None
 		self.flux_view = dict(kind='total') # what the fluxmaps show (see show_flux_view())
+		self.direction_filter = None # dict(theta=(lo, hi), phi=None or (lo, hi)) radians: only these directions
 		self._spec_hits = {}   # id(surface): (surface, hits or None)
 		self._spec_cells = {}  # id(entry): (entry, bands key, [(flux (faces, bands), areas (faces))] per mesh)
 		self._outlines = {}
@@ -729,7 +730,8 @@ class Explorer(object):
 			self._apply_transparency(new)
 			self._forget_cells(old)
 			self._spec_cells.pop(id(old), None)
-			self._spec_cells.pop(('nodes', id(old)), None)
+			for key in [k for k in self._spec_cells if isinstance(k, tuple) and k[1] == id(old)]:
+				del self._spec_cells[key] # node spectra, mean wavelengths, directions...
 			if self.flux_view['kind'] != 'total':
 				self._set_band_flux(new)
 			self._colored.discard(id(old))
@@ -1190,14 +1192,144 @@ class Explorer(object):
 	# Spectra
 
 	def spectral_hits(self, entry):
-		"""spectral.spectral_hits() of entry's surface, cached (None: no spectral data)."""
+		"""
+		spectral.spectral_hits() of entry's surface, cached (None: no spectral data); with a
+		direction filter, the energy of the hits from other directions is 0 (None for
+		surfaces whose optics do not record directions).
+		"""
 		from tracer.CoIn_rendering import spectral
 		s = entry.surface
 		got = self._spec_hits.get(id(s))
 		if got is None or got[0] is not s:
 			got = (s, spectral.spectral_hits(s))
 			self._spec_hits[id(s)] = got
-		return got[1]
+		hits = got[1]
+		if hits is None or self.direction_filter is None:
+			return hits
+		mask = self.direction_mask(entry)
+		if mask is None or len(mask) != len(hits['energy']):
+			return None
+		return dict(hits, energy=hits['energy']*mask)
+
+	# Directions of the absorbed light (see directional.py)
+
+	def has_directions(self):
+		return any(self.entry_angles(e) is not None for e in self.registry)
+
+	def entry_angles(self, entry):
+		"""
+		dict(theta, phi (radians, see directional.py), mesh (index in entry.meshes), face (drawn
+		face index), energy) of the hits of entry's surface, or None if its optics do not
+		record directions; cached until the mesh is rebuilt.
+		"""
+		from tracer.CoIn_rendering import directional
+		key = ('dir', id(entry))
+		got = self._spec_cells.get(key)
+		if got is not None and got[0] is entry:
+			return got[2]
+		hits = directional.direction_hits(entry.surface)
+		out = None
+		if hits is not None and entry.meshes:
+			C, Nn, T, owner, face = [], [], [], [], []
+			for k, m in enumerate(entry.meshes):
+				coords = next(m.sep.getChild(i) for i in range(m.sep.getNumChildren())
+					if m.sep.getChild(i).isOfType(coin.SoCoordinate3.getClassTypeId()))
+				P = N.array([tuple(p) for p in coords.point.getValues()])
+				quads = N.reshape(m.coord_index, (-1, 5))[:, :4]
+				n, t = directional.mesh_frames(P, quads)
+				C.append(m.centers)
+				Nn.append(n)
+				T.append(t)
+				owner.append(N.full(len(quads), k))
+				face.append(N.arange(len(quads)))
+			frame = getattr(entry.surface, '_temp_frame', None)
+			if frame is None:
+				frame = self.frame_of(entry)
+			theta, phi, f = directional.hit_angles(hits, frame, N.vstack(C), N.vstack(Nn), N.vstack(T))
+			out = dict(theta=theta, phi=phi, mesh=N.concatenate(owner)[f], face=N.concatenate(face)[f],
+				energy=hits['energy'], hits=hits)
+		self._spec_cells[key] = (entry, None, out)
+		return out
+
+	def direction_mask(self, entry):
+		"""Mask of entry's hits inside the direction filter (all True without one); None without directions."""
+		from tracer.CoIn_rendering import directional
+		a = self.entry_angles(entry)
+		if a is None:
+			return None
+		return directional.in_filter(a['theta'], a['phi'], self.direction_filter)
+
+	def set_direction_filter(self, theta=None, phi=None):
+		"""
+		Only the light from some directions: theta (lo, hi) and phi (lo, hi) in degrees (phi
+		counter-clockwise from lo to hi, across 180 if hi < lo; None: all). The spectra and the
+		fluxmaps then count only the hits from these directions, on surfaces whose optics
+		record directions (others are left out). theta=None and phi=None: all directions.
+		"""
+		from tracer.CoIn_rendering import directional
+		if theta is None and phi is None:
+			filt = None
+		else:
+			t = N.radians(theta if theta is not None else (0., 90.))
+			if not 0. <= t[0] <= t[1] <= N.pi/2. + 1e-12:
+				self.message = 'directions: theta from 0 to 90 deg, low <= high'
+				return self.update()
+			filt = dict(theta=(float(t[0]), float(t[1])), phi=None if phi is None else tuple(float(x) for x in N.radians(phi)))
+		self.direction_filter = filt
+		for key in [k for k in self._spec_cells if not (isinstance(k, tuple) and k[0] == 'dir')]:
+			del self._spec_cells[key] # spectra and fluxes of the hits kept
+		self._show_view(dict(self.flux_view), quiet=True)
+		self.message = 'directions: %s' % directional.filter_text(filt)
+		self.update()
+
+	def _face_areas(self, e, m):
+		"""Areas of mesh m's drawn faces: the geometry's exact cell areas, else the drawn faces'."""
+		from tracer.CoIn_rendering import spectral
+		exact = spectral.cell_areas(e.surface, self.resolution_of(e))
+		if exact is not None and m.mesh_index < len(exact) and len(exact[m.mesh_index]) > (m.cells.max() if len(m.cells) else -1):
+			return exact[m.mesh_index][m.cells]
+		return m.face_areas
+
+	def selection_directions(self, n_theta=9, n_phi=12, quantity='sr'):
+		"""
+		Where the light absorbed on the selected cells (or the selected surfaces) came from: a
+		dict of energy (n_theta, n_phi) W per hemisphere bin (all directions), values in
+		quantity ('sr' or 'radiance', see directional.py), theta_edges, phi_edges, profile
+		(n_theta,) values per ring, inside (n_theta, n_phi) bool bins in the direction filter,
+		area (m2), total (W), cells, surfaces, skipped (without directions), what, filter.
+		"""
+		from tracer.CoIn_rendering import directional
+		targets, what = self.spectrum_targets()
+		th, ph, en = [], [], []
+		area, cells, ents, skipped = 0., 0, set(), set()
+		for e, m, faces in targets:
+			a = self.entry_angles(e)
+			if a is None:
+				skipped.add(id(e))
+				continue
+			k = e.meshes.index(m)
+			sel = (a['mesh'] == k) & N.isin(a['face'], faces)
+			th.append(a['theta'][sel])
+			ph.append(a['phi'][sel])
+			en.append(a['energy'][sel])
+			area += float(N.sum(self._face_areas(e, m)[faces]))
+			cells += len(faces)
+			ents.add(id(e))
+		te, pe = directional.theta_edges(n_theta), directional.phi_edges(n_phi)
+		if not ents:
+			return dict(energy=None, values=None, theta_edges=te, phi_edges=pe, profile=None, inside=None, area=0.,
+				total=0., cells=0, surfaces=0, skipped=len(skipped), what=what, quantity=quantity,
+				filter=self.direction_filter)
+		E, te, pe = directional.hemisphere(N.concatenate(th), N.concatenate(ph), N.concatenate(en), n_theta, n_phi)
+		Q = directional.to_quantity(E, area, te, pe, quantity)
+		ring = directional.to_quantity(E.sum(axis=1)[:, None], area, te, N.r_[-N.pi, N.pi], quantity)[:, 0]
+		tc = .5*(te[:-1] + te[1:])
+		pc = .5*(pe[:-1] + pe[1:])
+		T, P = N.meshgrid(tc, pc, indexing='ij')
+		inside = directional.in_filter(T.ravel(), P.ravel(), self.direction_filter).reshape(T.shape)
+		return dict(energy=E, values=Q, theta_edges=te, phi_edges=pe, profile=ring, inside=inside, area=area,
+			total=float(E.sum()), cells=cells, surfaces=len(ents), skipped=len(skipped), what=what, quantity=quantity,
+			filter=self.direction_filter)
 
 	def spectral_entries(self):
 		return [e for e in self.registry if self.spectral_hits(e) is not None]
@@ -1466,6 +1598,30 @@ class Explorer(object):
 		return self._show_view(dict(kind=kind, band=band, wavelength=wavelength, weighting=weighting,
 			weights=weights))
 
+	def _filtered_flux(self, e):
+		"""Flux (W/m2) on each mesh's drawn faces of the hits inside the direction filter ([None]s without directions)."""
+		key = ('ftotal', id(e))
+		got = self._spec_cells.get(key)
+		if got is not None and got[0] is e:
+			return got[2]
+		out = [None]*len(e.meshes)
+		a = self.entry_angles(e)
+		g = e.surface.get_geometry_manager()
+		if a is not None and hasattr(g, 'get_fluxmap'):
+			res = self.resolution_of(e)
+			if hasattr(g, 'normal_resolution'):
+				res = g.normal_resolution(res)
+			mask = self.direction_mask(e)
+			flux = g.get_fluxmap(a['energy']*mask, e.surface.global_to_local(a['hits']['positions'])[:3], res)
+			if not hasattr(flux[0], '__len__'):
+				flux = [flux]
+			for k, m in enumerate(e.meshes):
+				f = N.ravel(flux[m.mesh_index]) if m.mesh_index < len(flux) else None
+				if f is not None and len(f) > (m.cells.max() if len(m.cells) else -1):
+					out[k] = f[m.cells]
+		self._spec_cells[key] = (e, None, out)
+		return out
+
 	def _unit(self):
 		return self.wl_unit or (self.bands.unit if self.bands is not None else 'nm')
 
@@ -1505,15 +1661,17 @@ class Explorer(object):
 		self.band = view['band'] if kind == 'band' else None
 		for e in self.registry:
 			self._set_band_flux(e)
+		if not hasattr(self, '_label_total'):
+			self._label_total = self.label
 		if label is None:
-			self.label = getattr(self, '_label_total', self.label)
-		else:
-			if not hasattr(self, '_label_total'):
-				self._label_total = self.label
-			self.label = label
+			label = self._label_total
+		if self.direction_filter is not None:
+			from tracer.CoIn_rendering import directional
+			label += ' [%s]' % directional.filter_text(self.direction_filter)
+		self.label = label
 		self._auto_limits = True
 		group = self.group or (self.spectral_entries() if kind != 'total' else [])
-		if kind != 'total':
+		if kind != 'total' or self.direction_filter is not None:
 			group = [e for e in group if e.has_flux()] or group
 		self.show_group(group, reset=True)
 		if not quiet:
@@ -1528,9 +1686,13 @@ class Explorer(object):
 				m.flux_total = m.flux
 		v = self.flux_view
 		kind = v['kind']
-		if kind == 'total':
+		if kind == 'total' and self.direction_filter is None:
 			for m in e.meshes:
 				m.flux = m.flux_total
+			return
+		if kind == 'total': # the flux of the hits from the filter's directions
+			for m, val in zip(e.meshes, self._filtered_flux(e)):
+				m.flux = val
 			return
 		values = [None]*len(e.meshes)
 		unit = self._unit()

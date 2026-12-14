@@ -1356,6 +1356,206 @@ class SpectrumPanel(QtWidgets.QWidget):
 			self.ex.message = 'spectrum written to %s' % path
 			self.ex.update()
 
+class DirectionPanel(QtWidgets.QWidget):
+	"""
+	Where the light absorbed on the selected cells (or on all the cells of the selected
+	surfaces) came from: a map of the hemisphere above the surface (equal-area: the area of a
+	bin on the map is its solid angle; theta from the normal, phi about it) and its theta
+	profile, in W/m2/sr or per projected sr (radiance). A direction filter keeps only some
+	directions in the spectra and fluxmaps: typed, or a click on a bin of the map.
+	"""
+	def __init__(self, explorer, parent=None):
+		QtWidgets.QWidget.__init__(self, parent)
+		from tracer.CoIn_rendering import directional
+		self.ex = ex = explorer
+		self.directional = directional
+		self._signature = None
+		self.grid = None
+		self._guarding = False
+		lay = QtWidgets.QVBoxLayout(self)
+		lay.setContentsMargins(4, 4, 4, 4)
+		hint = QtWidgets.QLabel('Light absorbed on the selected cells (Ctrl+click, Ctrl+drag in selection mode) or '
+			'surfaces, by the direction it came from. \u03b8: from the surface normal; \u03c6: about it, from the '
+			'first mesh direction. Click a bin to keep only its directions in the spectra and fluxmaps.')
+		hint.setWordWrap(True)
+		hint.setStyleSheet('color: gray')
+		lay.addWidget(hint)
+		form = QtWidgets.QGridLayout()
+		form.addWidget(QtWidgets.QLabel('Bins'), 0, 0)
+		self.n_theta = QtWidgets.QSpinBox()
+		self.n_theta.setRange(1, 45)
+		self.n_theta.setValue(9)
+		self.n_theta.setPrefix('\u03b8 ')
+		self.n_theta.setToolTip('Rings of equal solid angle from the normal to grazing')
+		self.n_phi = QtWidgets.QSpinBox()
+		self.n_phi.setRange(1, 72)
+		self.n_phi.setValue(12)
+		self.n_phi.setPrefix('\u03c6 ')
+		self.n_phi.setToolTip('Sectors about the normal')
+		for w in (self.n_theta, self.n_phi):
+			w.valueChanged.connect(lambda v: self.refresh())
+		form.addWidget(self.n_theta, 0, 1)
+		form.addWidget(self.n_phi, 0, 2)
+		form.addWidget(QtWidgets.QLabel('Values'), 1, 0)
+		self.q_sr = QtWidgets.QRadioButton('W/m\u00b2/sr')
+		self.q_sr.setToolTip('Absorbed flux per unit area and solid angle of the directions')
+		self.q_rad = QtWidgets.QRadioButton('Radiance')
+		self.q_rad.setToolTip('Per projected solid angle (cos \u03b8 d\u03a9): the radiance of the light as it was '
+			'absorbed, W/m\u00b2/sr')
+		self.q_sr.setChecked(True)
+		grp = QtWidgets.QButtonGroup(self)
+		grp.addButton(self.q_sr)
+		grp.addButton(self.q_rad)
+		self.q_sr.toggled.connect(lambda on: self.refresh())
+		form.addWidget(self.q_sr, 1, 1)
+		form.addWidget(self.q_rad, 1, 2)
+		form.addWidget(QtWidgets.QLabel('Keep'), 2, 0)
+		self.f_theta = QtWidgets.QLineEdit()
+		self.f_theta.setPlaceholderText('\u03b8 from-to (deg)')
+		self.f_theta.setToolTip('Incidence angles kept, e.g. 0-30 (degrees from the normal)')
+		self.f_phi = QtWidgets.QLineEdit()
+		self.f_phi.setPlaceholderText('\u03c6 from-to (all)')
+		self.f_phi.setToolTip('Azimuths kept, e.g. -45-45 or 150--150 (across 180), counter-clockwise from the '
+			'first; empty: all')
+		for w in (self.f_theta, self.f_phi):
+			w.returnPressed.connect(self.apply_filter)
+		form.addWidget(self.f_theta, 2, 1)
+		form.addWidget(self.f_phi, 2, 2)
+		b_apply = QtWidgets.QPushButton('Apply')
+		b_apply.setToolTip('Keep only these directions in the spectra and fluxmaps')
+		b_apply.clicked.connect(self.apply_filter)
+		b_clear = QtWidgets.QPushButton('All directions')
+		b_clear.clicked.connect(self.clear_filter)
+		form.addWidget(b_apply, 3, 1)
+		form.addWidget(b_clear, 3, 2)
+		lay.addLayout(form)
+		self.info = QtWidgets.QLabel()
+		self.info.setWordWrap(True)
+		lay.addWidget(self.info)
+		from matplotlib.figure import Figure
+		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+		self.figure = Figure(figsize=(4., 5.), tight_layout=True)
+		self.canvas = FigureCanvasQTAgg(self.figure)
+		self.canvas.setMinimumHeight(320)
+		self.canvas.mpl_connect('button_press_event', self._clicked)
+		lay.addWidget(self.canvas, 1)
+		self.export = QtWidgets.QPushButton('Export CSV...')
+		self.export.clicked.connect(self.export_csv)
+		lay.addWidget(self.export)
+		ex.listeners.append(self.sync)
+
+	def quantity(self):
+		return 'radiance' if self.q_rad.isChecked() else 'sr'
+
+	@staticmethod
+	def _range(text):
+		"""(lo, hi) of 'lo-hi' (signed numbers), or None if empty."""
+		import re
+		text = text.strip()
+		if not text:
+			return None
+		m = re.fullmatch(r'\s*(-?[\d.]+(?:e-?\d+)?)\s*(?:-|to|,|\s)\s*(-?[\d.]+(?:e-?\d+)?)\s*', text)
+		if not m:
+			raise ValueError('%r: from-to, e.g. 0-30' % text)
+		return float(m.group(1)), float(m.group(2))
+
+	def apply_filter(self):
+		try:
+			t, p = self._range(self.f_theta.text()), self._range(self.f_phi.text())
+		except ValueError as err:
+			self.ex.message = 'directions: %s' % err
+			self.ex.update()
+			return
+		if t is None and p is None:
+			return self.clear_filter()
+		self.ex.set_direction_filter(theta=t if t is not None else (0., 90.), phi=p)
+
+	def clear_filter(self):
+		self.f_theta.clear()
+		self.f_phi.clear()
+		self.ex.set_direction_filter()
+
+	def _clicked(self, ev):
+		"""A click on a bin of the map: keep its directions."""
+		if self.grid is None or self.grid['values'] is None or ev.inaxes is None or ev.inaxes.name != 'polar':
+			return
+		phi = (ev.xdata + N.pi) % (2.*N.pi) - N.pi
+		theta = 2.*N.arcsin(min(ev.ydata/N.sqrt(2.), 1.))
+		te, pe = self.grid['theta_edges'], self.grid['phi_edges']
+		i = min(N.searchsorted(te, theta, side='right') - 1, len(te) - 2)
+		j = min(N.searchsorted(pe, phi, side='right') - 1, len(pe) - 2)
+		t = N.degrees(te[i:i + 2])
+		p = N.degrees(pe[j:j + 2]) if len(pe) > 2 else None
+		self.f_theta.setText('%.4g-%.4g' % tuple(t))
+		self.f_phi.setText('' if p is None else '%.4g-%.4g' % tuple(p))
+		self.ex.set_direction_filter(theta=tuple(t), phi=None if p is None else tuple(p))
+
+	def _signature_now(self):
+		ex = self.ex
+		return (tuple(id(e) for e in ex.selection), tuple(sorted((k, tuple(sorted(v))) for k, v in ex.cells.items())),
+			self.n_theta.value(), self.n_phi.value(), self.quantity(), str(ex.direction_filter),
+			tuple(id(e) for e in ex.registry))
+
+	def sync(self):
+		if self.isVisible():
+			self.refresh()
+
+	def showEvent(self, ev):
+		QtWidgets.QWidget.showEvent(self, ev)
+		self.refresh()
+
+	def refresh(self, force=False):
+		sig = self._signature_now()
+		if sig == self._signature and not force:
+			return
+		self._signature = sig
+		d = self.directional
+		self.grid = g = self.ex.selection_directions(self.n_theta.value(), self.n_phi.value(), self.quantity())
+		self.figure.clear()
+		self.export.setEnabled(g['values'] is not None)
+		if g['values'] is None:
+			self.info.setText('Select surfaces whose optics record directions (e.g. LambertianDirectionalReceiver, '
+				'..._PolychromaticDirectionalPolychromaticReceiver).' + (' (%i selected surface(s) without directions)'
+				% g['skipped'] if g['skipped'] else ''))
+			self.canvas.draw_idle()
+			return
+		te, pe, Q = g['theta_edges'], g['phi_edges'], g['values']
+		ax = self.figure.add_subplot(2, 1, 1, projection='polar')
+		r = N.sqrt(2.)*N.sin(te/2.) # equal-area radius
+		mesh = ax.pcolormesh(pe, r, Q, cmap=self.ex.cmap, shading='flat')
+		if g['filter'] is not None: # dim the bins left out
+			ax.pcolormesh(pe, r, N.where(g['inside'], N.nan, 1.), cmap='Greys', vmin=0., vmax=1.5, alpha=.55,
+				shading='flat')
+		ax.set_ylim(0., 1.)
+		ticks = N.radians([30., 60., 90.])
+		ax.set_yticks(N.sqrt(2.)*N.sin(ticks/2.))
+		ax.set_yticklabels(['30\u00b0', '60\u00b0', '90\u00b0'], fontsize=7)
+		ax.tick_params(axis='x', labelsize=7)
+		ax.grid(alpha=.3)
+		self.figure.colorbar(mesh, ax=ax, shrink=.8, pad=.1).set_label(d.QUANTITIES[g['quantity']], fontsize=8)
+		ax2 = self.figure.add_subplot(2, 1, 2)
+		ax2.stairs(g['profile'], N.degrees(te), color='k', linewidth=1.5)
+		ax2.set_xlabel('\u03b8 from the normal (\u00b0)')
+		ax2.set_ylabel(d.QUANTITIES[g['quantity']].split(' (')[0], fontsize=8)
+		ax2.set_xlim(0., 90.)
+		ax2.grid(alpha=.3)
+		mean = N.degrees(N.sum(g['energy'].sum(axis=1)*.5*(te[:-1] + te[1:]))/max(g['total'], 1e-300))
+		self.info.setText('%s: %i cell%s on %i surface%s, area %.4g m\u00b2, absorbed %.4g W; mean \u03b8 %.3g\u00b0 '
+			'(bin centres). Spectra and fluxmaps: %s.%s' % ('Selected cells' if g['what'] == 'cells' else
+			'Selected surfaces', g['cells'], 's' if g['cells'] != 1 else '', g['surfaces'], 's' if g['surfaces'] != 1
+			else '', g['area'], g['total'], mean, d.filter_text(g['filter']), ' (%i selected surface(s) without '
+			'directions)' % g['skipped'] if g['skipped'] else ''))
+		self.canvas.draw_idle()
+
+	def export_csv(self):
+		if not self.grid or self.grid['values'] is None:
+			return
+		path, _ = QtWidgets.QFileDialog.getSaveFileName(self, 'Export the directions', 'directions.csv', 'CSV (*.csv)')
+		if path:
+			self.directional.write_csv(path, self.grid)
+			self.ex.message = 'directions written to %s' % path
+			self.ex.update()
+
 def export_filters():
 	"""File dialog filters of the 3D formats (mesh_io.FORMATS), the most complete first."""
 	from ray_trace_utils.mesh_io import FORMATS
@@ -1429,6 +1629,10 @@ class ExplorerWindow(object):
 		if ex.has_spectra():
 			self.spectrum = SpectrumPanel(ex)
 			self.tabs.addTab(self.spectrum, 'Spectrum')
+		self.directions = None
+		if ex.has_directions():
+			self.directions = DirectionPanel(ex)
+			self.tabs.addTab(self.directions, 'Directions')
 		self.tabs.setMinimumWidth(240)
 		hl.addWidget(self.tabs)
 		self.fold_button = QtWidgets.QToolButton()

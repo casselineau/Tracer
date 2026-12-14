@@ -1319,6 +1319,138 @@ class TestPolychromatic(unittest.TestCase):
 		p.refresh()
 		self.assertIn('Exact integrals of the piecewise-linear spectra', p.info.text())
 
+class TestDirections(unittest.TestCase):
+	"""Directions of the absorbed light (directional.py, the Explorer, the Directions tab)."""
+	def setUp(self):
+		from tracer.spatial_geometry import rotx, translate
+		N.random.seed(4)
+		# A tilted plate absorbing everything; rays from two directions, at two wavelengths:
+		# A: theta 30 deg, phi 0 (from local +y), 500 nm; B: theta 60 deg, phi 90 deg (from -x), 800 nm.
+		self.plate = Surface(RectPlateGM(2., 2.), oc.LambertianDirectionalSpectralReceiver(1.), name='plate')
+		obj = AssembledObject(surfs=[self.plate])
+		F = N.dot(translate(.5, -1., 2.), rotx(.3))
+		obj.set_transform(F)
+		engine = TracerEngine(Assembly(objects=[obj]))
+		n = 2000
+		th = N.r_[N.full(n, N.radians(30.)), N.full(n, N.radians(60.))]
+		v = N.where(N.arange(2*n) < n, [[0.], [1.], [0.]]*N.sin(th) + [[0.], [0.], [1.]]*N.cos(th),
+			[[-1.], [0.], [0.]]*N.sin(th) + [[0.], [0.], [1.]]*N.cos(th)) # towards the sources, local
+		hit = N.vstack((N.random.uniform(-1., 1., 2*n), N.random.uniform(-1., 1., 2*n), N.zeros(2*n)))
+		start = hit + 3.*v
+		R, o = F[:3, :3], F[:3, 3:]
+		self.energy = N.r_[N.full(n, 1./n), N.full(n, 2./n)] # A: 1 W, B: 2 W
+		b = RayBundle(N.dot(R, start) + o, -N.dot(R, v), energy=self.energy, ref_index=N.ones(2*n),
+			wavelengths=N.r_[N.full(n, 500e-9), N.full(n, 800e-9)])
+		engine.ray_tracer(b, reps=1, min_energy=1e-12)
+		self.r = Renderer(engine, axes=False)
+		self.ex = self.r.explorer(resolution=4)
+		self.e = self.ex.registry[0]
+
+	def test_angles_and_hemisphere(self):
+		from tracer.CoIn_rendering import directional
+		ex, e = self.ex, self.e
+		self.assertTrue(ex.has_directions())
+		a = ex.entry_angles(e)
+		A = a['energy'] < 1.5/2000
+		N.testing.assert_allclose(N.degrees(a['theta'][A]), 30., atol=1e-6)
+		N.testing.assert_allclose(N.degrees(a['phi'][A]), 0., atol=1e-6)
+		N.testing.assert_allclose(N.degrees(a['theta'][~A]), 60., atol=1e-6)
+		N.testing.assert_allclose(N.degrees(a['phi'][~A]), 90., atol=1e-6)
+		ex.click(e)
+		g = ex.selection_directions(9, 12, 'sr')
+		self.assertAlmostEqual(g['total'], 3.)
+		self.assertAlmostEqual(g['area'], 4.)
+		# Equal solid angles: cos 30 deg in ring 1 ((1 - cos)*9 = 1.2), cos 60 in ring 4 (4.5).
+		i, j = N.nonzero(g['energy'])
+		self.assertEqual(sorted(zip(i, j)), [(1, 6), (4, 9)])
+		omega = 2.*N.pi/(9*12)
+		self.assertAlmostEqual(g['values'][1, 6], 1./(4.*omega))
+		N.testing.assert_allclose(g['profile'][[1, 4]], N.r_[1., 2.]/(4.*2.*N.pi/9))
+		te, pe = g['theta_edges'], g['phi_edges']
+		N.testing.assert_allclose(directional.bin_solid_angles(te, pe).sum(), 2.*N.pi)
+		N.testing.assert_allclose(directional.bin_solid_angles(te, pe, projected=True).sum(), N.pi)
+		g = ex.selection_directions(9, 12, 'radiance')
+		proj = directional.bin_solid_angles(te, pe, projected=True)
+		self.assertAlmostEqual(g['values'][4, 9], 2./(4.*proj[4, 9]))
+		# One cell: its hits only.
+		ex.click_cell(e, e.meshes[0], 5)
+		g = ex.selection_directions(9, 12)
+		self.assertEqual(g['cells'], 1)
+		self.assertAlmostEqual(g['area'], .25)
+		self.assertLess(g['total'], .5)
+
+	def test_filter(self):
+		from tracer.CoIn_rendering import directional
+		ex, e = self.ex, self.e
+		ex.click(e)
+		ex.show_group([e])
+		ex.set_direction_filter(theta=(0., 45.))
+		self.assertIn('\u03b8 0-45\u00b0', ex.label)
+		N.testing.assert_allclose(N.sum(e.meshes[0].flux*.25), 1.) # only A
+		sp = ex.selection_spectrum(native=False)
+		self.assertAlmostEqual(sp['total'], 1.)
+		ex.show_flux_view('mean_wavelength')
+		N.testing.assert_allclose(e.meshes[0].flux, 500.) # nm
+		ex.set_direction_filter(theta=(0., 90.), phi=(45., 135.))
+		N.testing.assert_allclose(e.meshes[0].flux, 800.) # only B
+		g = ex.selection_directions(9, 12)
+		self.assertAlmostEqual(g['total'], 3.) # the map shows every direction
+		self.assertTrue(g['inside'][4, 9] and not g['inside'][1, 6])
+		ex.set_direction_filter()
+		self.assertIsNone(ex.direction_filter)
+		ex.show_flux_view('total')
+		N.testing.assert_allclose(N.sum(e.meshes[0].flux*.25), 3.)
+		# phi ranges across 180 deg.
+		phi = N.radians(N.r_[170., -170., 0.])
+		N.testing.assert_array_equal(directional.in_filter(N.zeros(3), phi,
+			dict(theta=(0., 1.), phi=tuple(N.radians([160., -160.])))), [True, True, False])
+		ex.set_direction_filter(theta=(50., 10.))
+		self.assertIn('low <= high', ex.message)
+
+	def test_panel_and_csv(self):
+		import os, tempfile
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestDirections.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering.qt_panel import DirectionPanel
+		from tracer.CoIn_rendering import directional
+		ex = self.ex
+		p = DirectionPanel(ex)
+		p.refresh(force=True)
+		self.assertIn('Select surfaces', p.info.text())
+		ex.click(self.e)
+		p.refresh()
+		self.assertIn('absorbed 3 W', p.info.text())
+		# A click on bin (4, 9) of the map: theta 60 deg (r = sqrt(2) sin 30), phi 90 deg.
+		class Ev(object):
+			pass
+		ev = Ev()
+		ev.inaxes = p.figure.axes[0]
+		ev.xdata, ev.ydata = N.radians(90.), N.sqrt(2.)*N.sin(N.radians(30.))
+		p._clicked(ev)
+		f = ex.direction_filter
+		te = directional.theta_edges(9)
+		N.testing.assert_allclose(f['theta'], te[4:6])
+		N.testing.assert_allclose(N.degrees(f['phi']), [90., 120.]) # 12 sectors from -180: edges every 30 deg
+		p.f_theta.setText('0-45')
+		p.f_phi.setText('')
+		p.apply_filter()
+		N.testing.assert_allclose(N.degrees(ex.direction_filter['theta']), [0., 45.])
+		self.assertIsNone(ex.direction_filter['phi'])
+		p.f_phi.setText('150--150')
+		p.apply_filter()
+		N.testing.assert_allclose(N.degrees(ex.direction_filter['phi']), [150., -150.])
+		p.clear_filter()
+		self.assertIsNone(ex.direction_filter)
+		with tempfile.TemporaryDirectory() as d:
+			path = os.path.join(d, 'dirs.csv')
+			directional.write_csv(path, p.grid)
+			lines = open(path).read().splitlines()
+		self.assertEqual(lines[2], 'theta_lo_deg,theta_hi_deg,phi_lo_deg,phi_hi_deg,energy_W,value')
+		self.assertEqual(len(lines), 3 + 9*12)
+		self.assertAlmostEqual(sum(float(l.split(',')[4]) for l in lines[3:]), 3.)
+
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
 	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry
