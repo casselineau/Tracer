@@ -94,6 +94,8 @@ class RayBundle:
 		
 		def setter(self, new_val, selector=None):
 			if selector is None:
+				if attr == '_spectra':
+					new_val = _keep_dtype(self.__dict__.get(attr), new_val)
 				self.__dict__[attr] = new_val
 			else:
 				self.__dict__[attr][...,selector] = new_val
@@ -150,6 +152,8 @@ class RayBundle:
 		for p, v in base_vals.items():
 			if base_vals[p] is None and hasattr(self, '_' + p):
 				base_vals[p] = self.__dict__['get_' + p](selector)
+		if base_vals.get('spectra') is not None: # new spectra keep this bundle's precision
+			base_vals['spectra'] = _keep_dtype(getattr(self, '_spectra', None), base_vals['spectra'])
 		return RayBundle(spectral_grid=spectral_grid, **base_vals)
 
 	def __add__(self,  added):
@@ -177,9 +181,7 @@ class RayBundle:
 					newbund._create_property(attr[1:], None)
 
 				# Do addition.
-				newbund.__dict__['set' + attr](N.hstack((
-					_on_grid(self, attr, grid),
-					_on_grid(added, attr, grid) )) )
+				newbund.__dict__['set' + attr](_stack([self, added], attr, grid))
 		return newbund
 
 	@staticmethod
@@ -241,10 +243,26 @@ def concatenate_rays(bundles):
 			
 			# This is the actual concatenation:
 			getter = 'get' + attr
-			newbund.__dict__['set' + attr](N.hstack(
-				[_on_grid(b, attr, grid) for b in bundles]))
+			newbund.__dict__['set' + attr](_stack(bundles, attr, grid))
 	
 	return newbund
+
+def _stack(bundles, attr, grid):
+	"""Property attr of the bundles side by side; single-precision spectra stay so if any is."""
+	single = attr == '_spectra' and any(getattr(b.__dict__.get(attr), 'dtype', None) == N.float32 for b in bundles)
+	values = [_on_grid(b, attr, grid) for b in bundles] # resampled spectra are in double precision
+	if single:
+		values = [N.asarray(v, dtype=N.float32) for v in values]
+	return N.hstack(values)
+
+def _keep_dtype(old, new):
+	"""
+	Spectra in single precision (float32, see tracer.sources.make_polychromatic) stay so when
+	replaced or inherited (optics compute their factors in double precision).
+	"""
+	if new is not None and getattr(old, 'dtype', None) == N.float32 and getattr(new, 'dtype', None) != N.float32:
+		return N.asarray(new, dtype=N.float32)
+	return new
 
 def _num_rays(bundle):
 	v = getattr(bundle, '_vertices', None)

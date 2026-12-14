@@ -6,8 +6,11 @@ from tracer.backward.emitters import SurfaceEmitter
 from tracer.backward.guiding import Guide
 from tracer.backward.nee import NEE
 
+MODES = ('exact', 'render')
+
 def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
-		tree=False, guide=None, nee=False, roulette=None, adjoint=True):
+		tree=False, guide=None, nee=False, roulette=None, adjoint=True, caustics=None, photons=None,
+		mode='exact'):
 	"""
 	Trace one batch of backward rays from a sensor and score the emitters they reach.
 
@@ -33,11 +36,30 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		following them to min_energy.
 	adjoint - apply the adjoint correction of angle-dependent optics (see AdjointOptics);
 		False only to show its effect.
+	caustics - None, or a number of light rays per surface or point emitter: caustics (lamp ->
+		specular or refractive surfaces -> diffuse surface seen by the camera) are light traced from
+		the emitters and connected to the camera, and dropped from the backward paths (see
+		tracer.backward.caustics). Cameras only; the light-traced part of the image is in Batch.values
+		but not in its within-batch statistics (use between-batch statistics).
+	photons - rendering mode only, with caustics: None, or k: photons stored by the light tracing
+		give the caustics seen through specular or refractive surfaces (k nearest photons per
+		estimate). Biased (consistent): sharp caustic edges are blurred over the k-nearest radius and
+		some of their light spills past them, which the batch statistics do not show.
+	mode - 'exact' (default): unbiased estimators only, for measurements (radiative transfer, flux,
+		radiance); the biased, visual-only options (photons) are refused. 'render': images, where
+		appearance matters more than an exact expected value; the biased options are allowed.
+		Recorded in Batch.mode.
 
 	Returns a tracer.backward.tally.Batch: values (flux in W for surface sensors, radiance image
 	for cameras) per bin, spectral values for spectral sensors, and the within-batch statistics.
 	Several batches give the uncertainty, e.g. with ray_trace_utils.estimator.Estimator.
 	"""
+	if mode not in MODES:
+		raise ValueError('mode: one of %s' % (MODES,))
+	if mode == 'exact':
+		biased = [k for k, v in (('photons', photons),) if v]
+		if biased:
+			raise ValueError('%s: biased, allowed with mode=\'render\' only' % ', '.join(biased))
 	if nee and guide is not None:
 		raise ValueError('Use either nee or guide')
 	if not nee and any(e.delta for e in emitters):
@@ -52,7 +74,8 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 				raise ValueError('SurfaceEmitter surface is not part of the traced assembly')
 			by_surface[id(e.surface)] = e
 	at_infinity = [e for e in emitters if e.at_infinity and not e.delta]
-	estimator = NEE(surfaces, emitters, by_surface, tally) if nee else None
+	kd_tree = (lambda: Kd_Tree if Kd_Tree is not None else getattr(engine, 'Kd_Tree', None)) if accel else None
+	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree) if nee else None
 
 	def escape(rays):
 		selector = N.arange(rays.get_num_rays())
@@ -74,6 +97,18 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 					o.guide = g
 					guided.append(o)
 
+	split = None
+	if caustics:
+		if not hasattr(sensor, 'resolution') or sensor.wavelength is not None:
+			raise ValueError('caustics: light tracing into grey or spectral cameras only')
+		from tracer.backward.caustics import CausticTracer, PhotonMap, Split
+		pmap = None if not photons else PhotonMap(photons, sensor.spectral_grid)
+		# light tracing first: its photons are used by the backward rays
+		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap).run()
+		split = Split(pmap)
+		start.bundle._create_property('caustic_state', N.zeros(start.bundle.get_num_rays(), dtype=int))
+	elif photons:
+		raise ValueError('photons needs caustics')
 	threshold = None
 	if roulette is not None:
 		threshold = roulette*N.amax(start.bundle.get_energy())
@@ -81,7 +116,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	originals = [s._opt for s in surfaces]
 	try:
 		for s in surfaces:
-			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold)
+			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold, split, id(s))
 		if estimator is not None and start.vertex0 is not None:
 			rays, points, f_cos, pdf = start.vertex0
 			estimator.connect(rays, N.arange(rays.get_num_rays()), points, f_cos, pdf)
@@ -98,4 +133,6 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 			s._opt = o
 		for o in guided:
 			o.guide = None
-	return tally.batch(start.areas, start.shape)
+	batch = tally.batch(start.areas, start.shape)
+	batch.mode = mode
+	return batch

@@ -16,6 +16,8 @@ class Batch(object):
 		nodes of grid, shape bins + (len(grid),), e.g. W/m for the flux; None otherwise, and
 		None for colour-only sensors (color_only=True), which keep xyz only.
 	grid - the sensor wavelength grid, or None.
+	mode - the backward_trace mode: 'exact' (unbiased estimators only) or 'render' (biased
+		visual-only options allowed).
 	mean, M2, n - flat per-bin statistics of the n independent samples (paths) of the batch,
 		for ray_trace_utils.estimator.Estimator.merge(); mean equals values (flattened).
 
@@ -89,6 +91,7 @@ class Tally(object):
 		self.bin_of_sample = N.asarray(bin_of_sample, dtype=int)
 		self.n_bins = int(n_bins)
 		self.totals = N.zeros(len(self.bin_of_sample))
+		self.direct = None # contributions scored per bin, not per path (light tracing, see caustics)
 		self.grid = None if grid is None else N.asarray(grid, dtype=float)
 		if color and grid is None:
 			raise ValueError('Colour accumulation needs a spectral grid')
@@ -158,6 +161,27 @@ class Tally(object):
 			target += N.bincount(index.ravel(), weights=at_nodes.ravel(),
 				minlength=self.n_bins*K).reshape(self.n_bins, K)
 
+	def score_bins(self, bins, energy, spectra=None, grid=None):
+		"""
+		Add contributions straight to bins (light-traced caustics): energy (n,) per contribution, and
+		for spectral sensors its spectral density spectra (len(grid), n) on grid.
+		"""
+		if not len(bins):
+			return
+		if self.direct is None:
+			self.direct = N.zeros(self.n_bins)
+		self.direct += N.bincount(bins, weights=energy, minlength=self.n_bins)
+		if spectra is None or (self.spectral is None and self.xyz is None):
+			return
+		same = len(grid) == len(self.grid) and N.array_equal(grid, self.grid)
+		at_nodes = spectra if same else spectral.resample(spectra, grid, self.grid)
+		target = self.spectral
+		if self.xyz is not None:
+			at_nodes, target = N.dot(self._to_xyz, at_nodes), self.xyz
+		K = at_nodes.shape[0]
+		index = N.asarray(bins)*K + N.arange(K)[:,None]
+		target += N.bincount(index.ravel(), weights=at_nodes.ravel(), minlength=self.n_bins*K).reshape(self.n_bins, K)
+
 	def batch(self, bin_areas, shape):
 		"""
 		Per-bin estimates of this batch. Each sample s gives, for each bin b, the independent
@@ -168,4 +192,7 @@ class Tally(object):
 		values = N.bincount(self.bin_of_sample, weights=self.totals, minlength=self.n_bins)
 		sq = N.bincount(self.bin_of_sample, weights=self.totals**2, minlength=self.n_bins)
 		M2 = N.clip(n**2*sq - n*values**2, 0., None)
+		if self.direct is not None:
+			# light-traced contributions: in the values, not in the per-path statistics (M2)
+			values = values + self.direct
 		return Batch(values, N.ravel(bin_areas), values.copy(), M2, n, shape, self.spectral, self.grid, self.xyz)

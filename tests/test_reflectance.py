@@ -489,6 +489,76 @@ class TestMERL(BRDFTestCase):
 			self.assert_mean(w, 1.)
 			self.assertLess(w.max(), 5.)
 
+class TestDensities(BRDFTestCase):
+	"""value() and pdf() (backward tracing): the weight of each sampled ray is value*cos/pdf."""
+	def check(self, dist, rays, exact=True):
+		from tracer import reflectance as rf
+		bund = rays(N.random.uniform(0., 1.45, 3000))
+		gm, sel = hit(bund)
+		h = rf.Hit(gm, bund, sel)
+		h.refine(getattr(dist, 'wavelengths', None))
+		dirs, w = dist.sample(h, h.normals)
+		t, b, n, cos_i = rf.local_frames(h.directions, h.normals)
+		o = N.array([N.sum(dirs*t, 0), N.sum(dirs*b, 0), N.sum(dirs*n, 0)])
+		th = N.arccos(cos_i)
+		wl, column = (h.grid, h.grid[:,None]) if h.polychromatic else ((h.wavelengths(),)*2 if dist.spectral else (None, None))
+		p = dist.pdf(th, o, wl, h.polychromatic)
+		est = N.where(p > 0., dist.value(th, o, column)*N.abs(o[2])/N.where(p > 0., p, 1.), 0.)
+		if exact:
+			N.testing.assert_allclose(est, w, rtol=1e-9, atol=1e-12)
+		else: # unbiased: same mean
+			self.assert_mean(est.ravel() - w.ravel(), 0.)
+		# normalisation: integral of the density over the sphere (the specular lobe of Cook-Torrance
+		# also samples directions below the horizon, of weight 0: integral < 1)
+		x, wx = N.polynomial.legendre.leggauss(200)
+		CZ, PQ = N.meshgrid(x, N.pi*(x + 1.), indexing='ij')
+		S = N.sqrt(1. - CZ**2)
+		oq = N.array([S*N.cos(PQ), S*N.sin(PQ), CZ]).reshape(3, -1)
+		W = (wx[:,None]*wx[None,:]*N.pi).ravel()
+		pol = h.polychromatic
+		total = N.sum(dist.pdf(N.full(oq.shape[1], .6), oq, h.grid if pol else N.full(oq.shape[1], 550e-9), pol)*W)
+		return total
+
+	def test_cook_torrance(self):
+		ct = CookTorranceBRDF(m=.5+3j, alpha=.3)
+		self.assertLess(self.check(ct, lambda t: incoming(t)[0]), 1.)
+		# with a Lambertian lobe the weight is per lobe, the density the mixture's: same mean
+		self.check(CookTorranceBRDF(material=StubMaterial(.5+3j), alpha=.3, R_lam=.2), lambda t: poly(t)[0], exact=False)
+
+	def test_tables(self):
+		ti, tr, ph = N.radians(N.arange(0., 90., 10.)), N.linspace(0., N.pi/2., 19), N.linspace(0., N.pi, 13)
+		ct = CookTorranceBRDF(m=.5+3j, alpha=.3, R_lam=.2)
+		wls = N.r_[400., 550., 700.]*1e-9
+		TI, TR, PH, WL = N.meshgrid(ti, tr, ph, wls, indexing='ij')
+		spec = CookTorranceBRDF(material=StubMaterial(.5+3j), alpha=.3).evaluate(TI, TR, PH, WL)*(1. + WL/1e-6)
+		mono = lambda t: incoming(t, wavelengths=N.random.uniform(400e-9, 700e-9, len(t)))[0]
+		for dist, rays in (
+				(BRDFTable.from_model(ct, ti, tr, ph), mono),
+				(BRDFTable.from_model(ct, ti, tr, ph, theta_sampling='newton'), mono),
+				(BRDFTable.from_model(ct, ti, tr, ph, exact_weights=True), mono),
+				(BRDFTable.from_model(ct, ti, tr, N.linspace(0., 2.*N.pi, 25)), mono),
+				(BRDFTable(ti, tr, ph, spec, wls), mono),
+				(BRDFTable(ti, tr, ph, spec, wls), lambda t: poly(t)[0]),
+				(MERLSampler(data=N.full((3, 90, 90, 180), 1500./N.pi), channel='red', theta_i_step=N.radians(5.)), mono),
+				(BSDFTable.from_model(RoughDielectricBSDF(1., 1.5, .3), ti, tr, ph), mono)):
+			self.assertAlmostEqual(self.check(dist, rays), 1., delta=2e-3)
+		self.check(BRDFTable.from_model(ct, ti, tr, ph, interpolation='nodes'), mono, exact=False)
+
+	def test_rough_dielectric(self):
+		"""Rough interface: each sampled ray's weight is value*|cos|/pdf, from either medium."""
+		m = RoughDielectricBSDF(1., 1.5, .3)
+		for eta_i, eta_o in ((1., 1.5), (1.5, 1.)):
+			th = N.random.uniform(0., 1.45, 5000)
+			w_i = N.array([N.sin(th), N.zeros(5000), N.cos(th)])
+			w_o, w, trans = m.sample_local(w_i, N.full(5000, eta_i), N.full(5000, eta_o))
+			p = m.pdf(th, w_o, N.full(5000, eta_i))
+			est = N.where(p > 0., m.value(th, w_o, N.full(5000, eta_i))*N.abs(w_o[2])/N.where(p > 0., p, 1.), 0.)
+			self.assertTrue(trans.any() and (~trans).any())
+			# rays sent to the wrong side by their microfacet are absorbed (weight 0), though their
+			# direction may be one the other lobe samples
+			ok = w > 0.
+			N.testing.assert_allclose(est[ok], w[ok], rtol=1e-9, atol=1e-12)
+
 class TestBDRFDistribution(BRDFTestCase):
 	def test_lambertian(self):
 		th, ph = N.linspace(0., N.pi/2., 10), N.linspace(0., 2.*N.pi, 13)

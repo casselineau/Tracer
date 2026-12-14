@@ -83,7 +83,7 @@ def _color_option(color_only, spectral_grid):
 		raise ValueError('color_only needs a spectral_grid')
 	return bool(color_only)
 
-def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None):
+def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None, spectra_dtype=float):
 	"""Common properties of sensor bundles."""
 	if wavelength is not None:
 		bundle._create_property('wavelengths', N.full(n, wavelength))
@@ -93,7 +93,7 @@ def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None)
 		bundle._create_property('bsdf_pdf', bsdf_pdf)
 	if spectral_grid is not None:
 		# Flat throughput spectra: the spectral density of the weight over the sensor band.
-		make_polychromatic(bundle, spectral_grid, N.ones(len(spectral_grid)))
+		make_polychromatic(bundle, spectral_grid, N.ones(len(spectral_grid)), spectra_dtype)
 	return bundle
 
 class SurfaceSensor(object):
@@ -123,9 +123,11 @@ class SurfaceSensor(object):
 	color_only - with spectral_grid: keep only the CIE XYZ per bin (Batch.xyz, Batch.rgb), not the
 		spectral densities (Batch.spectral is None). For colour images: 3 values per bin instead of
 		len(spectral_grid). Keep the default (False) for spectral (radiative transfer) results.
+	spectra_dtype - precision of the rays' spectra (spectral_grid): float (double), or numpy.float32
+		to halve the largest arrays of the trace (the scores are accumulated in double precision).
 	"""
 	def __init__(self, surface, n_rays, bins=None, side='front', absorbed=False, ref_index=None, spectral_grid=None,
-			wavelength=None, color_only=False):
+			wavelength=None, color_only=False, spectra_dtype=float):
 		if side not in ('front', 'back'):
 			raise ValueError("side must be 'front' or 'back'")
 		self.surface = surface
@@ -136,6 +138,7 @@ class SurfaceSensor(object):
 		self.ref_index = ref_index
 		self.spectral_grid, self.wavelength = _spectral_options(spectral_grid, wavelength)
 		self.color_only = _color_option(color_only, self.spectral_grid)
+		self.spectra_dtype = spectra_dtype
 
 	def _absorptance(self, dirs, normals):
 		if not self.absorbed:
@@ -170,14 +173,14 @@ class SurfaceSensor(object):
 		dirs = cosine_hemisphere(normals)
 		energy = N.full(n, area*N.pi/n)*self._absorptance(dirs, normals)
 		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n))
-		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi, self.wavelength)
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi, self.wavelength, self.spectra_dtype)
 		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid, self.ref_index, self.wavelength is not None,
 			self.color_only)
 		vertex0 = None
 		if nee:
 			# Importance of a direction w: (A/N)*cos*absorptance, sampled with the density cos/pi.
 			unit = RayBundle(vertices=points, directions=dirs, energy=N.full(n, area/n), sample_id=N.arange(n))
-			_finish(unit, n, self.ref_index, self.spectral_grid, False, None, self.wavelength)
+			_finish(unit, n, self.ref_index, self.spectral_grid, False, None, self.wavelength, self.spectra_dtype)
 			def f_cos(w):
 				c = N.sum(w*normals, axis=0)
 				return N.where(c > 0., c, 0.)*self._absorptance(w, normals)
@@ -197,15 +200,18 @@ class PinholeCamera(object):
 	height_angle - vertical field of view (radians).
 	resolution - (width, height) in pixels.
 	spp - rays (samples) per pixel.
-	ref_index, spectral_grid, wavelength, color_only - as for SurfaceSensor (color_only=True for
+	ref_index, spectral_grid, wavelength, color_only, spectra_dtype - as for SurfaceSensor (color_only=True for
 		colour renders: Batch.rgb without the per-pixel spectra).
+	rows - None (all pixels), or (r0, r1): trace only the pixel rows r0 to r1 - 1 (from the top), the
+		others getting 0, so that a large image can be rendered in bands of bounded memory (see
+		tracer.backward.render.render, which sets it).
 
 	Batch.values (and .radiance) is the image, shape (height, width), first row at the top.
 	"""
 	orthographic = False
 
 	def __init__(self, position, target, up=(0., 0., 1.), height_angle=N.pi/4., resolution=(64, 48), spp=4,
-			ref_index=None, spectral_grid=None, wavelength=None, color_only=False):
+			ref_index=None, spectral_grid=None, wavelength=None, color_only=False, rows=None, spectra_dtype=float):
 		self.position = N.asarray(position, dtype=float)
 		self.target = N.asarray(target, dtype=float)
 		self.up = N.asarray(up, dtype=float)
@@ -215,6 +221,8 @@ class PinholeCamera(object):
 		self.ref_index = ref_index
 		self.spectral_grid, self.wavelength = _spectral_options(spectral_grid, wavelength)
 		self.color_only = _color_option(color_only, self.spectral_grid)
+		self.spectra_dtype = spectra_dtype
+		self.rows = rows
 
 	def _frame(self):
 		f = self.target - self.position
@@ -241,15 +249,16 @@ class PinholeCamera(object):
 	def generate(self, nee=False):
 		W, H = self.resolution
 		n_pix = W*H
-		n = n_pix*self.spp
-		pixel = N.repeat(N.arange(n_pix), self.spp) # pixel index i*W + j, row i from the top
+		r0, r1 = (0, H) if self.rows is None else (max(0, int(self.rows[0])), min(H, int(self.rows[1])))
+		pixel = N.repeat(N.arange(r0*W, r1*W), self.spp) # pixel index i*W + j, row i from the top
+		n = len(pixel)
 		i, j = N.divmod(pixel, W)
 		x = (j + N.random.uniform(size=n))/W*2. - 1.
 		y = 1. - (i + N.random.uniform(size=n))/H*2.
 		f, r, u = self._frame()
 		vertices, dirs = self._rays(x, y, f, r, u)
 		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
-		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf), self.wavelength)
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf), self.wavelength, self.spectra_dtype)
 		tally = Tally(pixel, n_pix, self.spectral_grid, self.ref_index, self.wavelength is not None, self.color_only)
 		return Start(bundle, tally, N.ones(n_pix), (H, W))
 
@@ -261,9 +270,9 @@ class OrthographicCamera(PinholeCamera):
 	orthographic = True
 
 	def __init__(self, position, target, height, up=(0., 0., 1.), resolution=(64, 48), spp=4,
-			ref_index=None, spectral_grid=None, wavelength=None, color_only=False):
+			ref_index=None, spectral_grid=None, wavelength=None, color_only=False, rows=None, spectra_dtype=float):
 		PinholeCamera.__init__(self, position, target, up, None, resolution, spp, ref_index, spectral_grid, wavelength,
-			color_only)
+			color_only, rows, spectra_dtype)
 		self.height = float(height)
 
 	def _rays(self, x, y, f, r, u):

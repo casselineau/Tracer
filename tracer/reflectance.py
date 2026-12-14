@@ -412,6 +412,101 @@ class SemiDiffuse(object):
 		directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], self.ang_range, self.guide, diffuse)
 		return directs, _weights(hit.n, diffuse, w)
 
+# Adjoint samplers (backward tracing) -----------------------------------------------------------
+# Distributions whose choice between diffuse and specular reflection depends on the incidence angle
+# are not reciprocal: for backward rays (direction d, the physical light leaving along -d and
+# arriving from the sampled w) the physical incidence angle is that of w. These samplers draw w for
+# backward rays from the physical BRDF; tracer.backward.bsdf uses them in place of the
+# distribution, and gives the matching densities for next-event estimation.
+
+def _angles(directions, normals):
+	return N.arccos(N.clip(N.abs(N.sum(directions*normals, axis=0)), 0., 1.))
+
+class AdjointSemiDiffuse(object):
+	"""
+	Backward view of SemiDiffuse(angular_range R, ang_range A): light arriving within R of the
+	normal is reflected diffusely into the cone A (f = 1/(pi sin^2 A)), beyond R specularly. For a
+	backward ray at angle theta_d: specular if theta_d > R; diffuse towards w within R if theta_d <= A
+	(w cosine-sampled in the cone R, weight sin^2 R/sin^2 A). Both: one picked with probability
+	proportional to its weight.
+	"""
+	wavelengths = None
+	def __init__(self, dist):
+		self.dist = dist
+
+	@property
+	def guide(self):
+		return self.dist.guide
+
+	@guide.setter
+	def guide(self, guide):
+		self.dist.guide = guide
+
+	def ratio(self):
+		return N.sin(self.dist.angular_range)**2/N.sin(self.dist.ang_range)**2
+
+	def specular_probability(self, theta_d):
+		spec_ok, diff_ok = theta_d > self.dist.angular_range, theta_d <= self.dist.ang_range
+		return N.where(spec_ok & diff_ok, 1./(1. + self.ratio()), N.where(spec_ok, 1., 0.))
+
+	def sample(self, hit, normals):
+		d = hit.directions
+		theta_d = _angles(d, normals)
+		q = self.specular_probability(theta_d)
+		spec = N.random.uniform(size=hit.n) < q
+		directs = N.empty_like(d)
+		weight = N.zeros(hit.n)
+		directs[:,spec] = optics.reflections(d[:,spec], normals[:,spec])
+		weight[spec] = 1./q[spec]
+		diffuse = N.flatnonzero(~spec)
+		if len(diffuse):
+			directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], self.dist.angular_range, self.guide, diffuse)
+			ok = theta_d[diffuse] <= self.dist.ang_range
+			weight[diffuse] = N.where(ok, w*self.ratio()/N.where(ok, 1. - q[diffuse], 1.), 0.)
+		return directs, weight
+
+class AdjointSpecularDiffuse(object):
+	"""
+	Backward view of SpecularDiffuse with a specularity table s(theta): specular with weight s at
+	the backward ray's angle (the same angle as the light's), diffuse with f = (1 - s(theta_w))/pi at
+	the light's angle. Specular picked with probability s(theta_d)/(s(theta_d) + 1 - s_mean), s_mean
+	the cosine-weighted mean of s over the hemisphere, so that the diffuse part is sampled even
+	where s(theta_d) = 1.
+	"""
+	wavelengths = None
+	def __init__(self, dist):
+		self.dist = dist
+		th = N.linspace(0., N.pi/2., 2001)
+		self.s_mean = N.trapezoid(N.interp(th, dist.thetas, dist.specularity)*N.sin(2.*th), th)
+
+	@property
+	def guide(self):
+		return self.dist.guide
+
+	@guide.setter
+	def guide(self, guide):
+		self.dist.guide = guide
+
+	def specular_probability(self, s_d):
+		den = s_d + 1. - self.s_mean
+		return N.where(den > 0., s_d/N.where(den > 0., den, 1.), 1.)
+
+	def sample(self, hit, normals):
+		d = hit.directions
+		s_d = self.dist.get_specularity(d, normals)
+		q = self.specular_probability(s_d)
+		spec = N.random.uniform(size=hit.n) < q
+		directs = N.empty_like(d)
+		weight = N.zeros(hit.n)
+		directs[:,spec] = optics.reflections(d[:,spec], normals[:,spec])
+		weight[spec] = s_d[spec]/q[spec]
+		diffuse = N.flatnonzero(~spec)
+		if len(diffuse):
+			directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], N.pi/2., self.guide, diffuse)
+			s_w = self.dist.get_specularity(directs[:,diffuse], normals[:,diffuse])
+			weight[diffuse] = w*(1. - s_w)/(1. - q[diffuse])
+		return directs, weight
+
 # Applying factors ------------------------------------------------------------------------------
 
 def combine(*factors):

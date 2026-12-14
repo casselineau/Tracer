@@ -23,6 +23,7 @@ from tracer import optics_callables as oc
 from tracer.backward import SurfaceSensor, SurfaceEmitter, DirectionalEmitter, EnvironmentEmitter, \
 	backward_trace, Tally, Guide, PointEmitter, PinholeCamera, OrthographicCamera, Target, register_adapter
 from tracer.backward import bsdf
+from tracer import brdf
 from tracer.backward.color import cie_xyz, srgb, xyz_image, xyz_to_rgb, encode, K_M
 from tracer.sphere_surface import SphericalGM
 from ray_trace_utils.estimator import Estimator
@@ -259,11 +260,85 @@ class TestForwardBackward(unittest.TestCase):
 		agree(self, f, cf, b, cb)
 
 	def test_cook_torrance_floor(self):
-		"""Rough metal floor (Cook-Torrance, no adapter yet: traced as delta): forward and backward agree."""
+		"""Rough metal floor (Cook-Torrance), BSDF sampling only: forward and backward agree."""
 		N.random.seed(37)
 		(f, cf), (b, cb) = self.lamp_floor(oc.CookTorrance(m=.5+3j, alpha=.4))
 		self.assertGreater(f, 0.)
 		agree(self, f, cf, b, cb)
+
+	def brdf_floors(self):
+		ti, tr, ph = N.radians(N.arange(0., 91., 10.)), N.linspace(0., N.pi/2., 19), N.linspace(0., N.pi, 13)
+		ct = brdf.CookTorranceBRDF(m=.5+3j, alpha=.4, R_lam=.1)
+		lobe = N.full((3, 90, 90, 180), 300.)
+		lobe[:, :12] = 6000. # peak about the specular direction
+		return {
+			'Cook-Torrance': oc.CookTorrance(m=.5+3j, alpha=.4, R_lam=.1),
+			'Cook-Torrance alpha(theta_i)': oc.CookTorrance(m=.5+3j, alpha=lambda t: .1 + .25*t),
+			'table, other theta_i grid': oc.TabulatedBRDF(table=brdf.BRDFTable.from_model(ct, ti[::2], tr, ph)),
+			'table, nodes': oc.TabulatedBRDF(table=brdf.BRDFTable.from_model(ct, ti, tr, ph, interpolation='nodes')),
+			'MERL sampler': oc.TabulatedBRDF(table=brdf.MERLSampler(data=lobe, theta_i_step=N.radians(5.))),
+			'BSDF table': oc.TabulatedBSDF(table=brdf.BSDFTable.from_model(brdf.RoughDielectricBSDF(1., 1.5, .3), ti, tr, ph)),
+		}
+
+	def test_brdf_nee(self):
+		"""BRDFs with next-event estimation: forward and backward agree."""
+		N.random.seed(38)
+		for name, optics in self.brdf_floors().items():
+			with self.subTest(name):
+				(f, cf), (b, cb) = self.lamp_floor(optics, nee=True)
+				self.assertGreater(f, 0.)
+				agree(self, f, cf, b, cb)
+
+	def test_non_reciprocal_optics(self):
+		"""
+		SemiDiffuse and specularity tables (the incidence angle chooses between diffuse and specular):
+		backward rays sampled from the physical BRDF agree with forward ones (20-30% off before).
+		"""
+		from tracer import reflectance as rf
+		N.random.seed(43)
+		table = N.r_[0., .2, .9, 1.], N.r_[0., .5, 1., N.pi/2.]
+		for name, optics in (
+				('SemiLambertian', oc.SemiLambertian(.3, N.radians(40.))),
+				('SemiDiffuse with a cone', oc.Reflector(.3, rf.SemiDiffuse(N.radians(40.), N.radians(60.)))),
+				('specularity table', oc.LambertianSpecular(.3, table[0], thetas=table[1]))):
+			for nee in (False, True):
+				with self.subTest(name, nee=nee):
+					with warnings.catch_warnings():
+						warnings.simplefilter('error') # no non-reciprocity warning any more
+						(f, cf), (b, cb) = self.lamp_floor(optics, nee=nee)
+					agree(self, f, cf, b, cb)
+
+	def test_brdf_nee_reduces_variance(self):
+		N.random.seed(39)
+		engine, lamp, floor, receiver = reflector_scene(oc.CookTorrance(m=.5+3j, alpha=.4, R_lam=.1))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		sensor = SurfaceSensor(receiver, 20000, side='back')
+		res = {}
+		for nee in (False, True):
+			def run():
+				b = backward_trace(engine, sensor, [em], nee=nee)
+				return b.flux.ravel(), b.n
+			res[nee] = batches(run, 8)
+		agree(self, res[False][0], res[False][1], res[True][0], res[True][1])
+		self.assertLess(res[True][1][0], res[False][1][0]/5.)
+
+	def test_brdf_reciprocity(self):
+		"""Known reciprocal BRDFs keep their weights; the others get f(w, -d)/f(-d, w)."""
+		ti, tr, ph = N.linspace(0., N.pi/2., 7), N.linspace(0., N.pi/2., 7), N.linspace(0., N.pi, 7)
+		ct = brdf.CookTorranceBRDF(m=.5+3j, alpha=.3)
+		self.assertTrue(bsdf.reciprocal(ct))
+		self.assertFalse(bsdf.reciprocal(brdf.CookTorranceBRDF(m=.5+3j, alpha=lambda t: .1 + t)))
+		self.assertTrue(bsdf.reciprocal(brdf.BRDFTable.from_model(ct, ti, tr, ph)))
+		self.assertFalse(bsdf.reciprocal(brdf.BRDFTable.from_model(ct, ti[::2], tr, ph)))
+		self.assertTrue(bsdf.reciprocal(brdf.BRDFTable.from_model(ct, ti[::2], tr, ph, exact_weights=True)))
+		a = bsdf.adapter_for(oc.CookTorrance(m=.5+3j, alpha=lambda t: .1 + .3*t))
+		d = N.array([[.6, -.3], [0., .4], [-.8, -N.sqrt(1. - .25)]])
+		d = d/N.sqrt(N.sum(d**2, axis=0))
+		w = N.array([[-.2, .5], [.1, -.2], [N.sqrt(.95), N.sqrt(.71)]])
+		n = N.tile(N.c_[[0., 0., 1.]], (1, 2))
+		f = lambda din, dout: a._brdf_value(din, dout, n, None)
+		N.testing.assert_allclose(a.adjoint_ratio(d, w, n), f(-w, -d)/f(d, w))
+		self.assertEqual(bsdf.adapter_for(oc.CookTorrance(m=.5+3j, alpha=.3)).adjoint_ratio(d, w, n), 1.)
 
 	def test_guiding_reduces_variance(self):
 		N.random.seed(6)
@@ -409,6 +484,50 @@ class TestNEE(unittest.TestCase):
 		register_adapter(MyDiffuse, bsdf.LambertianAdapter)
 		self.assertTrue(bsdf.adapter_for(MyDiffuse()).nee)
 
+class TestNEEAccel(unittest.TestCase):
+	def test_kd_tree_shadow_rays(self):
+		"""Shadow rays through the engine's Kd-tree: the same scores as testing every surface."""
+		objs = []
+		lamp = Surface(RoundPlateGM(.3), oc.LambertianReceiver(1.), location=N.r_[0., 0., 3.])
+		floor = Surface(RectPlateGM(12., 12.), oc.Lambertian(.4))
+		receiver = Surface(RectPlateGM(.5, .5), oc.LambertianReceiver(1.), location=N.r_[1., .5, 2.])
+		objs = [AssembledObject(surfs=[s]) for s in (lamp, floor, receiver)]
+		for x in N.linspace(-2., 2., 5):
+			for y in N.linspace(-2., 2., 5):
+				p = Surface(RectPlateGM(.6, .6), oc.Lambertian(.5), location=N.r_[x, y, 1.])
+				objs.append(AssembledObject(surfs=[p], bounds=[BoundaryBox(N.array([[x-.31, y-.31, .99], [x+.31, y+.31, 1.01]]))]))
+		engine = TracerEngine(Assembly(objects=objs))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		res = []
+		for accel in (False, True):
+			N.random.seed(44)
+			b = backward_trace(engine, SurfaceSensor(receiver, 3000, side='back'), [em], nee=True, accel=accel, reps=10)
+			res.append(b.flux)
+		self.assertGreater(res[0][0], 0.)
+		N.testing.assert_allclose(res[1], res[0], rtol=1e-12)
+
+class TestOneSided(unittest.TestCase):
+	def test_one_sided_nee(self):
+		"""A one-sided floor reflects no light on its back side, with or without NEE."""
+		from tracer.reflectance import Diffuse
+		N.random.seed(41)
+		for z, side, expect_zero in ((-1., 'front', True), (1., 'back', False)):
+			lamp = Surface(RoundPlateGM(.1), oc.LambertianReceiver(1.), location=N.r_[0., 0., z])
+			floor = Surface(RectPlateGM(3., 3.), oc.Reflector(.3, Diffuse(), one_sided=True))
+			receiver = Surface(RectPlateGM(.4, .4), oc.LambertianReceiver(1.), location=N.r_[.8, 0., z/2.])
+			engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, floor, receiver)]))
+			em = SurfaceEmitter(lamp, exitance=1000., side='front' if z < 0. else 'back')
+			res = {}
+			for nee in (False, True):
+				sensor = SurfaceSensor(receiver, 20000, side=side)
+				res[nee] = batches(lambda: (backward_trace(engine, sensor, [em], nee=nee).flux.ravel(), 20000), 4)
+			if expect_zero:
+				self.assertEqual(res[True][0][0], 0.)
+				self.assertEqual(res[False][0][0], 0.)
+			else:
+				self.assertGreater(res[True][0][0], 0.)
+				agree(self, res[False][0], res[False][1], res[True][0], res[True][1])
+
 class TestCameras(unittest.TestCase):
 	def setUp(self):
 		self.lamp = Surface(RoundPlateGM(.3), oc.LambertianReceiver(1.), location=N.r_[0., 0., .5])
@@ -487,6 +606,26 @@ class TestForwardTarget(unittest.TestCase):
 		self.assertLess(res[1][1][0], res[0][1][0]*.75)
 
 class TestRefraction(unittest.TestCase):
+	def test_rough_glass_nee(self):
+		"""Lamp in air above a rough glass interface, receiver in the glass: forward and backward agree."""
+		n = 1.5
+		lamp = Surface(RoundPlateGM(.2), oc.LambertianReceiver(1.), location=N.r_[0., 0., .5])
+		interface = Surface(RectPlateGM(4., 4.), oc.RoughRefractiveHomogenous(1., n, .3))
+		receiver = Surface(RectPlateGM(.3, .3), oc.LambertianReceiver(1.), location=N.r_[.4, 0., -.3])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, interface, receiver)]))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		def fwd():
+			receiver.get_optics_manager().reset()
+			b = em.forward_bundle(100000)
+			b.set_ref_index(N.ones(b.get_num_rays()))
+			engine.ray_tracer(b, reps=50, tree=False)
+			return N.r_[N.sum(receiver.get_optics_manager().get_all_hits()[0])], 100000
+		N.random.seed(42)
+		f, cf = batches(fwd, 8)
+		sensor = SurfaceSensor(receiver, 20000, ref_index=n)
+		b, cb = batches(lambda: (backward_trace(engine, sensor, [em], nee=True).flux.ravel(), 20000), 8)
+		agree(self, f, cf, b, cb)
+
 	def test_sky_into_glass(self):
 		"""
 		Sensor in glass (n) under a flat interface, uniform sky of radiance L: by conservation of
@@ -716,6 +855,200 @@ class TestColorRender(unittest.TestCase):
 		with self.assertRaises(ValueError):
 			PinholeCamera(N.r_[0., -2., .8], N.r_[0., 0., 0.], color_only=True)
 
+class TestSinglePrecision(unittest.TestCase):
+	def test_float32_spectra(self):
+		"""Single-precision spectra: the same results to rounding; the spectra stay float32."""
+		from tracer.ray_bundle import concatenate_rays
+		wl = N.linspace(400e-9, 700e-9, 7)
+		rho = N.linspace(.2, .8, 7)
+		floor = oc.Lambertian_directional_axisymmetric_piecewise_spectral(N.r_[0., N.pi/2.], N.vstack([1. - rho]*2), wl)
+		engine, lamp, f, receiver = reflector_scene(floor)
+		em = SurfaceEmitter(lamp, exitance=1000., side='back', spectrum=(wl, N.ones(7)))
+		res = {}
+		for dtype in (float, N.float32):
+			N.random.seed(45)
+			res[dtype] = backward_trace(engine, SurfaceSensor(receiver, 5000, side='back', spectral_grid=wl,
+				spectra_dtype=dtype), [em], nee=True)
+		N.testing.assert_allclose(res[N.float32].spectral, res[float].spectral, rtol=1e-5)
+		# dtype kept through inherit, set_spectra and joining bundles on different grids
+		b = SurfaceSensor(receiver, 10, spectral_grid=wl, spectra_dtype=N.float32).generate().bundle
+		self.assertEqual(b.get_spectra().dtype, N.float32)
+		c = b.inherit(N.arange(5), spectra=b.get_spectra()[:,:5]*2.)
+		self.assertEqual(c.get_spectra().dtype, N.float32)
+		c.set_spectra(c.get_spectra()*N.ones(5))
+		self.assertEqual(c.get_spectra().dtype, N.float32)
+		d = SurfaceSensor(receiver, 3, spectral_grid=N.linspace(400e-9, 700e-9, 4)).generate().bundle
+		self.assertEqual(concatenate_rays([b, d]).get_spectra().dtype, N.float32)
+
+class TestCaustics(unittest.TestCase):
+	"""Caustic split: light tracing to the camera, photons for caustics seen through delta surfaces."""
+	def mirror_scene(self):
+		"""Lamp, vertical mirror at x = 1 (R = 0.9), Lambertian floor: the caustic is the floor lit by the
+		lamp's mirror image."""
+		from tracer.spatial_geometry import roty
+		lamp = Surface(RoundPlateGM(.2), oc.LambertianReceiver(1.), location=N.r_[.5, 0., 1.])
+		floor = Surface(RectPlateGM(2., 2.), oc.Lambertian(.3))
+		mirror = Surface(RectPlateGM(6., 6.), oc.Reflective(.1), location=N.r_[1., 0., 0.], rotation=roty(-N.pi/2.)[:3,:3])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, floor, mirror)]))
+		return engine, floor, SurfaceEmitter(lamp, exitance=1000., side='back')
+
+	def virtual_lamp_image(self, cam):
+		"""Exact reference: the floor lit directly by the mirrored lamp (exitance x 0.9), NEE with MIS."""
+		lamp = Surface(RoundPlateGM(.2), oc.LambertianReceiver(1.), location=N.r_[1.5, 0., 1.])
+		floor = Surface(RectPlateGM(2., 2.), oc.Lambertian(.3))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, floor)]))
+		em = SurfaceEmitter(lamp, exitance=900., side='back')
+		N.random.seed(46)
+		return N.mean([backward_trace(engine, cam, [em], nee=True, reps=2).values for k in range(3)], axis=0)
+
+	def test_states(self):
+		from tracer.backward import caustics as C
+		s = N.array([C.START, C.START, C.PRE, C.PRE, C.DIRECT_C, C.DIRECT_C, C.CAUSTIC_C, C.CAUSTIC_C,
+			C.DIRECT_M, C.DIRECT_M, C.CAUSTIC_M, C.CAUSTIC_M])
+		delta = N.tile([True, False], 6)
+		N.testing.assert_array_equal(C.next_state(s, delta), [C.PRE, C.DIRECT_C, C.PRE, C.DIRECT_M, C.CAUSTIC_C,
+			C.DIRECT_C, C.CAUSTIC_C, C.DIRECT_C, C.CAUSTIC_M, C.DIRECT_M, C.CAUSTIC_M, C.DIRECT_M])
+		every = N.arange(7)
+		N.testing.assert_array_equal(C.Split().dropped(every), every == C.CAUSTIC_C)
+		N.testing.assert_array_equal(C.Split(object()).dropped(every), (every == C.CAUSTIC_C) | (every == C.CAUSTIC_M))
+
+	def test_light_tracing_normalisation(self):
+		"""Light-traced caustic of a flat mirror = direct light of the mirrored lamp (both camera kinds)."""
+		from tracer.backward.caustics import CausticTracer
+		from tracer.backward.tally import Tally
+		engine, floor, em = self.mirror_scene()
+		for cam in (PinholeCamera(N.r_[-1.5, -1.5, 2.], N.r_[0., 0., 0.], up=(0., 0., 1.), resolution=(10, 8), spp=400),
+				OrthographicCamera(N.r_[-1.5, -1.5, 2.], N.r_[0., 0., 0.], 2., up=(0., 0., 1.), resolution=(10, 8), spp=400)):
+			N.random.seed(47)
+			imgs = []
+			for k in range(5):
+				t = Tally(N.zeros(1, dtype=int), 80)
+				CausticTracer(engine, cam, [em], t, 100000, reps=2).run()
+				imgs.append(t.direct.reshape(8, 10))
+			ref = self.virtual_lamp_image(cam)
+			ok = ref > .05*ref.max()
+			ratio = N.mean(imgs, axis=0)[ok].sum()/ref[ok].sum()
+			self.assertAlmostEqual(ratio, 1., delta=.012)
+
+	def test_photon_normalisation(self):
+		"""Photon radiance on the floor = direct light of the mirrored lamp, within the kernel blur."""
+		from tracer.backward.caustics import CausticTracer, PhotonMap
+		from tracer.backward.tally import Tally
+		from tracer.backward.bsdf import adapter_for
+		engine, floor, em = self.mirror_scene()
+		cam = PinholeCamera(N.r_[-1.5, -1.5, 2.], N.r_[0., 0., 0.], up=(0., 0., 1.), resolution=(10, 8), spp=20)
+		N.random.seed(48)
+		pm = PhotonMap(50)
+		CausticTracer(engine, cam, [em], Tally(N.zeros(1, dtype=int), 80), 300000, reps=2, photon_map=pm).run()
+		start = cam.generate()
+		b = start.bundle
+		v, d = b.get_vertices(), b.get_directions()
+		p = v - v[2]/d[2]*d # on the floor z = 0
+		ok = (N.abs(p[0]) < 1.) & (N.abs(p[1]) < 1.)
+		a = adapter_for(floor.get_optics_manager())
+		a.prepare(b.inherit(N.flatnonzero(ok)), N.arange(ok.sum()))
+		L = pm.radiance(id(floor), p[:,ok], d[:,ok], N.tile(N.c_[[0., 0., 1.]], (1, ok.sum())), a)
+		pix = start.tally.bin_of_sample[ok]
+		cnt = N.bincount(pix, minlength=80)
+		img = (N.bincount(pix, L, 80)/N.maximum(cnt, 1)).reshape(8, 10)
+		ref = self.virtual_lamp_image(PinholeCamera(N.r_[-1.5, -1.5, 2.], N.r_[0., 0., 0.], up=(0., 0., 1.),
+			resolution=(10, 8), spp=400))
+		inside = (ref > .05*ref.max()) & (cnt.reshape(8, 10) == 20) # pixels entirely on the floor
+		self.assertAlmostEqual(img[inside].sum()/ref[inside].sum(), 1., delta=.03)
+
+	def test_split_unbiased(self):
+		"""
+		Mirror and glass balls, mirror wall, large lamp (backward paths find the caustics): backward
+		tracing alone and the split (light tracing; with photons) give the same image.
+		"""
+		from tracer.spatial_geometry import rotx
+		lamp = Surface(RoundPlateGM(.9), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
+		floor = Surface(RectPlateGM(6., 6.), oc.Lambertian(.3))
+		ball = Surface(SphericalGM(.4), oc.Reflective(.1), location=N.r_[.6, 0., .5])
+		glass = Surface(SphericalGM(.35), oc.RefractiveHomogenous(1., 1.5), location=N.r_[-.6, 0., .45])
+		wall = Surface(RectPlateGM(6., 3.), oc.Reflective(.1), location=N.r_[0., 1.5, 1.5], rotation=rotx(N.pi/2.)[:3,:3])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, floor, ball, glass, wall)]))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(8, 6), spp=200, ref_index=1.)
+		res = []
+		for kw in ({}, dict(caustics=20000), dict(caustics=20000, photons=30, mode='render')):
+			N.random.seed(49 + len(res))
+			imgs = N.array([backward_trace(engine, cam, [em], nee=True, reps=30, roulette=.05, **kw).values for k in range(16)])
+			res.append((imgs.mean(0), imgs.std(0, ddof=1)/4.))
+		(a, sa) = res[0]
+		for b, sb in res[1:]:
+			z = (b - a)/N.hypot(sa, sb)
+			self.assertLess(N.mean(N.abs(z) > 3.5), .03)
+			self.assertAlmostEqual(b.sum()/a.sum(), 1., delta=3.*N.sqrt((sa**2 + sb**2).sum())/a.sum())
+
+	def test_rejected(self):
+		engine, floor, em = self.mirror_scene()
+		with self.assertRaises(ValueError):
+			backward_trace(engine, SurfaceSensor(floor, 10), [em], caustics=100)
+		with self.assertRaises(ValueError):
+			backward_trace(engine, PinholeCamera(N.r_[0., 0., 2.], N.r_[0., 0., 0.], up=(0., 1., 0.)), [em], photons=10, mode='render')
+
+	def test_exact_mode(self):
+		"""Photons are biased: refused in the default exact mode, allowed and recorded in rendering mode."""
+		engine, floor, em = self.mirror_scene()
+		cam = PinholeCamera(N.r_[0., 0., 2.], N.r_[0., 0., 0.], up=(0., 1., 0.), resolution=(4, 4), spp=2)
+		with self.assertRaises(ValueError):
+			backward_trace(engine, cam, [em], nee=True, caustics=100, photons=10)
+		with self.assertRaises(ValueError):
+			backward_trace(engine, cam, [em], mode='pretty')
+		self.assertEqual(backward_trace(engine, cam, [em], nee=True, caustics=100).mode, 'exact')
+		self.assertEqual(backward_trace(engine, cam, [em], nee=True, caustics=100, photons=10, mode='render').mode, 'render')
+
+class TestRender(unittest.TestCase):
+	def test_bands(self):
+		"""Banded renders cover the whole image: a camera seeing an emitter of radiance L gets L everywhere."""
+		from tracer.backward import render
+		lamp = Surface(RectPlateGM(10., 10.), oc.LambertianReceiver(1.))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[lamp])]))
+		wl = N.linspace(400e-9, 700e-9, 4)
+		em = SurfaceEmitter(lamp, radiance=7., spectrum=(wl, N.ones(4)))
+		for color_only in (False, True):
+			cam = PinholeCamera(N.r_[0., 0., 1.], N.r_[0., 0., 0.], up=(0., 1., 0.), resolution=(6, 7), spp=2,
+				spectral_grid=wl, color_only=color_only)
+			r = render(engine, cam, [em], 3, band_rows=3, seed=1)
+			N.testing.assert_allclose(r.radiance, 7.)
+			N.testing.assert_allclose(r.radiance_se, 0., atol=1e-12)
+			self.assertEqual(r.rgb.shape, (7, 6, 3))
+			self.assertTrue(N.all(r.xyz[..., 1] > 0.))
+			self.assertEqual(r.spectral is None, color_only)
+			self.assertIsNone(cam.rows) # restored
+
+	def test_processes(self):
+		"""Batches in worker processes: the same results as in this process (seeded)."""
+		from tracer.backward import render, trace_batches
+		engine, lamp, floor, receiver = reflector_scene(oc.Lambertian(.3))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		cam = PinholeCamera(N.r_[0., -2., 1.5], N.r_[0., 0., 0.], up=(0., 0., 1.), resolution=(8, 6), spp=4)
+		a = render(engine, cam, [em], 3, band_rows=4, seed=3, nee=True)
+		b = render(engine, cam, [em], 3, band_rows=4, seed=3, nee=True, processes=2)
+		N.testing.assert_array_equal(a.radiance, b.radiance)
+		N.testing.assert_array_equal(a.radiance_se, b.radiance_se)
+		sensor = SurfaceSensor(receiver, 2000, side='back')
+		s1 = trace_batches(engine, sensor, [em], 3, seed=5, nee=True)
+		s2 = trace_batches(engine, sensor, [em], 3, seed=5, nee=True, processes=3)
+		for x, y in zip(s1, s2):
+			N.testing.assert_array_equal(x.values, y.values)
+		self.assertFalse(N.array_equal(s1[0].values, s1[1].values))
+
+	def test_bands_agree(self):
+		"""A lit Lambertian floor: banded and whole-image renders agree within their errors."""
+		from tracer.backward import render
+		engine, lamp, floor, receiver = reflector_scene(oc.Lambertian(.3))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		cam = PinholeCamera(N.r_[0., -2., 1.5], N.r_[0., 0., 0.], up=(0., 0., 1.), resolution=(8, 6), spp=64)
+		a = render(engine, cam, [em], 6, band_rows=2, seed=10, nee=True)
+		b = render(engine, cam, [em], 6, seed=100, nee=True)
+		ok = a.radiance > 0.
+		self.assertGreater(ok.mean(), .5)
+		z = N.abs(a.radiance - b.radiance)/N.hypot(a.radiance_se, b.radiance_se).clip(1e-12)
+		self.assertLess(N.median(z[ok]), 1.5)
+		self.assertLess(N.mean(z[ok] > 4.), .05)
+
 class TestMonochromatic(unittest.TestCase):
 	"""Sensors at one wavelength: spectral densities, with the emitters' spectra applied."""
 	wl = N.linspace(400e-9, 800e-9, 5)
@@ -736,6 +1069,32 @@ class TestMonochromatic(unittest.TestCase):
 		b = backward_trace(engine, SurfaceSensor(disc, 200, spectral_grid=self.wl), [col], nee=True)
 		m = backward_trace(engine, SurfaceSensor(disc, 200, wavelength=self.wl[2]), [col], nee=True)
 		self.assertAlmostEqual(m.flux[0]/b.spectral[0, 2], 1.)
+
+	def test_spectral_brdf(self):
+		"""
+		Spectral Cook-Torrance floor with NEE: polychromatic and monochromatic sensors agree with a
+		grey Cook-Torrance floor with the refractive index of the wavelength.
+		"""
+		class Material(object):
+			def m(self, w):
+				w = N.asarray(w, dtype=float)
+				return N.interp(w, [400e-9, 800e-9], [1.5, .2]) + 1j*N.interp(w, [400e-9, 800e-9], [1.9, 4.8])
+		gold = Material()
+		N.random.seed(40)
+		engine, lamp, floor, receiver = reflector_scene(oc.CookTorrance(material=gold, alpha=.3, R_lam=.05))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back', spectrum=(self.wl, N.ones(5)))
+		sensor = SurfaceSensor(receiver, 20000, side='back', spectral_grid=self.wl)
+		poly, cpoly = batches(lambda: (backward_trace(engine, sensor, [em], nee=True).spectral.ravel(), 20000), 8)
+		width = self.wl[-1] - self.wl[0]
+		for k in (0, 4):
+			mono_sensor = SurfaceSensor(receiver, 20000, side='back', wavelength=self.wl[k])
+			mono, cm = batches(lambda: (backward_trace(engine, mono_sensor, [em], nee=True).flux.ravel(), 20000), 8)
+			e2, l2, f2, r2 = reflector_scene(oc.CookTorrance(m=gold.m(self.wl[k]), alpha=.3, R_lam=.05))
+			grey_sensor = SurfaceSensor(r2, 20000, side='back')
+			grey_em = SurfaceEmitter(l2, exitance=1000., side='back')
+			grey, cg = batches(lambda: (backward_trace(e2, grey_sensor, [grey_em], nee=True).flux.ravel(), 20000), 8)
+			agree(self, poly[k]*width, cpoly[k]*width, grey, cg)
+			agree(self, mono*width, cm*width, grey, cg)
 
 	def test_grey_emitter_rejected(self):
 		disc, engine = self.disc_engine()

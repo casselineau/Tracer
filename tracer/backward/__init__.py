@@ -38,6 +38,10 @@ Optics are seen by backward tracing through adapters (tracer.backward.bsdf): opt
 are treated as delta (correct, no next-event estimation on them). New optics join with
 register_adapter(optics_class, adapter_class).
 
+Large images: render(engine, camera, emitters, n_batches, band_rows=...) traces the image in bands of
+pixel rows (memory bounded by one band) and gives the mean and per-pixel standard error;
+processes=k traces batches in k worker processes (also trace_batches() for any sensor).
+
 Refraction: give sensors the ref_index of the medium they are in; emitter radiances are those in
 the medium the rays reach them in, and scores are scaled by (n_sensor/n_emitter)**2.
 
@@ -51,5 +55,6 @@ from tracer.backward.tally import Tally, Batch
 from tracer.backward.wrappers import AdjointOptics
 from tracer.backward.guiding import Guide
 from tracer.backward.trace import backward_trace
+from tracer.backward.render import render, Render, trace_batches
 from tracer.backward.bsdf import register as register_adapter
 from tracer.backward.color import xyz_image, xyz_to_rgb, encode, srgb
