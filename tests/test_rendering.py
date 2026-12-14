@@ -1451,6 +1451,74 @@ class TestDirections(unittest.TestCase):
 		self.assertEqual(len(lines), 3 + 9*12)
 		self.assertAlmostEqual(sum(float(l.split(',')[4]) for l in lines[3:]), 3.)
 
+class TestAnalysis(TestDirections):
+	"""Spectra by direction, and the Analysis tab."""
+	def test_spectra_by_directions(self):
+		from tracer.CoIn_rendering import spectral
+		ex, e = self.ex, self.e
+		ex.click(e)
+		ex.set_bands(spectral.Bands.parse('450:950:100', 'bands', 'nm'))
+		ex.show_group([e])
+		before = e.meshes[0].flux.copy()
+		filters = [dict(theta=tuple(N.radians([0., 45.])), phi=None), dict(theta=tuple(N.radians([45., 90.])), phi=None)]
+		(l1, a), (l2, b) = ex.spectra_by_directions(filters, native=False)
+		self.assertEqual(l1, '\u03b8 0-45\u00b0')
+		N.testing.assert_allclose(a['power'], [1., 0., 0., 0., 0.]) # A: 1 W at 500 nm
+		N.testing.assert_allclose(b['power'], [0., 0., 0., 2., 0.]) # B: 2 W at 800 nm
+		every = ex.selection_spectrum(native=False)
+		N.testing.assert_allclose(a['average'] + b['average'], every['average'])
+		# Nothing else changed: no filter, the fluxmap as it was.
+		self.assertIsNone(ex.direction_filter)
+		N.testing.assert_array_equal(e.meshes[0].flux, before)
+		# With a filter set, the curves keep their own directions.
+		ex.set_direction_filter(theta=(50., 90.))
+		(l1, a2), = ex.spectra_by_directions(filters[:1], native=False)
+		N.testing.assert_allclose(a2['power'], a['power'])
+		self.assertAlmostEqual(ex.selection_spectrum(native=False)['total'], 2.)
+
+	def test_analysis_tab(self):
+		import os, tempfile
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestAnalysis.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering.qt_panel import AnalysisPanel
+		from tracer.CoIn_rendering import spectral
+		ex = self.ex
+		ex.set_bands(spectral.Bands.parse('450:950:100', 'bands', 'nm'))
+		a = AnalysisPanel(ex)
+		self.assertEqual(sorted(a.sections), ['directions', 'spectrum'])
+		p = a.spectrum
+		ex.click(self.e)
+		p.curve_mode.setCurrentIndex(p.curve_mode.findData('directions'))
+		self.assertFalse(p.dir_ranges.isHidden())
+		p.dir_ranges.setText('0-45; 45-90 / 60-120')
+		p.refresh(force=True)
+		self.assertEqual([c[0] for c in p.spectrum['curves']], ['\u03b8 0-45\u00b0', '\u03b8 45-90\u00b0, \u03c6 60-120\u00b0'])
+		N.testing.assert_allclose(p.spectrum['curves'][1][1]*4., [0., 0., 0., 2., 0.]) # W/m2 per band x 4 m2
+		self.assertIn('each direction range', p.info.text())
+		# Shift+click on the map's bin (4, 9): added to the ranges.
+		d = a.directions
+		d.refresh(force=True)
+		class Ev(object):
+			key = 'shift'
+		ev = Ev()
+		ev.inaxes = d.figure.axes[0]
+		ev.xdata, ev.ydata = N.radians(100.), N.sqrt(2.)*N.sin(N.radians(30.))
+		d._clicked(ev)
+		self.assertIsNone(ex.direction_filter) # not a filter
+		self.assertTrue(p.dir_ranges.text().endswith('; %.4g-%.4g / 90-120' % tuple(N.degrees(
+			__import__('tracer.CoIn_rendering.directional', fromlist=['x']).theta_edges(9)[4:6]))))
+		self.assertEqual(len(p.spectrum['curves']), 3)
+		with tempfile.TemporaryDirectory() as dd:
+			path = os.path.join(dd, 's.csv')
+			spectral.write_csv(path, p.spectrum, ex.spectral_quantity, 'nm')
+			head = open(path).read().splitlines()[2]
+		self.assertIn('\u03b8 0-45\u00b0', head)
+		p.dir_ranges.setText('0-95')
+		p.refresh(force=True)
+		self.assertIn('theta from 0 to 90', ex.message)
+
 class TestQtPanel(unittest.TestCase):
 	"""The Qt side panel follows and drives the Explorer (offscreen, no viewer)."""
 	setUp_scene, tearDown, entry = TestExplorer.setUp, TestExplorer.tearDown, TestExplorer.entry

@@ -985,7 +985,7 @@ class SpectrumPanel(QtWidgets.QWidget):
 	"""
 	MAX_CURVES = 12
 
-	def __init__(self, explorer, parent=None):
+	def __init__(self, explorer, parent=None, hint=True):
 		QtWidgets.QWidget.__init__(self, parent)
 		from tracer.CoIn_rendering import spectral
 		self.ex = ex = explorer
@@ -994,11 +994,11 @@ class SpectrumPanel(QtWidgets.QWidget):
 		self.spectrum = None
 		lay = QtWidgets.QVBoxLayout(self)
 		lay.setContentsMargins(4, 4, 4, 4)
-		hint = QtWidgets.QLabel('Selection mode (Tab): Ctrl+click a cell, Ctrl+Shift+click to add or remove '
-			'cells, Ctrl+drag for the cells in a box. Without cells: all the cells of the selected surfaces.')
-		hint.setWordWrap(True)
-		hint.setStyleSheet('color: gray')
-		lay.addWidget(hint)
+		if hint:
+			hint = QtWidgets.QLabel(AnalysisPanel.HINT)
+			hint.setWordWrap(True)
+			hint.setStyleSheet('color: gray')
+			lay.addWidget(hint)
 
 		ex.ensure_bands()
 		form = QtWidgets.QGridLayout()
@@ -1098,10 +1098,27 @@ class SpectrumPanel(QtWidgets.QWidget):
 		self.view_params.setSizePolicy(QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Maximum)
 		lay.addWidget(self.view_params)
 
-		self.curves = QtWidgets.QCheckBox('One curve per surface (up to %i)' % self.MAX_CURVES)
-		self.curves.setChecked(True)
-		self.curves.toggled.connect(lambda on: self.refresh(force=True))
-		lay.addWidget(self.curves)
+		row = QtWidgets.QHBoxLayout()
+		row.addWidget(QtWidgets.QLabel('Curves'))
+		self.curve_mode = QtWidgets.QComboBox()
+		self.curve_mode.addItem('Average only', 'none')
+		self.curve_mode.addItem('One per surface (up to %i)' % self.MAX_CURVES, 'surfaces')
+		if ex.has_directions():
+			self.curve_mode.addItem('One per direction range', 'directions')
+		self.curve_mode.setCurrentIndex(1)
+		self.curve_mode.setToolTip('Curves drawn with the average of the selection: one per selected surface, or '
+			'the light from each direction range (its flux over the whole selection area: ranges sharing out the '
+			'hemisphere add up to the average of all directions)')
+		self.curve_mode.currentIndexChanged.connect(self._curve_mode_changed)
+		row.addWidget(self.curve_mode, 1)
+		lay.addLayout(row)
+		self.dir_ranges = QtWidgets.QLineEdit('0-30; 30-60; 60-90')
+		self.dir_ranges.setToolTip('Direction ranges, separated by ;: \u03b8 from-to in degrees from the normal, '
+			'optionally / \u03c6 from-to (e.g. 0-30; 30-90 / -90-90). Shift+click a bin of the directions map to '
+			'add it.')
+		self.dir_ranges.returnPressed.connect(lambda: self.refresh(force=True))
+		self.dir_ranges.setVisible(False)
+		lay.addWidget(self.dir_ranges)
 
 		self.info = QtWidgets.QLabel()
 		self.info.setWordWrap(True)
@@ -1254,7 +1271,8 @@ class SpectrumPanel(QtWidgets.QWidget):
 		b = ex.bands
 		return (tuple(id(e) for e in ex.selection), tuple(sorted((k, tuple(sorted(v))) for k, v in ex.cells.items())),
 			None if b is None else b.key(), ex.spectral_quantity, ex.wl_unit, tuple(id(e) for e in ex.registry),
-			self.curves.isChecked())
+			self.curve_mode.currentData(), self.dir_ranges.text() if self.curve_mode.currentData() == 'directions'
+			else None, str(ex.direction_filter))
 
 	def sync(self):
 		if not self._guarding:
@@ -1272,6 +1290,62 @@ class SpectrumPanel(QtWidgets.QWidget):
 	def showEvent(self, ev):
 		QtWidgets.QWidget.showEvent(self, ev)
 		self.refresh()
+
+	def _curve_mode_changed(self, i):
+		self.dir_ranges.setVisible(self.curve_mode.currentData() == 'directions')
+		self.refresh(force=True)
+
+	def add_direction_range(self, theta, phi=None):
+		"""Add a direction range (degrees) to the direction curves, and show them."""
+		text = '%.4g-%.4g' % tuple(theta) + ('' if phi is None else ' / %.4g-%.4g' % tuple(phi))
+		old = self.dir_ranges.text().strip()
+		if self.curve_mode.currentData() != 'directions' or not old:
+			self.dir_ranges.setText(text)
+		else:
+			self.dir_ranges.setText(old + '; ' + text)
+		k = self.curve_mode.findData('directions')
+		if k >= 0:
+			self.curve_mode.setCurrentIndex(k)
+		self.refresh(force=True)
+
+	def direction_filters(self):
+		"""The typed direction ranges, as direction filters (radians)."""
+		from tracer.CoIn_rendering.qt_panel import DirectionPanel
+		out = []
+		for part in self.dir_ranges.text().split(';'):
+			if not part.strip():
+				continue
+			t, _, p = part.partition('/')
+			t = DirectionPanel._range(t) or (0., 90.)
+			p = DirectionPanel._range(p) if p.strip() else None
+			if not 0. <= t[0] <= t[1] <= 90.:
+				raise ValueError('%r: theta from 0 to 90 deg, low <= high' % part.strip())
+			out.append(dict(theta=tuple(N.radians(t)), phi=None if p is None else tuple(N.radians(p))))
+		return out
+
+	def _curves(self, s):
+		"""[(label, values)] drawn with the average (the spectrum's grid or bands), and their title."""
+		mode = self.curve_mode.currentData()
+		if mode == 'surfaces':
+			return (s['curves'] if 1 < len(s['curves']) <= self.MAX_CURVES else []), 'surface'
+		if mode != 'directions':
+			return [], None
+		try:
+			filters = self.direction_filters()
+		except ValueError as err:
+			self.ex.message = 'direction ranges: %s' % err
+			return [], None
+		curves = []
+		for label, d in self.ex.spectra_by_directions(filters[:self.MAX_CURVES], native=s['native']):
+			if d is None or d['average'] is None:
+				curves.append((label, N.zeros_like(s['average'])))
+			elif s['native'] and not (len(d['grid']) == len(s['grid']) and N.array_equal(d['grid'], s['grid'])):
+				v = self.spectral.evaluate(d['grid'], d.get('sides', N.zeros(len(d['grid']), int)), d['average'],
+					s['grid'], s.get('sides', N.zeros(len(s['grid']), int)))[0]
+				curves.append((label, v*d['area']/s['area'] if s['area'] else v))
+			else: # over the whole selection's area
+				curves.append((label, d['average']*d['area']/s['area'] if s['area'] else d['average']))
+		return curves, 'direction'
 
 	def refresh(self, force=False):
 		sig = self._signature_now()
@@ -1300,10 +1374,11 @@ class SpectrumPanel(QtWidgets.QWidget):
 			# Polychromatic: exact, piecewise linear between the wavelength nodes of the spectra.
 			scale = sp.WL_UNITS[unit]
 			x = s['grid']/scale
-			many = self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES
-			if many:
-				for name, c in s['curves']:
-					ax.plot(x, c*scale, '-', linewidth=1., label=name)
+			curves, what = self._curves(s)
+			many = bool(curves)
+			s = self.spectrum = dict(s, curves=curves) if what == 'direction' else s
+			for name, c in curves:
+				ax.plot(x, c*scale, '-', linewidth=1., label=name)
 			ax.plot(x, s['average']*scale, '-', color='black', linewidth=2.2, label='average',
 				marker='.' if len(x) <= 200 else None, markersize=4)
 			ax.set_xlabel('Wavelength (%s)' % sp.UNIT_TEXT[unit])
@@ -1328,14 +1403,15 @@ class SpectrumPanel(QtWidgets.QWidget):
 					return ax.stairs(v, N.r_[lo, hi[-1]], **kw)
 				ax.hlines(v, lo, hi, **{k: x for k, x in kw.items() if k in ('color', 'linewidth', 'label')})
 				return ax.plot((lo + hi)/2., v, 'o', color=kw.get('color'), markersize=3)
-			if self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES:
-				for name, c in s['curves']:
-					draw(c, linewidth=1., label=name)
+			curves, what = self._curves(s)
+			s = self.spectrum = dict(s, curves=curves) if what == 'direction' else s
+			for name, c in curves:
+				draw(c, linewidth=1., label=name)
 			draw(s['average'], color='black', linewidth=2.2, label='average')
 			ax.set_xlabel('Wavelength (%s)' % sp.UNIT_TEXT[unit])
 			ax.set_ylabel(sp.quantity_label(q, unit))
 			ax.grid(True, alpha=.3)
-			if self.curves.isChecked() and 1 < len(s['curves']) <= self.MAX_CURVES:
+			if curves:
 				ax.legend(fontsize='small')
 			how = {'spectral': ' Histogram of the ray wavelengths (one per ray) in the bands.',
 				'polychromatic': ' Exact integrals of the piecewise-linear spectra over the bands.',
@@ -1345,7 +1421,18 @@ class SpectrumPanel(QtWidgets.QWidget):
 				% ('Selected cells' if s['what'] == 'cells' else 'Selected surfaces', s['cells'],
 				's' if s['cells'] != 1 else '', s['surfaces'], 's' if s['surfaces'] != 1 else '', s['area'], s['total'],
 				how) + (' (%i selected surface(s) without spectral results)' % s['skipped'] if s['skipped'] else ''))
+		if s and s.get('average') is not None and self.curve_mode.currentData() == 'directions':
+			self.info.setText(self.info.text() + ' Curves: the flux from each direction range over the whole '
+				'selection area (surfaces whose optics do not record directions are left out of them).')
+		if ex.direction_filter is not None and s and s.get('average') is not None:
+			self.info.setText(self.info.text() + ' Average: only %s (direction filter).'
+				% self.directional_text(ex.direction_filter))
 		self.canvas.draw_idle()
+
+	@staticmethod
+	def directional_text(filt):
+		from tracer.CoIn_rendering import directional
+		return directional.filter_text(filt)
 
 	def export_csv(self):
 		if not self.spectrum or self.spectrum['average'] is None:
@@ -1364,7 +1451,7 @@ class DirectionPanel(QtWidgets.QWidget):
 	profile, in W/m2/sr or per projected sr (radiance). A direction filter keeps only some
 	directions in the spectra and fluxmaps: typed, or a click on a bin of the map.
 	"""
-	def __init__(self, explorer, parent=None):
+	def __init__(self, explorer, parent=None, hint=True):
 		QtWidgets.QWidget.__init__(self, parent)
 		from tracer.CoIn_rendering import directional
 		self.ex = ex = explorer
@@ -1372,11 +1459,13 @@ class DirectionPanel(QtWidgets.QWidget):
 		self._signature = None
 		self.grid = None
 		self._guarding = False
+		self.on_add_range = None # f(theta (lo, hi), phi (lo, hi) or None) in degrees: Shift+click on a bin
 		lay = QtWidgets.QVBoxLayout(self)
 		lay.setContentsMargins(4, 4, 4, 4)
-		hint = QtWidgets.QLabel('Light absorbed on the selected cells (Ctrl+click, Ctrl+drag in selection mode) or '
-			'surfaces, by the direction it came from. \u03b8: from the surface normal; \u03c6: about it, from the '
-			'first mesh direction. Click a bin to keep only its directions in the spectra and fluxmaps.')
+		text = ('\u03b8: from the surface normal; \u03c6: about it, from the first mesh direction. Click a bin to keep '
+			'only its directions in the spectra and fluxmaps; Shift+click to add it to the spectrum curves.')
+		hint = QtWidgets.QLabel(('Light absorbed on the selected cells (Ctrl+click, Ctrl+drag in selection mode) or '
+			'surfaces, by the direction it came from. ' if hint else '') + text)
 		hint.setWordWrap(True)
 		hint.setStyleSheet('color: gray')
 		lay.addWidget(hint)
@@ -1486,6 +1575,9 @@ class DirectionPanel(QtWidgets.QWidget):
 		j = min(N.searchsorted(pe, phi, side='right') - 1, len(pe) - 2)
 		t = N.degrees(te[i:i + 2])
 		p = N.degrees(pe[j:j + 2]) if len(pe) > 2 else None
+		if getattr(ev, 'key', None) == 'shift' and self.on_add_range is not None:
+			self.on_add_range(tuple(t), None if p is None else tuple(p))
+			return
 		self.f_theta.setText('%.4g-%.4g' % tuple(t))
 		self.f_phi.setText('' if p is None else '%.4g-%.4g' % tuple(p))
 		self.ex.set_direction_filter(theta=tuple(t), phi=None if p is None else tuple(p))
@@ -1556,6 +1648,46 @@ class DirectionPanel(QtWidgets.QWidget):
 			self.ex.message = 'directions written to %s' % path
 			self.ex.update()
 
+class AnalysisPanel(QtWidgets.QScrollArea):
+	"""
+	The Analysis tab: what was absorbed on the selected cells or surfaces, by direction (the
+	Directions section, with optics that record directions) and by wavelength (the Spectrum
+	section, with spectral results), with one selection hint; the spectrum can be split by
+	direction ranges, and a direction filter applies to both and to the fluxmaps.
+	"""
+	HINT = ('Selection mode (Tab): Ctrl+click a cell, Ctrl+Shift+click to add or remove cells, Ctrl+drag for the '
+		'cells in a box. Without cells: all the cells of the selected surfaces.')
+
+	def __init__(self, explorer, parent=None):
+		QtWidgets.QScrollArea.__init__(self, parent)
+		self.setWidgetResizable(True)
+		self.setFrameShape(QtWidgets.QFrame.NoFrame)
+		inner = QtWidgets.QWidget()
+		lay = QtWidgets.QVBoxLayout(inner)
+		lay.setContentsMargins(4, 4, 4, 4)
+		hint = QtWidgets.QLabel(self.HINT)
+		hint.setWordWrap(True)
+		hint.setStyleSheet('color: gray')
+		lay.addWidget(hint)
+		self.directions = self.spectrum = None
+		self.sections = {}
+		if explorer.has_directions():
+			self.directions = DirectionPanel(explorer, hint=False)
+			box = Section('Directions')
+			box.body.addWidget(self.directions)
+			lay.addWidget(box)
+			self.sections['directions'] = box
+		if explorer.has_spectra():
+			self.spectrum = SpectrumPanel(explorer, hint=False)
+			box = Section('Spectrum')
+			box.body.addWidget(self.spectrum)
+			lay.addWidget(box)
+			self.sections['spectrum'] = box
+		if self.directions is not None and self.spectrum is not None:
+			self.directions.on_add_range = self.spectrum.add_direction_range
+		lay.addStretch(1)
+		self.setWidget(inner)
+
 def export_filters():
 	"""File dialog filters of the 3D formats (mesh_io.FORMATS), the most complete first."""
 	from ray_trace_utils.mesh_io import FORMATS
@@ -1625,14 +1757,11 @@ class ExplorerWindow(object):
 		self.tabs.addTab(scroll, 'Controls')
 		self.scene_tree = SceneTree(ex)
 		self.tabs.addTab(self.scene_tree, 'Scene')
-		self.spectrum = None
-		if ex.has_spectra():
-			self.spectrum = SpectrumPanel(ex)
-			self.tabs.addTab(self.spectrum, 'Spectrum')
-		self.directions = None
-		if ex.has_directions():
-			self.directions = DirectionPanel(ex)
-			self.tabs.addTab(self.directions, 'Directions')
+		self.analysis = self.spectrum = self.directions = None
+		if ex.has_spectra() or ex.has_directions():
+			self.analysis = AnalysisPanel(ex)
+			self.spectrum, self.directions = self.analysis.spectrum, self.analysis.directions
+			self.tabs.addTab(self.analysis, 'Analysis')
 		self.tabs.setMinimumWidth(240)
 		hl.addWidget(self.tabs)
 		self.fold_button = QtWidgets.QToolButton()

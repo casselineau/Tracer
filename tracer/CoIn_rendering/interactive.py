@@ -345,6 +345,7 @@ class Explorer(object):
 		self.band = None       # band shown as fluxmap (flux_view 'band'), else None
 		self.flux_view = dict(kind='total') # what the fluxmaps show (see show_flux_view())
 		self.direction_filter = None # dict(theta=(lo, hi), phi=None or (lo, hi)) radians: only these directions
+		self._filter_caches = {} # repr(filter): (token, spectral caches) of spectra_by_directions()
 		self._spec_hits = {}   # id(surface): (surface, hits or None)
 		self._spec_cells = {}  # id(entry): (entry, bands key, [(flux (faces, bands), areas (faces))] per mesh)
 		self._outlines = {}
@@ -1281,6 +1282,38 @@ class Explorer(object):
 		self._show_view(dict(self.flux_view), quiet=True)
 		self.message = 'directions: %s' % directional.filter_text(filt)
 		self.update()
+
+	def spectra_by_directions(self, filters, native=None):
+		"""
+		[(label, spectrum)]: selection_spectrum(native) of the light from each direction filter
+		(dicts as direction_filter, radians), whatever the current filter: the flux absorbed
+		from these directions over the whole selection's area (the curves of ranges sharing
+		out the hemisphere add up to the spectrum of all directions). Cached per filter.
+		"""
+		from tracer.CoIn_rendering import directional
+		out = []
+		for filt in filters:
+			out.append((directional.filter_text(filt), self._with_filter(filt, lambda: self.selection_spectrum(native))))
+		return out
+
+	def _with_filter(self, filt, fn):
+		"""fn() computed with the direction filter filt and its own spectral caches (fluxmaps untouched)."""
+		saved_filter, saved_cells = self.direction_filter, self._spec_cells
+		token = (None if self.bands is None else self.bands.key(), tuple(id(e) for e in self.registry))
+		got = self._filter_caches.get(repr(filt))
+		if got is None or got[0] != token:
+			got = (token, dict((k, v) for k, v in saved_cells.items() if isinstance(k, tuple) and k[0] == 'dir'))
+		self.direction_filter, self._spec_cells = filt, got[1]
+		try:
+			return fn()
+		finally:
+			for k, v in got[1].items(): # hit angles, shared by all filters
+				if isinstance(k, tuple) and k[0] == 'dir':
+					saved_cells.setdefault(k, v)
+			if len(self._filter_caches) > 24:
+				self._filter_caches.clear()
+			self._filter_caches[repr(filt)] = got
+			self.direction_filter, self._spec_cells = saved_filter, saved_cells
 
 	def _face_areas(self, e, m):
 		"""Areas of mesh m's drawn faces: the geometry's exact cell areas, else the drawn faces'."""
