@@ -224,14 +224,50 @@ class RayBundleView(RayBundle):
 		self.__dict__['_rel'] = N.asarray(rel)
 		self.__dict__['_check_attr'] = list(parent._check_attr)
 		self.__dict__['_copied'] = {}
-		# get_/set_ of each property: built on first use (__getattr__), as most views are
-		# only asked for vertices and directions.
+		# get_/set_ of the other properties: built on first use (__getattr__), as most views
+		# are only asked for vertices and directions.
 
 	def __reduce__(self):
 		"""Pickled as a plain RayBundle of its rays."""
 		return (_bundle_from_state, (self.inherit().__getstate__(),))
 
+	def _get(self, attr, selector=None):
+		copied = self._copied
+		if attr in copied:
+			return copied[attr] if selector is None else copied[attr][..., selector]
+		parent = self._parent
+		if attr not in parent.__dict__:
+			raise AttributeError(attr)
+		if selector is None:
+			copied[attr] = parent.__dict__[attr][..., self._rel]
+			return copied[attr]
+		return parent.__dict__[attr][..., self._rel[selector]]
+
+	def _set(self, attr, new_val, selector=None):
+		if selector is None:
+			self._copied[attr] = new_val
+		else:
+			self._get(attr)
+			self._copied[attr][..., selector] = new_val
+
+	# Accessors of the properties every bundle has, as plain methods: nothing is allocated
+	# per view (many views live at once, and per-view objects make the garbage collector
+	# run often, costly in large scenes). Other properties: __getattr__.
+	def get_vertices(self, selector=None):
+		return self._get('_vertices', selector)
+
+	def get_directions(self, selector=None):
+		return self._get('_directions', selector)
+
+	def set_vertices(self, new_val, selector=None):
+		self._set('_vertices', new_val, selector)
+
+	def set_directions(self, new_val, selector=None):
+		self._set('_directions', new_val, selector)
+
 	def _view_property(self, attr):
+		# Closures over the parent, rel and copies, not the view: no reference cycle, so a
+		# view and its copies are freed as soon as it is released.
 		parent, rel, copied = self._parent, self._rel, self._copied
 		def getter(selector=None):
 			if attr in copied:
