@@ -1494,6 +1494,115 @@ class SpectrumPanel(QtWidgets.QWidget):
 			self.ex.message = 'spectrum written to %s' % path
 			self.ex.update()
 
+class Hemisphere3D(QtWidgets.QWidget):
+	"""
+	The directions plot in 3D, drawn by Coin3D in an examiner viewer of its own (drag:
+	rotate, wheel: zoom, middle drag: pan), with a colour bar below. A click without drag on
+	the surface calls on_pick((i, j), key) with the bin and the modifier ('shift', 'control'
+	or None).
+	"""
+	def __init__(self, explorer, on_pick=None, parent=None):
+		QtWidgets.QWidget.__init__(self, parent)
+		from pivy import coin
+		from pivy.sogui import SoGuiExaminerViewer
+		from matplotlib.figure import Figure
+		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
+		self.ex, self.on_pick = explorer, on_pick
+		self.setFixedHeight(380)
+		lay = QtWidgets.QVBoxLayout(self)
+		lay.setContentsMargins(0, 0, 0, 0)
+		lay.setSpacing(2)
+		holder = QtWidgets.QWidget()
+		hl = QtWidgets.QVBoxLayout(holder)
+		hl.setContentsMargins(0, 0, 0, 0)
+		self.viewer = v = SoGuiExaminerViewer(holder)
+		v.setDecoration(False)
+		v.setBackgroundColor(coin.SbColor(.97, .97, .98))
+		v.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
+		self.gl = wrap_widget(v.getWidget())
+		hl.addWidget(self.gl)
+		lay.addWidget(holder, 1)
+		self.bar_figure = Figure(figsize=(4., .7))
+		self.bar_canvas = FigureCanvasQTAgg(self.bar_figure)
+		self.bar_canvas.setFixedHeight(66)
+		lay.addWidget(self.bar_canvas)
+		self.root = coin.SoSeparator()
+		self.camera = coin.SoPerspectiveCamera()
+		self.root.addChild(self.camera)
+		self.content = coin.SoSeparator()
+		self.root.addChild(self.content)
+		v.setSceneGraph(self.root)
+		self.bins = None
+		self._shape = None
+		self._down = None
+		self._filter = _qt_filter()(self._event)
+		self.glarea = wrap_widget(v.getGLWidget())
+		self.glarea.installEventFilter(self._filter)
+
+	def show_values(self, te, pe, Q, inside=None, label=''):
+		from matplotlib import colors
+		import matplotlib
+		from tracer.CoIn_rendering import hemisphere3d as h3
+		V = N.nan_to_num(N.asarray(Q, dtype=float))
+		lo, hi = float(V.min()), float(V.max())
+		norm = colors.Normalize(lo, hi if hi > lo else lo + 1.)
+		cmap = matplotlib.colormaps[self.ex.cmap]
+		shader = h3.shaded_program(self.ex.shading) if self.ex.lighting == 'shaded' else None
+		node, self.bins = h3.hemisphere_scene(te, pe, Q, cmap, norm, inside, shader)
+		self.content.removeAllChildren()
+		self.content.addChild(node)
+		shape = (len(te), len(pe), round(hi, 12))
+		if shape != self._shape: # a new grid or scale: frame it, seen from above at an angle
+			self._shape = shape
+			r = max(hi, 1e-300)
+			self.camera.position = (2.2*r, -2.6*r, 2.4*r)
+			self.camera.pointAt(coin_vec((0., 0., .3*r)), coin_vec((0., 0., 1.)))
+			self.viewer.viewAll()
+		self.bar_figure.clear()
+		ax = self.bar_figure.add_axes([.06, .42, .88, .26])
+		from matplotlib import cm
+		self.bar_figure.colorbar(cm.ScalarMappable(norm=norm, cmap=cmap), cax=ax, orientation='horizontal')
+		ax.tick_params(labelsize=7)
+		ax.set_title(label, fontsize=8, pad=2)
+		self.bar_canvas.draw_idle()
+
+	def pick(self, x, y):
+		"""The bin at a pixel of the view (Qt coordinates, from its top left), or None."""
+		from pivy import coin
+		from tracer.CoIn_rendering import hemisphere3d as h3
+		vp = self.viewer.getViewportRegion()
+		size = tuple(vp.getViewportSizePixels())
+		ratio = size[0]/max(self.glarea.width(), 1)
+		pa = coin.SoRayPickAction(vp)
+		pa.setPoint(coin.SbVec2s(int(x*ratio), int(size[1] - 1 - y*ratio)))
+		pa.apply(self.root)
+		return h3.picked_bin(pa.getPickedPoint(), self.bins) if self.bins is not None else None
+
+	def _event(self, obj, ev):
+		"""A left click without drag picks a bin; everything goes on to the viewer (rotation...)."""
+		E = QtCore.QEvent
+		t = ev.type()
+		if t == E.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
+			self._down = ev.pos()
+		elif t == E.MouseButtonRelease and ev.button() == QtCore.Qt.LeftButton and self._down is not None:
+			moved = (ev.pos() - self._down).manhattanLength()
+			self._down = None
+			if moved <= 3 and self.on_pick is not None:
+				b = self.pick(ev.pos().x(), ev.pos().y())
+				if b is not None:
+					m = ev.modifiers()
+					key = 'control' if m & QtCore.Qt.ControlModifier else 'shift' if m & QtCore.Qt.ShiftModifier else None
+					QtCore.QTimer.singleShot(0, lambda: self.on_pick(b, key))
+		return False
+
+def coin_vec(v):
+	from pivy import coin
+	return coin.SbVec3f(*[float(x) for x in v])
+
+def _qt_filter():
+	from tracer.CoIn_rendering.interactive import _qt_filter_class
+	return _qt_filter_class()
+
 class HeightGrip(QtWidgets.QFrame):
 	"""A thin handle under a widget: drag it to make the widget taller or shorter (its height is remembered)."""
 	def __init__(self, target, minimum=120, maximum=2000, parent=None):
@@ -1605,8 +1714,9 @@ class DirectionPanel(QtWidgets.QWidget):
 		self.plot_mode.addItem('Hemisphere map', 'map')
 		self.plot_mode.addItem('3D (radius: value)', '3d')
 		self.plot_mode.setToolTip('Map: equal-area projection of the hemisphere (drag a bin or a box of bins to '
-			'select them). 3D: each direction at a distance from the centre equal to its value, coloured by it; '
-			'drag to rotate')
+			'select them). 3D (Coin3D): each direction at a distance from the centre equal to its value, coloured '
+			'by it; drag to rotate, wheel to zoom, click a bin to select it (Shift: add or remove, Ctrl: spectrum '
+			'curve)')
 		self.plot_mode.currentIndexChanged.connect(lambda i: self.refresh(force=True))
 		row.addWidget(self.plot_mode, 1)
 		lay.addLayout(row)
@@ -1617,11 +1727,17 @@ class DirectionPanel(QtWidgets.QWidget):
 		self.profile_figure = Figure(figsize=(4., 2.), tight_layout=True)
 		self.profile_canvas = FigureCanvasQTAgg(self.profile_figure)
 		self.profile_canvas.setFixedHeight(180)
+		self._grips = {}
 		for c in (self.canvas, self.profile_canvas):
 			c.mpl_connect('button_press_event', self._pressed)
 			c.mpl_connect('button_release_event', self._released)
 			lay.addWidget(c)
-			lay.addWidget(HeightGrip(c))
+			self._grips[id(c)] = g = HeightGrip(c)
+			lay.addWidget(g)
+			if c is self.canvas: # the 3D view goes here (made when first shown)
+				self._view_index = lay.indexOf(g) + 1
+		self._layout = lay
+		self.view3d = None
 		self._press = None
 		self.export = QtWidgets.QPushButton('Export CSV...')
 		self.export.clicked.connect(self.export_csv)
@@ -1687,8 +1803,14 @@ class DirectionPanel(QtWidgets.QWidget):
 	def _released(self, ev):
 		start, key = self._press if self._press is not None else (None, None)
 		self._press = None
-		end = self._bin_at(ev)
-		if start is None or end is None or start[0] != end[0]:
+		self.select(start, self._bin_at(ev), key)
+
+	def select(self, start, end, key=None):
+		"""
+		Bins chosen with the mouse, from start to end (('map', i, j) or ('ring', i, None)); key:
+		None (keep them), 'shift' (add, or toggle one), 'control' (add one to the spectrum curves).
+		"""
+		if start is None or end is None or start[0] != end[0] or self.grid is None or self.grid['values'] is None:
 			return
 		key = key or ''
 		g = self.grid
@@ -1775,8 +1897,10 @@ class DirectionPanel(QtWidgets.QWidget):
 			return
 		te, pe, Q = g['theta_edges'], g['phi_edges'], g['values']
 		label = d.QUANTITIES[g['quantity']]
-		if self.plot_mode.currentData() == '3d':
-			self._draw_3d(te, pe, Q, label)
+		three = self.plot_mode.currentData() == '3d'
+		self._show_3d(three)
+		if three:
+			self._draw_3d(te, pe, Q, g, label)
 		else:
 			self._draw_map(te, pe, Q, g, label)
 		ax2 = self.profile_ax = self.profile_figure.add_subplot(1, 1, 1)
@@ -1824,59 +1948,26 @@ class DirectionPanel(QtWidgets.QWidget):
 		ax.grid(alpha=.3)
 		self.figure.colorbar(sm, ax=ax, shrink=.8, pad=.1).set_label(label, fontsize=8)
 
-	def _draw_3d(self, te, pe, Q, label):
-		"""
-		Rotatable 3D plot: the direction of each bin at a distance from the origin equal to its
-		value (radii interpolated between the bin centres, so the surface is continuous),
-		coloured by the bin's value; z: the surface normal, x: the first mesh direction.
-		"""
-		from matplotlib import cm, colors
-		V = N.nan_to_num(N.asarray(Q, dtype=float))
-		nt, nph = V.shape
-		# Values at the bin corners: mean of the bins around each (phi wraps; one value at the pole).
-		Vp = N.c_[V[:, -1:], V, V[:, :1]]
-		corners = N.zeros((nt + 1, nph + 1))
-		corners[0] = V[0].mean()
-		inner = .5*(Vp[:, :-1] + Vp[:, 1:]) # (nt, nph + 1): at the phi edges, along each ring
-		corners[1:-1] = .5*(inner[:-1] + inner[1:]) if nt > 1 else corners[1:-1]
-		corners[-1] = inner[-1]
-		kt = max(1, int(N.ceil(36./nt)))
-		kp = max(1, int(N.ceil(72./nph)))
-		# Fine grid: bilinear radii inside each bin, the bin's colour.
-		tt = N.concatenate([N.linspace(te[i], te[i + 1], kt + 1)[:-1] for i in range(nt)] + [te[-1:]])
-		pp = N.concatenate([N.linspace(pe[j], pe[j + 1], kp + 1)[:-1] for j in range(nph)] + [pe[-1:]])
-		ui = N.interp(N.arange(len(tt)), N.arange(0, len(tt), kt), N.arange(nt + 1))
-		uj = N.interp(N.arange(len(pp)), N.arange(0, len(pp), kp), N.arange(nph + 1))
-		i0 = N.minimum(N.floor(ui).astype(int), nt - 1)
-		j0 = N.minimum(N.floor(uj).astype(int), nph - 1)
-		a, b = (ui - i0)[:, None], (uj - j0)[None, :]
-		R = ((1 - a)*(1 - b)*corners[i0][:, j0] + a*(1 - b)*corners[i0 + 1][:, j0] + (1 - a)*b*corners[i0][:, j0 + 1]
-			+ a*b*corners[i0 + 1][:, j0 + 1])
-		T, P = N.meshgrid(tt, pp, indexing='ij')
-		X, Y, Z = R*N.sin(T)*N.cos(P), R*N.sin(T)*N.sin(P), R*N.cos(T)
-		norm = colors.Normalize(N.nanmin(V), N.nanmax(V) if N.nanmax(V) > N.nanmin(V) else N.nanmin(V) + 1.)
-		import matplotlib
-		cmap = matplotlib.colormaps[self.ex.cmap]
-		fi = N.minimum(N.arange(len(tt) - 1)//kt, nt - 1)
-		fj = N.minimum(N.arange(len(pp) - 1)//kp, nph - 1)
-		face = cmap(norm(V[fi][:, fj]))
-		inside = self.grid.get('inside')
-		if self.ex.direction_filter is not None and inside is not None: # dim the bins left out
-			out = ~N.asarray(inside)[fi][:, fj]
-			face[out, :3] = .55*face[out, :3] + .45*.85
-		ax = self.figure.add_subplot(1, 1, 1, projection='3d')
-		ax.plot_surface(X, Y, Z, facecolors=face, rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False)
-		top = float(N.nanmax(R)) or 1.
-		ax.set_xlim(-top, top)
-		ax.set_ylim(-top, top)
-		ax.set_zlim(0., top)
-		ax.set_box_aspect((2., 2., 1.))
-		ax.set_xlabel('x (\u03c6 0\u00b0)', fontsize=7)
-		ax.set_ylabel('y (\u03c6 90\u00b0)', fontsize=7)
-		ax.set_zlabel('normal', fontsize=7)
-		ax.tick_params(labelsize=6)
-		sm = cm.ScalarMappable(norm=norm, cmap=cmap)
-		self.figure.colorbar(sm, ax=ax, shrink=.6, pad=.02, orientation='horizontal').set_label(label, fontsize=8)
+	VIEW_3D = None # the class of the 3D view (Hemisphere3D; replaced in tests)
+
+	def _show_3d(self, on):
+		"""The Coin3D view in place of the map (made when first needed), or the map."""
+		if on and self.view3d is None:
+			cls = self.VIEW_3D or Hemisphere3D
+			self.view3d = cls(self.ex, on_pick=lambda b, key: self.select(('map',) + b, ('map',) + b, key))
+			self._layout.insertWidget(self._view_index, self.view3d)
+			self._grip3d = HeightGrip(self.view3d, minimum=200)
+			self._layout.insertWidget(self._view_index + 1, self._grip3d)
+		self.canvas.setVisible(not on)
+		self._grips[id(self.canvas)].setVisible(not on)
+		if self.view3d is not None:
+			self.view3d.setVisible(on)
+			self._grip3d.setVisible(on)
+
+	def _draw_3d(self, te, pe, Q, g, label):
+		"""The values in 3D, with Coin3D (Hemisphere3D): bins left out by the filter dimmed, those kept tinted."""
+		inside = g['inside'] if g['filter'] is not None else None
+		self.view3d.show_values(te, pe, Q, inside, label)
 
 	def export_csv(self):
 		if not self.grid or self.grid['values'] is None:
@@ -1886,6 +1977,7 @@ class DirectionPanel(QtWidgets.QWidget):
 			self.directional.write_csv(path, self.grid)
 			self.ex.message = 'directions written to %s' % path
 			self.ex.update()
+
 
 class AnalysisPanel(QtWidgets.QScrollArea):
 	"""

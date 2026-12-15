@@ -1531,15 +1531,33 @@ class TestDirectionBins(TestDirections):
 		from tracer.CoIn_rendering.qt_panel import DirectionPanel, AnalysisPanel, ExplorerPanel, HeightGrip
 		ex = self.ex
 		ex.click(self.e)
+		shown = []
+		class View(QtWidgets.QWidget): # stands for the Coin3D view (no GL here)
+			def __init__(self, ex, on_pick=None):
+				QtWidgets.QWidget.__init__(self)
+				self.on_pick = on_pick
+			def show_values(self, te, pe, Q, inside=None, label=''):
+				shown.append((len(te) - 1, len(pe) - 1, inside is not None))
 		p = DirectionPanel(ex)
+		p.VIEW_3D = View
 		p.n_theta.setValue(120)
 		p.n_phi.setValue(240)
 		p.plot_mode.setCurrentIndex(p.plot_mode.findData('3d'))
 		p.refresh(force=True)
-		self.assertEqual(p.figure.axes[0].name, '3d')
+		self.assertEqual(shown[-1], (120, 240, False))
+		self.assertTrue(p.canvas.isHidden() and not p.view3d.isHidden())
+		# A click on a bin of the 3D view selects it (Shift: adds).
+		p.view3d.on_pick((40, 7), None)
+		self.assertEqual(len(ex.direction_filter['bins']), 1)
+		p.view3d.on_pick((40, 8), 'shift')
+		self.assertEqual(len(ex.direction_filter['bins']), 2)
+		p.refresh() # (shown: on each change)
+		self.assertEqual(shown[-1][2], True) # redrawn with the filter
+		ex.set_direction_filter()
 		p.plot_mode.setCurrentIndex(0)
 		p.refresh(force=True)
 		self.assertEqual(p.figure.axes[0].name, 'polar')
+		self.assertTrue(p.view3d.isHidden() and not p.canvas.isHidden())
 		# The map's handle resizes it.
 		grip = p.findChildren(HeightGrip)[0]
 		self.assertIs(grip.target, p.canvas)
@@ -1557,6 +1575,43 @@ class TestDirectionBins(TestDirections):
 		self.assertIsNot(panel.surf_box.parent(), panel)
 		panel.quantity_combo.setCurrentIndex(1)
 		self.assertEqual(ex.flux_quantity, 'power')
+
+class TestHemisphere3D(unittest.TestCase):
+	"""The 3D directions plot's Coin scene (hemisphere3d.py)."""
+	def test_mesh_and_pick(self):
+		import matplotlib
+		from matplotlib import colors
+		from tracer.CoIn_rendering import hemisphere3d as h3, directional
+		te, pe = directional.theta_edges(4), directional.phi_edges(6)
+		Q = N.ones((4, 6))
+		Q[1, 2] = 3.
+		X, quads, bins = h3.hemisphere_mesh(te, pe, Q, points=(8, 12))
+		self.assertEqual(len(quads), 8*12)
+		N.testing.assert_allclose(N.linalg.norm(X[:13], axis=1), 1.) # the pole ring: all ones around it
+		self.assertEqual(sorted(set(map(tuple, bins))), [(i, j) for i in range(4) for j in range(6)])
+		# Uniform values: a hemisphere of that radius.
+		X1, _, _ = h3.hemisphere_mesh(te, pe, N.full((4, 6), 2.), points=(8, 12))
+		N.testing.assert_allclose(N.linalg.norm(X1, axis=1), 2.)
+		norm = colors.Normalize(1., 3.)
+		cmap = matplotlib.colormaps['viridis']
+		rgb = h3.face_colors(Q, bins, cmap, norm)
+		N.testing.assert_allclose(rgb[(bins[:, 0] == 1) & (bins[:, 1] == 2)][0], cmap(1.)[:3])
+		node, b2 = h3.hemisphere_scene(te, pe, Q, cmap, norm)
+		# Pick straight down the normal from above: a face of the first ring.
+		vp = coin.SbViewportRegion(200, 200)
+		root = coin.SoSeparator()
+		cam = coin.SoOrthographicCamera()
+		cam.position = (0., 0., 10.)
+		cam.height = 4.
+		root.addChild(cam)
+		root.addChild(node)
+		pa = coin.SoRayPickAction(vp)
+		pa.setPoint(coin.SbVec2s(103, 100))
+		pa.apply(root)
+		self.assertEqual(h3.picked_bin(pa.getPickedPoint(), b2)[0], 0)
+		pa.setPoint(coin.SbVec2s(5, 5)) # outside: the frame's lines are not pickable
+		pa.apply(root)
+		self.assertIsNone(h3.picked_bin(pa.getPickedPoint(), b2))
 
 class TestAnalysis(TestDirections):
 	"""Spectra by direction, and the Analysis tab."""
