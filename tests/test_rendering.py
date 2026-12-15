@@ -1804,6 +1804,57 @@ class TestQtPanel(unittest.TestCase):
 		ex.set_explode(surfaces=0.)
 		self.assertEqual(p.explode_sliders['surfaces'].value(), 0) # follows the Explorer
 
+	def test_cells_colours_transparency_flux(self):
+		"""Selected cells: Geometry colours and transparency per cell, fluxmap and Information on the cells."""
+		p, ex = self.panel, self.ex
+		e = next(x for x in ex.registry if x.surface is self.plate)
+		m = e.meshes[0]
+		n = ex.n_faces(m)
+		self.assertGreater(n, 4)
+		ex.selection, ex.current = [e], e
+		ex.click_cell(e, m, 0)
+		ex.click_cell(e, m, 3, add=True)
+		p.sync()
+		self.assertIn('2 selected cells', p.trans_what.text())
+		plain1 = tuple(ex.cell_appearance(e, m, 1)[0])
+		p.appearance_color.changed.emit((0., 0., 1.))
+		rgb = ex.face_rgb(m)
+		self.assertEqual(len(rgb), n)
+		N.testing.assert_allclose(rgb[[0, 3]], [[0., 0., 1.]]*2)
+		N.testing.assert_allclose(rgb[1], plain1) # not selected: as before
+		p.trans_slider.setValue(60)
+		alpha = [x for x in m.material.transparency.getValues()]
+		self.assertAlmostEqual(alpha[0], .6, 6)
+		self.assertAlmostEqual(alpha[1], ex.transparency_of(e), 6)
+		p.sync()
+		self.assertEqual(p.appearance_combo.currentData(), 'single')
+		# Information: the cells first.
+		lines = ex.info_lines()
+		self.assertEqual(lines[0], '2 cells selected on 1 surface')
+		self.assertTrue(any(l.startswith('  power:') for l in lines))
+		# The fluxmap shows the selected cells only: their range and power.
+		ex.show_group([e])
+		self.assertEqual(ex.data_range(), (float(m.flux[[0, 3]].min()), float(m.flux[[0, 3]].max())))
+		areas = ex._face_areas(e, m)
+		self.assertAlmostEqual(ex.group_power(), float((N.asarray(getattr(m, 'flux_total', m.flux))*areas)[[0, 3]].sum()))
+		rgb = ex.face_rgb(m)
+		N.testing.assert_allclose(rgb[1], plain1) # not a selected cell: no flux colour
+		self.assertFalse(N.allclose(rgb[0], (0., 0., 1.))) # flux colour over the cell's own
+		ex.clear_cells()
+		self.assertEqual(ex.data_range(), (float(m.flux.min()), float(m.flux.max()))) # all the cells again
+		self.assertFalse(N.allclose(ex.face_rgb(m)[1], plain1))
+		# 'Optics colours' on a cell gives it back its surface's colour.
+		ex.show_group([])
+		ex.click_cell(e, m, 0)
+		p._set_colors('optics')
+		rgb = ex.face_rgb(m)
+		N.testing.assert_allclose(rgb[0], plain1)
+		N.testing.assert_allclose(rgb[3], (0., 0., 1.))
+		# A new resolution: other cells, the cells' settings dropped.
+		new = ex.set_resolution([e], 6)[0]
+		self.assertFalse(ex.cell_colors.get(ex._cell_key(new, new.meshes[0])))
+		self.assertFalse(ex.cell_alpha.get(ex._cell_key(new, new.meshes[0])))
+
 	def test_node_spacing(self):
 		from tracer.geometry_manager import Nodes
 		p, ex = self.panel, self.ex

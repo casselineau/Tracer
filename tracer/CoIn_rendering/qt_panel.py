@@ -320,18 +320,15 @@ class ExplorerPanel(QtWidgets.QWidget):
 			'fluxmap: their optics\' colours, or fixed colours (per object, per surface, or the colour picked)')
 		self.appearance_color = ColorButton(ex.appearance_rgb, 'Colour of the surfaces')
 		self.appearance_color.setToolTip('Pick a colour for the selected surfaces (all if none is selected)')
-		self.appearance_combo.activated.connect(
-			lambda i: self._guard(ex.set_appearance, self.appearance_combo.itemData(i), None, ex.selection or None))
-		self.appearance_color.changed.connect(
-			lambda rgb: self._guard(ex.set_appearance, 'single', rgb, ex.selection or None))
+		self.appearance_combo.activated.connect(lambda i: self._set_colors(self.appearance_combo.itemData(i)))
+		self.appearance_color.changed.connect(lambda rgb: self._set_colors('single', rgb))
 		bl.addWidget(_row('Colours', self.appearance_combo, self.appearance_color))
 		self.trans_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		self.trans_slider.setRange(0, 100)
 		self.trans_slider.setToolTip('Transparency of the selected surfaces (of all if none is selected)')
 		self.trans_label = QtWidgets.QLabel()
 		self.trans_label.setMinimumWidth(self.trans_label.fontMetrics().horizontalAdvance('100 %') + 4)
-		self.trans_slider.valueChanged.connect(lambda i: self._guard(ex.set_transparency,
-			ex.selection or ex.registry, i/100.))
+		self.trans_slider.valueChanged.connect(lambda i: self._guard(self._set_transparency, i/100.))
 		self.trans_what = QtWidgets.QLabel() # which surfaces the section changes
 		self.trans_what.setWordWrap(True)
 		bl.insertWidget(0, self.trans_what)
@@ -726,6 +723,21 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.ray_color_button.setEnabled(i == 2)
 		self.ex.set_rays(color=('level', 'energy', self.ray_color_button.rgb)[i])
 
+	def _set_colors(self, mode, rgb=None):
+		"""Geometry > Colours: for the selected cells if any, else the selected surfaces, else all."""
+		ex = self.ex
+		if ex.selected_cells():
+			self._guard(ex.set_cell_appearance, mode, rgb)
+		else:
+			self._guard(ex.set_appearance, mode, rgb, ex.selection or None)
+
+	def _set_transparency(self, t):
+		ex = self.ex
+		if ex.selected_cells():
+			ex.set_cell_transparency(t)
+		else:
+			ex.set_transparency(ex.selection or ex.registry, t)
+
 	def sync(self):
 		"""Show the Explorer's state in the controls (signals ignored meanwhile)."""
 		ex = self.ex
@@ -733,7 +745,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 		try:
 			n = len(ex.selection)
 			self.sel_label.setText('No surface selected' if not n else '%i surface%s selected' % (n, 's' if n > 1 else ''))
-			self.info.setHtml(info_html(ex.info_lines()) if ex.current is not None else
+			self.info.setHtml(info_html(ex.info_lines()) if ex.current is not None or ex.cells_summary() else
 				'<i>Click a surface in selection mode (Tab), or right-click it.</i>')
 
 			shown = bool(ex.group)
@@ -767,9 +779,21 @@ class ExplorerPanel(QtWidgets.QWidget):
 				self.trans_slider.setValue(int(round(100*t)))
 				self.trans_label.setText('%i %%' % round(100*t))
 			n = len(ex.selection)
-			self.trans_what.setText('For the %i selected surface%s:' % (n, 's' if n != 1 else '') if n
-				else 'For all the surfaces (none selected):')
-			mode, rgb = ex.appearance_of(ex.selection[-1]) if n else (ex.appearance, ex.appearance_rgb)
+			cells = ex.selected_cells()
+			nc = sum(len(f) for e, m, f in cells)
+			if nc: # the cells selected: the section changes them
+				self.trans_what.setText('For the %i selected cell%s (colours: \'Optics colours\' gives them back '
+					'their surface\'s):' % (nc, 's' if nc != 1 else ''))
+				e, m, faces = cells[-1]
+				rgb, t = ex.cell_appearance(e, m, int(faces[-1]))
+				own = int(faces[-1]) in (ex.cell_colors.get(ex._cell_key(e, m)) or {})
+				mode = 'single' if own else ex.appearance_of(e)[0]
+				self.trans_slider.setValue(int(round(100*t)))
+				self.trans_label.setText('%i %%' % round(100*t))
+			else:
+				self.trans_what.setText('For the %i selected surface%s:' % (n, 's' if n != 1 else '') if n
+					else 'For all the surfaces (none selected):')
+				mode, rgb = ex.appearance_of(ex.selection[-1]) if n else (ex.appearance, ex.appearance_rgb)
 			self.appearance_combo.setCurrentIndex(self.appearance_combo.findData(mode))
 			self.appearance_color.set_color(rgb) # (a colour picked: 'One colour')
 

@@ -322,6 +322,8 @@ class Explorer(object):
 		self.transparency = {} # id(surface): transparency set from the viewer
 		self.appearance, self.appearance_rgb = 'optics', (.8, .8, .8) # see set_appearance()
 		self.appearances = {} # id(surface): (mode, rgb) set for some surfaces
+		self.cell_colors = {} # cell key (see _cell_key): {drawn face: rgb} set for some cells
+		self.cell_alpha = {}  # cell key: {drawn face: transparency}
 		self.listeners = []    # functions called after each update (e.g. the Qt panel)
 		self.hooks = {}        # 'menu': f(items) shows a native menu; 'panel': f() shows/hides
 		                       # a panel; 'background': f(rgb) applies a background colour;
@@ -467,9 +469,25 @@ class Explorer(object):
 
 	# Fluxmap scale
 
+	def flux_faces(self, e, m):
+		"""
+		The drawn faces of mesh m (on entry e) that the fluxmap shows: None (all) when no cell
+		is selected, else the selected cells of m (maybe none).
+		"""
+		if not any(self.cells.values()):
+			return None
+		return N.array(sorted(self.cells.get(self._cell_key(e, m), ())), dtype=int)
+
+	def _shown_flux(self, e, m, values=None):
+		"""Values (default: m.flux) of the faces the fluxmap shows (see flux_faces())."""
+		v = m.flux if values is None else values
+		k = self.flux_faces(e, m)
+		return v if k is None else N.asarray(v)[k]
+
 	def data_range(self, entries=None):
-		"""Minimum and maximum face flux over entries (default: the group); None if no flux."""
-		fl = [m.flux for e in (self.group if entries is None else entries) for m in e.meshes if m.flux is not None]
+		"""Minimum and maximum face flux over entries (default: the group; the selected cells if any); None if no flux."""
+		fl = [self._shown_flux(e, m) for e in (self.group if entries is None else entries) for m in e.meshes
+			if m.flux is not None]
 		if not fl or not sum(len(f) for f in fl):
 			return None
 		allf = N.concatenate(fl)
@@ -1220,6 +1238,7 @@ class Explorer(object):
 		self._draw_cells(entry)
 		self.current = entry
 		self.message = self._cells_message()
+		self._cells_changed()
 		self.update()
 
 	def select_cells_box(self, rect, add=False):
@@ -1247,6 +1266,7 @@ class Explorer(object):
 		for e in touched:
 			self._draw_cells(e)
 		self.message = '%i cell%s in the box; %s' % (found, 's' if found != 1 else '', self._cells_message())
+		self._cells_changed()
 		self.update()
 		return found
 
@@ -1256,13 +1276,26 @@ class Explorer(object):
 			if m.sep.findChild(sep) >= 0:
 				m.sep.removeChild(sep)
 		self._cell_marks = {}
+		self._cells_changed()
 		if not quiet:
 			self.message = 'cells cleared'
 			self.update()
 
+	def _cells_changed(self):
+		"""The fluxmap shows the selected cells: its limits follow them while automatic."""
+		if self.group and getattr(self, '_auto_limits', False):
+			dr = self.data_range()
+			if dr is not None:
+				self.vmin, self.vmax = dr
+				if self.vmax <= self.vmin:
+					self.vmax = self.vmin + (abs(self.vmin) or 1.)*1e-6
+
 	def _forget_cells(self, entry):
+		"""Drop entry's selected cells and the colours and transparency set on its cells (its cells change)."""
 		for m in entry.meshes:
 			self.cells.pop(self._cell_key(entry, m), None)
+			self.cell_colors.pop(self._cell_key(entry, m), None)
+			self.cell_alpha.pop(self._cell_key(entry, m), None)
 			mark = self._cell_marks.pop(id(m), None)
 			if mark is not None and m.sep.findChild(mark[1]) >= 0:
 				m.sep.removeChild(mark[1])
@@ -1951,7 +1984,7 @@ class Explorer(object):
 			for m in e.meshes:
 				f = getattr(m, 'flux_total', m.flux)
 				if f is not None:
-					total += float(N.nansum(N.asarray(f, dtype=float)*self._face_areas(e, m)))
+					total += float(N.nansum(self._shown_flux(e, m, N.asarray(f, dtype=float)*self._face_areas(e, m))))
 		return total
 
 	def _per_power(self, kind):
@@ -2342,6 +2375,43 @@ void main() {
 	def transparency_of(self, entry):
 		return self.transparency.get(id(entry.surface), entry.meshes[0].base.get('transparency', 0.))
 
+	def set_cell_transparency(self, transparency, cells=None):
+		"""Transparency of cells (default: the selected ones; see selected_cells()), with or without fluxmap."""
+		t = float(N.clip(transparency, 0., 1.))
+		for e, m, faces in (self.selected_cells() if cells is None else cells):
+			d = self.cell_alpha.setdefault(self._cell_key(e, m), {})
+			for f in faces:
+				d[int(f)] = t
+			if id(e) not in self._colored:
+				self._restore(m, e)
+		self.update()
+
+	def set_cell_appearance(self, mode, rgb=None, cells=None):
+		"""
+		Colours of cells (default: the selected ones) without fluxmap: the fixed colour of mode
+		(see set_appearance(): 'single' with rgb, or the colour of their object or surface);
+		'optics': back to their surface's colours.
+		"""
+		for e, m, faces in (self.selected_cells() if cells is None else cells):
+			key = self._cell_key(e, m)
+			if mode == 'optics':
+				d = self.cell_colors.get(key, {})
+				for f in faces:
+					d.pop(int(f), None)
+			else:
+				c = self._mode_color(e, mode, rgb if rgb is not None else self.appearance_of(e)[1])
+				d = self.cell_colors.setdefault(key, {})
+				for f in faces:
+					d[int(f)] = tuple(float(x) for x in c)
+			if id(e) not in self._colored:
+				self._restore(m, e)
+		self.update()
+
+	def cell_appearance(self, e, m, face):
+		"""(rgb, transparency) of a drawn face without fluxmap."""
+		rgb, alpha = self._plain_arrays(e, m)
+		return tuple(rgb[face]), float(alpha[face])
+
 	def set_transparency(self, entries, transparency):
 		"""Transparency of surfaces (in [0, 1]), with or without their fluxmap; kept when rebuilt."""
 		t = float(N.clip(transparency, 0., 1.))
@@ -2399,6 +2469,9 @@ void main() {
 	def fixed_color(self, entry):
 		"""The fixed colour of entry in its appearance, or None (its optics' colours)."""
 		mode, rgb = self.appearance_of(entry)
+		return self._mode_color(entry, mode, rgb)
+
+	def _mode_color(self, entry, mode, rgb):
 		if mode == 'optics':
 			return None
 		if mode == 'single':
@@ -2563,6 +2636,19 @@ void main() {
 					if m.flux is None:
 						continue
 					rgb, alpha = face_colors(m.flux, self.vmin, self.vmax, self.trans, self.cmap)
+					k = self.flux_faces(e, m)
+					colors, alphas = self._cell_overrides(e, m)
+					if k is not None or alphas: # only the selected cells coloured, or cells' transparency
+						prgb, palpha = self._plain_arrays(e, m)
+						if k is None:
+							k = N.arange(len(rgb))
+						prgb[k] = rgb[k]
+						if alpha is not None:
+							palpha[k] = N.asarray(alpha)[k]
+						for f, t in alphas.items():
+							if f < len(palpha):
+								palpha[f] = t
+						rgb, alpha = prgb, palpha
 					n = len(rgb)
 					m.material.diffuseColor.setValues(0, n, rgb.tolist())
 					m.material.diffuseColor.setNum(n)
@@ -2594,8 +2680,51 @@ void main() {
 			self._unlit_switches[id(m)] = sw
 		return self._unlit_switches[id(m)]
 
+	@staticmethod
+	def n_faces(m):
+		return len(m.coord_index)//5
+
+	def _cell_overrides(self, e, m):
+		if e is None:
+			return {}, {}
+		key = self._cell_key(e, m)
+		return self.cell_colors.get(key) or {}, self.cell_alpha.get(key) or {}
+
+	def _plain_arrays(self, e, m):
+		"""(rgb (faces, 3), transparency (faces,)) of mesh m without fluxmap, cell colours and transparency included."""
+		n = self.n_faces(m)
+		fixed = self.fixed_color(e) if e is not None else None
+		if fixed is not None:
+			rgb = N.tile(N.asarray(fixed, dtype=float), (n, 1))
+		elif m.plain_rgb is not None and len(m.plain_rgb) == n:
+			rgb = N.array(m.plain_rgb, dtype=float)
+		else:
+			rgb = N.tile(N.asarray(m.base['diffuseColor'], dtype=float)[:3], (n, 1))
+		if fixed is None and m.plain_alpha is not None and len(m.plain_alpha) == n:
+			alpha = N.array(m.plain_alpha, dtype=float)
+		else:
+			alpha = N.full(n, float(m.base.get('transparency', 0.)))
+		colors, alphas = self._cell_overrides(e, m)
+		for f, c in colors.items():
+			if f < n:
+				rgb[f] = c
+		for f, t in alphas.items():
+			if f < n:
+				alpha[f] = t
+		return rgb, alpha
+
 	def _restore(self, m, entry=None):
-		"""Mesh m without fluxmap: its optics' material, or the fixed colour of entry's appearance."""
+		"""Mesh m without fluxmap: its optics' material, or the fixed colour of entry's appearance (and its cells')."""
+		colors, alphas = self._cell_overrides(entry, m)
+		if colors or alphas:
+			rgb, alpha = self._plain_arrays(entry, m)
+			mat = m.material
+			mat.diffuseColor.setValues(0, len(rgb), rgb.tolist())
+			mat.diffuseColor.setNum(len(rgb))
+			mat.transparency.setValues(0, len(alpha), alpha.tolist())
+			mat.transparency.setNum(len(alpha))
+			m.binding.value = coin.SoMaterialBinding.PER_FACE
+			return
 		mat = m.material
 		fixed = self.fixed_color(entry) if entry is not None else None
 		mat.diffuseColor.setValue(*(fixed if fixed is not None else m.base['diffuseColor']))
@@ -2890,7 +3019,40 @@ void main() {
 		text_node.string.setValues(0, len(lines), [str(l) for l in lines])
 		text_node.string.setNum(len(lines))
 
+	def cells_summary(self):
+		"""Lines on the selected cells: count, area, values shown (flux or power), power; [] if none."""
+		sel = self.selected_cells()
+		if not sel:
+			return []
+		n = sum(len(f) for e, m, f in sel)
+		ns = len(set(id(e) for e, m, f in sel))
+		area, power, vals = 0., 0., []
+		for e, m, faces in sel:
+			a = N.asarray(self._face_areas(e, m), dtype=float)[faces]
+			area += float(a.sum())
+			ft = getattr(m, 'flux_total', m.flux)
+			if ft is not None:
+				power += float(N.nansum(N.asarray(ft, dtype=float)[faces]*a))
+			if m.flux is not None:
+				vals.append(N.asarray(m.flux, dtype=float)[faces])
+		lines = ['%i cell%s selected on %i surface%s' % (n, 's' if n != 1 else '', ns, 's' if ns != 1 else ''),
+			'  area: %s m2' % _fmt(area)]
+		v = N.concatenate(vals) if vals else N.array([])
+		v = v[N.isfinite(v)]
+		if len(v):
+			unit = 'W per cell' if self.flux_quantity == 'power' else 'W/m2'
+			lines.append('  values: %s to %s, mean %s (%s)' % (_fmt(v.min()), _fmt(v.max()), _fmt(v.mean()), unit))
+			lines.append('  power: %s W' % _fmt(power))
+		else:
+			lines.append('  no fluxmap on these cells')
+		return lines
+
 	def info_lines(self):
+		cells = self.cells_summary()
+		lines = self._surface_lines()
+		return cells + ([''] if cells and lines else []) + lines
+
+	def _surface_lines(self):
 		if self.current is None:
 			if self.selection:
 				return ['%i surfaces selected' % len(self.selection)]
