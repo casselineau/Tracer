@@ -6,6 +6,7 @@
 
 import numpy as N
 from .quadric import QuadricGM
+from .geometry_manager import resolution_pair
 from .spatial_geometry import rotx, roty, rotz
 
 class Paraboloid(QuadricGM):
@@ -76,15 +77,7 @@ class ParabolicDishGM(Paraboloid):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
-		if resolution is None:
-			resolution = 40
-		resolution = int(resolution)
-		# Generate a circular-edge mesh using polar coordinates.
-		r_end = self._R*(1+1./resolution)
-		rs = N.r_[0:r_end:self._R/resolution]
-		# Make the circumferential points at the requested resolution.
-		ang_end = 2*N.pi*(1.+1./resolution)
-		angs = N.r_[0:ang_end:2*N.pi/resolution][:resolution+1]
+		rs, angs = self._bins(resolution)
 
 		x = N.outer(rs, N.cos(angs))
 		y = N.outer(rs, N.sin(angs))
@@ -99,24 +92,26 @@ class ParabolicDishGM(Paraboloid):
 		rads = N.sqrt(N.sum(local_coords[:2]**2., axis=0))
 		angs = N.arctan2(local_coords[1], local_coords[0])
 		angs[angs<0.] = angs[angs<0.]+2.*N.pi
-		if resolution is None:
-			resolution = 40
-		resolution = int(resolution)
-
-		# Generate a circular-edge mesh using polar coordinates.
-		r_end = self._R*(1.+1./resolution)
-		r = N.r_[0:r_end:self._R/resolution]
-
-		# Make the circumferential points at the requested resolution.
-		ang_end = 2.*N.pi*(1+1./resolution)
-		ang = N.r_[0:ang_end:2*N.pi/resolution][:resolution+1]
-		
+		r, ang = self._bins(resolution)
 		eners = N.histogram2d(rads, angs, bins=[r, ang], weights=eners)[0]
-		rs = N.tile(r,(len(ang)-1,1)).T
-		dangs = N.repeat(N.vstack(ang[1:]-ang[:-1]), len(r)-1, axis=1)
-		areas = dangs*((4.*self.a**2*rs[1:]**2+1.)**(3./2.)-(4.*self.a**2*rs[:-1]**2+1.)**(3./2.))
-		flux = eners/areas
-		return N.hstack(flux)
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		r, ang = self._bins(resolution)
+		# Area of z = a r^2 over [r0, r1] x dang: dang [(1 + 4a^2 r^2)^(3/2)]_r0^r1 / (12 a^2).
+		ring = ((4.*self.a**2*r[1:]**2+1.)**1.5 - (4.*self.a**2*r[:-1]**2+1.)**1.5)/(12.*self.a**2)
+		return N.hstack(N.outer(ring, N.diff(ang)))
+
+	resolution_axes = ('radius', 'angle')
+
+	def _bins(self, resolution):
+		"""
+		Radius and angle bin edges of mesh() and get_fluxmap(): a number of bins along both
+		(default 40) or a pair (radial bins, angular bins).
+		"""
+		n_r, n_a = self.axis_nodes(resolution)
+		return n_r.edges(0., self._R), n_a.edges(0., 2.*N.pi)
 		
 class HexagonalParabolicDishGM(Paraboloid):
 	"""

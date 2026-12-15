@@ -1813,7 +1813,7 @@ class SpectralAccountant(Accountant):
 		Returns:
 		wavelengths - wavelength of each ray.
 		"""
-		if not len(self._absorbed):
+		if not len(self._wavelengths):
 			return N.array([])
 		
 		return N.hstack([w for w in self._wavelengths if len(w)])
@@ -1837,7 +1837,7 @@ class PolychromaticAccountant(Accountant):
 		"""
 		Returns:
 		"""
-		if not len(self._absorbed):
+		if not len(self._wavelengths):
 			return N.array([]), N.array([]).reshape(2,0)
 		
 		return N.concatenate([w for w in self._wavelengths], axis=-1), \

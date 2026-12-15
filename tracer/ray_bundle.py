@@ -100,6 +100,19 @@ class RayBundle:
 		if init_val is not None:
 			self.__dict__['set_' + propname](init_val)
 
+	def __getstate__(self):
+		"""
+		Pickled as its properties (names, and the values of those set) only: the get_/set_
+		methods are rebuilt on loading.
+		"""
+		return dict(properties=list(self._check_attr),
+			values=dict((attr, self.__dict__[attr]) for attr in self._check_attr if attr in self.__dict__))
+
+	def __setstate__(self, state):
+		self.__dict__['_check_attr'] = []
+		for attr in state['properties']:
+			self._create_property(attr[1:], state['values'].get(attr))
+
 	def has_property(self, propname):
 		"""
 		Checks whether the looked-after property ``propname`` exists for this
@@ -193,6 +206,90 @@ class RayBundle:
 		outg = self.inherit(inherit_select)
 		 
 		return outg 
+
+class RayBundleView(RayBundle):
+	"""
+	The rays rel (indices) of a parent bundle, copied from it only when asked for: a property
+	read in full is copied once (and kept); read for some of the rays, only those are copied
+	(rel[selector] of the parent); inherit() copies each property once, for the rays it
+	selects. The engine tests each surface with the rays relevant to it: the geometry reads
+	vertices and directions, the optics only the rays that hit it, so large properties
+	(spectra) are not copied for every surface.
+	"""
+	def __init__(self, parent, rel):
+		while isinstance(parent, RayBundleView): # a view of a view: of the original rays
+			rel = parent._rel[rel]
+			parent = parent._parent
+		self.__dict__['_parent'] = parent
+		self.__dict__['_rel'] = N.asarray(rel)
+		self.__dict__['_check_attr'] = list(parent._check_attr)
+		self.__dict__['_copied'] = {}
+		for attr in parent._check_attr:
+			self._view_property(attr)
+
+	def __reduce__(self):
+		"""Pickled as a plain RayBundle of its rays."""
+		return (_bundle_from_state, (self.inherit().__getstate__(),))
+
+	def _view_property(self, attr):
+		parent, rel, copied = self._parent, self._rel, self._copied
+		def getter(selector=None):
+			if attr in copied:
+				return copied[attr] if selector is None else copied[attr][..., selector]
+			if attr not in parent.__dict__:
+				raise AttributeError(attr)
+			if selector is None:
+				copied[attr] = parent.__dict__[attr][..., rel]
+				return copied[attr]
+			return parent.__dict__[attr][..., rel[selector]]
+		def setter(new_val, selector=None):
+			if selector is None:
+				copied[attr] = new_val
+			else:
+				getter()
+				copied[attr][..., selector] = new_val
+		self.__dict__['get' + attr] = getter
+		self.__dict__['set' + attr] = setter
+
+	def __getattr__(self, name):
+		# _vertices etc. read directly: the full copy.
+		if name.startswith('_') and name in self.__dict__.get('_check_attr', ()):
+			return self.__dict__['get' + name]()
+		raise AttributeError(name)
+
+	def _create_property(self, propname, init_val):
+		attr = '_' + propname
+		if attr not in self._check_attr:
+			self._check_attr.append(attr)
+			self._view_property(attr)
+		if init_val is not None:
+			self.__dict__['set' + attr](init_val)
+
+	def _has_values(self, attr):
+		return attr in self._copied or attr in self._parent.__dict__
+
+	def get_num_rays(self):
+		return len(self._rel)
+
+	def inherit(self, selector=N.s_[:], vertices=None, direction=None, energy=None,
+		parents=None, ref_index=None, **kwds):
+		base_vals = dict((attr[1:], None) for attr in self._check_attr)
+		base_vals.update({
+			'vertices': vertices,
+			'directions': direction,
+			'energy': energy,
+			'parents': parents,
+			'ref_index': ref_index})
+		base_vals.update(kwds)
+		for p, v in base_vals.items():
+			if v is None and self._has_values('_' + p):
+				base_vals[p] = self.__dict__['get_' + p](selector)
+		return RayBundle(**base_vals)
+
+def _bundle_from_state(state):
+	b = RayBundle.__new__(RayBundle)
+	b.__setstate__(state)
+	return b
 
 def concatenate_rays(bundles):
 	"""

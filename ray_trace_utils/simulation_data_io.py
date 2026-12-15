@@ -69,3 +69,75 @@ def load_hist_data_csv(fluxmap_file, separator=','):
     else:
         load_data = N.array(load_data)
     return bins, load_data, bins_label, data_label
+# ---------------------------------------------------------------- whole simulations
+
+SIMULATION_FORMAT = 'tracer-simulation'
+SIMULATION_VERSION = 1
+SIMULATION_EXTENSION = '.tracer'
+
+class Simulation(object):
+	"""
+	A loaded simulation (see load_simulation()): engine (the TracerEngine with its assembly,
+	the hits recorded by the optics, the ray tree and the acceleration tree when they were
+	traced), groups (dict name: list of surfaces, objects or assemblies of the engine, as
+	given to Renderer.explore()), info (dict: notes saved with it) and saved (time).
+	"""
+	def __init__(self, engine, groups=None, info=None, saved=None):
+		self.engine, self.groups, self.info, self.saved = engine, groups or {}, info or {}, saved
+
+	def explore(self, **kw):
+		"""Open the traced scene in the interactive explorer (Renderer.explore()), with its groups."""
+		from tracer.CoIn_rendering.rendering import Renderer
+		kw.setdefault('groups', self.groups or None)
+		return Renderer(self.engine, axes=kw.pop('axes', True)).explore(**kw)
+
+def save_simulation(path, engine, groups=None, info=None, rays=True, compresslevel=3):
+	'''
+	Save a traced simulation, to look at it again without tracing (load_simulation(), or
+	python -m tracer.CoIn_rendering.explore <file>): the engine with its assembly, the hits
+	recorded by the optics (fluxmaps, spectra, directions), the ray tree (rays=False: left
+	out, a much smaller file, the viewer then draws no rays) and the acceleration tree.
+
+	Arguments:
+	path - the file (gzip-compressed pickle; extension .tracer suggested).
+	engine - the TracerEngine after ray_tracer().
+	groups - optional dict name: list of surfaces, objects or assemblies of the engine
+		(the explorer's groups, keys 1-9).
+	info - optional dict of notes (strings, numbers) saved with it.
+
+	The file holds Python objects (pickle): it is read back by the same (or a compatible)
+	version of Tracer, and loading runs code, so load only files from people you trust.
+	Returns the path.
+	'''
+	import gzip, pickle, time
+	tree = getattr(engine, 'tree', None)
+	if not rays and tree is not None:
+		from tracer.trace_tree import RayTree
+		engine.tree = RayTree() # no rays
+	try:
+		doc = dict(format=SIMULATION_FORMAT, version=SIMULATION_VERSION, saved=time.time(), info=dict(info or {}),
+			engine=engine, groups=dict(groups or {}))
+		with gzip.open(path, 'wb', compresslevel=compresslevel) as f:
+			pickle.dump(doc, f, protocol=pickle.HIGHEST_PROTOCOL)
+	finally:
+		if not rays and tree is not None:
+			engine.tree = tree
+	return path
+
+def load_simulation(path):
+	'''
+	A simulation saved by save_simulation(): a Simulation (engine, groups, info, saved).
+	Loading a pickle runs code: load only files you trust.
+
+		sim = load_simulation('run.tracer')
+		sim.explore()                       # or Renderer(sim.engine).explore(...)
+	'''
+	import gzip, pickle
+	with gzip.open(path, 'rb') as f:
+		doc = pickle.load(f)
+	if not isinstance(doc, dict) or doc.get('format') != SIMULATION_FORMAT:
+		raise ValueError('%s is not a Tracer simulation file' % path)
+	if doc.get('version', 0) > SIMULATION_VERSION:
+		raise ValueError('%s: simulation file version %s, this Tracer reads up to %s'
+			% (path, doc['version'], SIMULATION_VERSION))
+	return Simulation(doc['engine'], doc.get('groups'), doc.get('info'), doc.get('saved'))
