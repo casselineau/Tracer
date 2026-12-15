@@ -7,6 +7,7 @@ import numpy as np
 from ..object import AssembledObject
 from ..surface import Surface
 from ..triangular_face import TriangularFace
+from ..boundary_shape import BoundaryBox
 
 class TriangulatedSurface(AssembledObject):
     """
@@ -14,7 +15,7 @@ class TriangulatedSurface(AssembledObject):
     """
     
     def __init__(self, vertices, faces, optics, transform=None, copy_optics=False, resolution=2,
-            name=None):
+            name=None, face_bounds=False):
         """
         Create the triangular faces from a list of vertices and the topology
         information. Somewhat like VRML's IndexedFaceSet, only limited to
@@ -35,6 +36,8 @@ class TriangulatedSurface(AssembledObject):
             TriangularFace.mesh()): 2 draws each triangle as one face with one flux value.
             None: the scene's.
         name - optional label of the object, shown by the interactive viewer.
+        face_bounds - True: one BoundaryBox per face (its surface only), so that the
+            Kd-tree acceleration resolves the faces. False (default): no boundary.
 
         The faces kept (degenerate ones are dropped) are in self.surfaces; self.face_index
         holds the row of faces each one comes from.
@@ -70,7 +73,14 @@ class TriangulatedSurface(AssembledObject):
             name='face %i' % rows[face_ix]) for face_ix in range(xs.shape[0])]
         self.face_index = rows
         
-        AssembledObject.__init__(self, face_list, None, transform=transform, name=name)
+        bounds = None
+        if face_bounds:
+            # Padded so that faces in an axis-aligned plane get a box with some thickness.
+            pad = 1e-9*np.ptp(vertices, axis=0).max()
+            tri = vertices[faces[rows]]
+            bounds = [BoundaryBox([lo - pad, hi + pad], surfaces=[k])
+                for k, (lo, hi) in enumerate(zip(tri.min(axis=1), tri.max(axis=1)))]
+        AssembledObject.__init__(self, face_list, bounds, transform=transform, name=name)
 
 def read_ply(path):
     """

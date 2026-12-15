@@ -173,8 +173,8 @@ class RayBundle:
 
 				# Do addition.
 				newbund.__dict__['set' + attr](N.hstack((
-					self.__dict__['get' + attr](),
-					added.__dict__['get' + attr]() )) )
+					getattr(self, 'get' + attr)(),
+					getattr(added, 'get' + attr)() )) )
 		return newbund
 
 	@staticmethod
@@ -224,14 +224,50 @@ class RayBundleView(RayBundle):
 		self.__dict__['_rel'] = N.asarray(rel)
 		self.__dict__['_check_attr'] = list(parent._check_attr)
 		self.__dict__['_copied'] = {}
-		for attr in parent._check_attr:
-			self._view_property(attr)
+		# get_/set_ of the other properties: built on first use (__getattr__), as most views
+		# are only asked for vertices and directions.
 
 	def __reduce__(self):
 		"""Pickled as a plain RayBundle of its rays."""
 		return (_bundle_from_state, (self.inherit().__getstate__(),))
 
+	def _get(self, attr, selector=None):
+		copied = self._copied
+		if attr in copied:
+			return copied[attr] if selector is None else copied[attr][..., selector]
+		parent = self._parent
+		if attr not in parent.__dict__:
+			raise AttributeError(attr)
+		if selector is None:
+			copied[attr] = parent.__dict__[attr][..., self._rel]
+			return copied[attr]
+		return parent.__dict__[attr][..., self._rel[selector]]
+
+	def _set(self, attr, new_val, selector=None):
+		if selector is None:
+			self._copied[attr] = new_val
+		else:
+			self._get(attr)
+			self._copied[attr][..., selector] = new_val
+
+	# Accessors of the properties every bundle has, as plain methods: nothing is allocated
+	# per view (many views live at once, and per-view objects make the garbage collector
+	# run often, costly in large scenes). Other properties: __getattr__.
+	def get_vertices(self, selector=None):
+		return self._get('_vertices', selector)
+
+	def get_directions(self, selector=None):
+		return self._get('_directions', selector)
+
+	def set_vertices(self, new_val, selector=None):
+		self._set('_vertices', new_val, selector)
+
+	def set_directions(self, new_val, selector=None):
+		self._set('_directions', new_val, selector)
+
 	def _view_property(self, attr):
+		# Closures over the parent, rel and copies, not the view: no reference cycle, so a
+		# view and its copies are freed as soon as it is released.
 		parent, rel, copied = self._parent, self._rel, self._copied
 		def getter(selector=None):
 			if attr in copied:
@@ -252,18 +288,22 @@ class RayBundleView(RayBundle):
 		self.__dict__['set' + attr] = setter
 
 	def __getattr__(self, name):
+		# Only reached for names not in the instance or class.
+		check = self.__dict__.get('_check_attr', ())
+		if name[:4] in ('get_', 'set_') and name[3:] in check: # accessor built on first use
+			self._view_property(name[3:])
+			return self.__dict__[name]
 		# _vertices etc. read directly: the full copy.
-		if name.startswith('_') and name in self.__dict__.get('_check_attr', ()):
-			return self.__dict__['get' + name]()
+		if name.startswith('_') and name in check:
+			return getattr(self, 'get' + name)()
 		raise AttributeError(name)
 
 	def _create_property(self, propname, init_val):
 		attr = '_' + propname
 		if attr not in self._check_attr:
 			self._check_attr.append(attr)
-			self._view_property(attr)
 		if init_val is not None:
-			self.__dict__['set' + attr](init_val)
+			getattr(self, 'set' + attr)(init_val)
 
 	def _has_values(self, attr):
 		return attr in self._copied or attr in self._parent.__dict__
@@ -283,7 +323,7 @@ class RayBundleView(RayBundle):
 		base_vals.update(kwds)
 		for p, v in base_vals.items():
 			if v is None and self._has_values('_' + p):
-				base_vals[p] = self.__dict__['get_' + p](selector)
+				base_vals[p] = getattr(self, 'get_' + p)(selector)
 		return RayBundle(**base_vals)
 
 def _bundle_from_state(state):
@@ -315,7 +355,7 @@ def concatenate_rays(bundles):
 			# This is the actual concatenation:
 			getter = 'get' + attr
 			newbund.__dict__['set' + attr](N.hstack(
-				[b.__dict__[getter]() for b in bundles]))
+				[getattr(b, getter)() for b in bundles]))
 	
 	return newbund
 # vim: ts=4
