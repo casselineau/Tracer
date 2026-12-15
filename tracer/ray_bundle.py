@@ -173,8 +173,8 @@ class RayBundle:
 
 				# Do addition.
 				newbund.__dict__['set' + attr](N.hstack((
-					self.__dict__['get' + attr](),
-					added.__dict__['get' + attr]() )) )
+					getattr(self, 'get' + attr)(),
+					getattr(added, 'get' + attr)() )) )
 		return newbund
 
 	@staticmethod
@@ -224,8 +224,8 @@ class RayBundleView(RayBundle):
 		self.__dict__['_rel'] = N.asarray(rel)
 		self.__dict__['_check_attr'] = list(parent._check_attr)
 		self.__dict__['_copied'] = {}
-		for attr in parent._check_attr:
-			self._view_property(attr)
+		# get_/set_ of each property: built on first use (__getattr__), as most views are
+		# only asked for vertices and directions.
 
 	def __reduce__(self):
 		"""Pickled as a plain RayBundle of its rays."""
@@ -252,18 +252,22 @@ class RayBundleView(RayBundle):
 		self.__dict__['set' + attr] = setter
 
 	def __getattr__(self, name):
+		# Only reached for names not in the instance or class.
+		check = self.__dict__.get('_check_attr', ())
+		if name[:4] in ('get_', 'set_') and name[3:] in check: # accessor built on first use
+			self._view_property(name[3:])
+			return self.__dict__[name]
 		# _vertices etc. read directly: the full copy.
-		if name.startswith('_') and name in self.__dict__.get('_check_attr', ()):
-			return self.__dict__['get' + name]()
+		if name.startswith('_') and name in check:
+			return getattr(self, 'get' + name)()
 		raise AttributeError(name)
 
 	def _create_property(self, propname, init_val):
 		attr = '_' + propname
 		if attr not in self._check_attr:
 			self._check_attr.append(attr)
-			self._view_property(attr)
 		if init_val is not None:
-			self.__dict__['set' + attr](init_val)
+			getattr(self, 'set' + attr)(init_val)
 
 	def _has_values(self, attr):
 		return attr in self._copied or attr in self._parent.__dict__
@@ -283,7 +287,7 @@ class RayBundleView(RayBundle):
 		base_vals.update(kwds)
 		for p, v in base_vals.items():
 			if v is None and self._has_values('_' + p):
-				base_vals[p] = self.__dict__['get_' + p](selector)
+				base_vals[p] = getattr(self, 'get_' + p)(selector)
 		return RayBundle(**base_vals)
 
 def _bundle_from_state(state):
@@ -315,7 +319,7 @@ def concatenate_rays(bundles):
 			# This is the actual concatenation:
 			getter = 'get' + attr
 			newbund.__dict__['set' + attr](N.hstack(
-				[b.__dict__[getter]() for b in bundles]))
+				[getattr(b, getter)() for b in bundles]))
 	
 	return newbund
 # vim: ts=4
