@@ -77,6 +77,8 @@ def _line(points, rgb, width=1.):
 	sep.addChild(ls)
 	return sep
 
+FONT = 'DejaVu Sans'
+
 def _label(text, at, rgb=(.15, .15, .15)):
 	sep = coin.SoSeparator()
 	mat = coin.SoMaterial()
@@ -86,6 +88,7 @@ def _label(text, at, rgb=(.15, .15, .15)):
 	t.translation = tuple(float(x) for x in at)
 	sep.addChild(t)
 	font = coin.SoFont()
+	font.name = FONT # Coin's default font has no Greek letters
 	font.size = 12.
 	sep.addChild(font)
 	txt = coin.SoText2()
@@ -117,20 +120,19 @@ def reference_frame(size):
 	for p in range(0, 360, 30): # meridians
 		cp, sp = N.cos(N.radians(p)), N.sin(N.radians(p))
 		sep.addChild(_line(N.c_[size*N.sin(h)*cp, size*N.sin(h)*sp, size*N.cos(h)], grey if p % 90 == 0 else light))
-	# ASCII: Coin's SoText2 does not draw the Greek letters
-	sep.addChild(_label('normal', (0., 0., 1.05*a)))
-	sep.addChild(_label('phi 0 deg', (1.05*a, 0., 0.), (.6, .1, .1)))
-	sep.addChild(_label('phi 90 deg', (0., 1.05*a, 0.), (.1, .45, .1)))
+	sep.addChild(_label('normal (\u03b8 0\u00b0)', (0., 0., 1.05*a)))
+	sep.addChild(_label('\u03c6 0\u00b0', (1.05*a, 0., 0.), (.6, .1, .1)))
+	sep.addChild(_label('\u03c6 90\u00b0', (0., 1.05*a, 0.), (.1, .45, .1)))
 	for p in range(30, 360, 30): # phi around the equator (signed, as in the filters)
 		if p == 90:
 			continue
 		q = N.radians(p)
-		sep.addChild(_label('%i' % (p if p <= 180 else p - 360), (1.06*size*N.cos(q), 1.06*size*N.sin(q), 0.),
+		sep.addChild(_label('\u03c6 %i\u00b0' % (p if p <= 180 else p - 360), (1.06*size*N.cos(q), 1.06*size*N.sin(q), 0.),
 			(.35, .35, .35)))
 	q = N.radians(-45.)
 	for t in range(15, 91, 15): # theta along a meridian
 		r = N.radians(t)
-		sep.addChild(_label('th %i' % t, (size*N.sin(r)*N.cos(q), size*N.sin(r)*N.sin(q), size*N.cos(r)), (.3, .3, .5)))
+		sep.addChild(_label('\u03b8 %i\u00b0' % t, (size*N.sin(r)*N.cos(q), size*N.sin(r)*N.sin(q), size*N.cos(r)), (.3, .3, .5)))
 	return sep
 
 def hemisphere_scene(te, pe, Q, cmap, norm, inside=None, shader=None, points=(36, 72)):

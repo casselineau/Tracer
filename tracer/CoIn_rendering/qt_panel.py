@@ -196,7 +196,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.view_box = None
 		v = ex.viewer
 		if v is not None and hasattr(v, 'viewAll'):
-			box = Section('View')
+			box = Section('Navigation')
 			bl = box.body
 			self.mode_button = QtWidgets.QPushButton('Select mode')
 			self.mode_button.setCheckable(True)
@@ -310,15 +310,35 @@ class ExplorerPanel(QtWidgets.QWidget):
 		lay.addWidget(box)
 		self.flux_box = box
 
-		# Selection: the selected surfaces' transparency and resolution
-		box = Section('Selection')
+		# Geometry (Exploration): how the surfaces look: colours, transparency
+		box = Section('Geometry')
 		bl = box.body
+		self.appearance_combo = QtWidgets.QComboBox()
+		for key, name in ex.APPEARANCES:
+			self.appearance_combo.addItem(name, key)
+		self.appearance_combo.setToolTip('Colours of the surfaces without fluxmap: their optics\' colours, or fixed '
+			'colours (per object, per surface, or one colour for all)')
+		self.appearance_color = ColorButton(ex.appearance_rgb, 'Colour of the surfaces')
+		self.appearance_combo.currentIndexChanged.connect(
+			lambda i: self._guard(ex.set_appearance, self.appearance_combo.itemData(i)))
+		self.appearance_color.changed.connect(lambda rgb: self._guard(ex.set_appearance, 'single', rgb))
+		bl.addWidget(_row('Colours', self.appearance_combo, self.appearance_color))
 		self.trans_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		self.trans_slider.setRange(0, 100)
+		self.trans_slider.setToolTip('Transparency of the selected surfaces (of all the surfaces if none is selected)')
 		self.trans_label = QtWidgets.QLabel()
 		self.trans_label.setMinimumWidth(self.trans_label.fontMetrics().horizontalAdvance('100 %') + 4)
-		self.trans_slider.valueChanged.connect(lambda i: self._guard(ex.set_transparency, ex.selection, i/100.))
+		self.trans_slider.valueChanged.connect(lambda i: self._guard(ex.set_transparency,
+			ex.selection or ex.registry, i/100.))
+		self.trans_what = QtWidgets.QLabel()
 		bl.addWidget(_row('Transparency', self.trans_slider, self.trans_label, stretch_last=True))
+		bl.addWidget(self.trans_what)
+		lay.addWidget(box)
+		self.geom_box = box
+
+		# Mesh (Analysis): the selected surfaces' resolution
+		box = Section('Mesh')
+		bl = box.body
 		# Resolution: one spin box per direction of the geometry (resolution_axes), x2 and /2
 		# buttons applied at once, Apply for typed values, Default for the surfaces' own.
 		self.res_cells = QtWidgets.QLabel()
@@ -500,9 +520,9 @@ class ExplorerPanel(QtWidgets.QWidget):
 		keys.body.addWidget(QtWidgets.QLabel('\n'.join(HELP)))
 		lay.addWidget(keys)
 		self.keys_box = keys
-		# Order: View, Information, Exploded view, Scene, Rays, Keys; Selection and Surfaces
-		# after them (the window moves these two to the Analysis tab).
-		order = [self.view_box, self.sel_box, self.explode_box, self.scene_box, self.rays_box, keys,
+		# Order: Navigation, Information, Exploded view, Geometry, Scene, Rays, Keys; Mesh and
+		# Surfaces after them (the window moves these two to the Analysis tab).
+		order = [self.view_box, self.sel_box, self.explode_box, self.geom_box, self.scene_box, self.rays_box, keys,
 			self.surf_box, self.flux_box]
 		for w in order:
 			if w is not None:
@@ -737,10 +757,16 @@ class ExplorerPanel(QtWidgets.QWidget):
 
 			self.surf_box.setEnabled(bool(ex.selection))
 			if ex.selection:
-				t = ex.transparency_of(ex.selection[-1])
+				self._sync_resolution()
+			on = ex.selection or ex.registry
+			if on:
+				t = ex.transparency_of(on[-1])
 				self.trans_slider.setValue(int(round(100*t)))
 				self.trans_label.setText('%i %%' % round(100*t))
-				self._sync_resolution()
+			self.trans_what.setText('Transparency of the %i selected surface%s' % (len(ex.selection),
+				's' if len(ex.selection) != 1 else '') if ex.selection else 'Transparency of all the surfaces (none selected)')
+			self.appearance_combo.setCurrentIndex(self.appearance_combo.findData(ex.appearance))
+			self.appearance_color.set_color(ex.appearance_rgb) # (a colour picked: 'One colour')
 
 			self.bg_button.set_color(ex.background)
 			self.font_spin.setValue(int(round(ex.font_size)))
@@ -1521,11 +1547,11 @@ class Hemisphere3D(QtWidgets.QWidget):
 		v.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
 		self.gl = wrap_widget(v.getWidget())
 		hl.addWidget(self.gl)
-		# The wheel zooms the view; it must not then also scroll the panel: wheel events that
-		# the viewer leaves (ignored) stop at its holder instead of reaching the scroll area.
-		self._wheel = _qt_filter()(lambda obj, ev: ev.type() == QtCore.QEvent.Wheel)
-		holder.installEventFilter(self._wheel)
-		self.gl.installEventFilter(self._wheel)
+		# The wheel zooms the view; it must not then also scroll the panel. Qt hands a wheel
+		# event that a widget leaves ignored on to its parent: here none goes past the view.
+		holder.installEventFilter(self._wheel_filter())
+		for w in (holder, self.gl, self):
+			w.setAttribute(QtCore.Qt.WA_NoMousePropagation)
 		self.holder = holder
 		lay.addWidget(holder, 1)
 		self.bar_figure = Figure(figsize=(4., .7))
@@ -1544,6 +1570,16 @@ class Hemisphere3D(QtWidgets.QWidget):
 		self._filter = _qt_filter()(self._event)
 		self.glarea = wrap_widget(v.getGLWidget())
 		self.glarea.installEventFilter(self._filter)
+		self.glarea.setAttribute(QtCore.Qt.WA_NoMousePropagation)
+
+	def _wheel_filter(self):
+		def stop(obj, ev):
+			if ev.type() == QtCore.QEvent.Wheel:
+				ev.accept() # (ignored, it would go on to the parents)
+				return True
+			return False
+		self._wheel = _qt_filter()(stop)
+		return self._wheel
 
 	def show_values(self, te, pe, Q, inside=None, label=''):
 		from matplotlib import colors
@@ -1611,18 +1647,15 @@ def _qt_filter():
 
 class HeightGrip(QtWidgets.QWidget):
 	"""
-	A handle along the bottom of a plot: a bar with grip marks and 'drag to resize', lit
-	under the pointer; drag it up or down to make the plot shorter or taller.
+	A handle along the bottom of a plot, drawn as the splitter handle between the panel and
+	the 3D view (lit under the pointer): drag it up or down to make the plot shorter or taller.
 	"""
-	TEXT = 'drag to resize'
-
 	def __init__(self, target, minimum=120, maximum=2000, parent=None):
 		QtWidgets.QWidget.__init__(self, parent)
 		self.target, self.minimum, self.maximum = target, minimum, maximum
-		self.setFixedHeight(16)
+		self.setFixedHeight(6)
 		self.setCursor(QtCore.Qt.SizeVerCursor)
 		self.setToolTip('Drag up or down to resize the plot above')
-		self.setMouseTracking(True)
 		self._start = None
 		self._hover = False
 
@@ -1636,28 +1669,8 @@ class HeightGrip(QtWidgets.QWidget):
 
 	def paintEvent(self, ev):
 		p = QtGui.QPainter(self)
-		p.setRenderHint(QtGui.QPainter.Antialiasing)
-		pal = self.palette()
 		lit = self._hover or self._start is not None
-		bar = pal.color(QtGui.QPalette.Highlight) if lit else pal.color(QtGui.QPalette.Mid)
-		r = self.rect().adjusted(1, 2, -1, -2)
-		fill = QtGui.QColor(bar)
-		fill.setAlpha(110 if lit else 70)
-		p.setPen(QtGui.QPen(bar, 1))
-		p.setBrush(fill)
-		p.drawRoundedRect(r, 4, 4)
-		# Grip marks, and the hint, in the middle.
-		f = p.font()
-		f.setPointSizeF(max(f.pointSizeF() - 2., 6.))
-		p.setFont(f)
-		w = QtGui.QFontMetrics(f).horizontalAdvance(self.TEXT)
-		cx, cy = r.center().x(), r.center().y()
-		p.setPen(QtGui.QPen(pal.color(QtGui.QPalette.Text if lit else QtGui.QPalette.Shadow), 1.4))
-		for dx in (-w/2. - 26, -w/2. - 16, w/2. + 10, w/2. + 20):
-			p.drawLine(QtCore.QPointF(cx + dx, cy - 2.5), QtCore.QPointF(cx + dx + 6, cy - 2.5))
-			p.drawLine(QtCore.QPointF(cx + dx, cy + 2.5), QtCore.QPointF(cx + dx + 6, cy + 2.5))
-		p.setPen(pal.color(QtGui.QPalette.Text))
-		p.drawText(r, QtCore.Qt.AlignCenter, self.TEXT)
+		p.fillRect(self.rect(), self.palette().color(QtGui.QPalette.Highlight if lit else QtGui.QPalette.Mid))
 		p.end()
 
 	def mousePressEvent(self, ev):

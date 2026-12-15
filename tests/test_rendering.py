@@ -1568,7 +1568,7 @@ class TestDirectionBins(TestDirections):
 		grip.mouseMoveEvent(Ev(250))
 		self.assertEqual(p.canvas.height(), 340 + 150)
 		grip.mouseReleaseEvent(None)
-		self.assertEqual(grip.height(), 16) # a visible bar, labelled
+		self.assertEqual(grip.height(), 6) # as the splitter handle
 		grip.grab() # paints
 		# Map ticks: phi every 30 deg (signed), theta every 15 deg, the whole disc kept.
 		p.refresh(force=True)
@@ -1581,7 +1581,7 @@ class TestDirectionBins(TestDirections):
 		panel = ExplorerPanel(ex)
 		a = AnalysisPanel(ex, top=(panel.surf_box, panel.flux_box))
 		lay = a.widget().layout()
-		self.assertEqual([lay.itemAt(k).widget().header.text() for k in (0, 1)], ['Selection', 'Surfaces'])
+		self.assertEqual([lay.itemAt(k).widget().header.text() for k in (0, 1)], ['Mesh', 'Surfaces'])
 		self.assertIsNot(panel.surf_box.parent(), panel)
 		panel.quantity_combo.setCurrentIndex(1)
 		self.assertEqual(ex.flux_quantity, 'power')
@@ -1624,30 +1624,24 @@ class TestHemisphere3D(unittest.TestCase):
 		self.assertIsNone(h3.picked_bin(pa.getPickedPoint(), b2))
 
 class TestWheelBlock(unittest.TestCase):
-	"""Wheel events left by the 3D directions view do not scroll the panel around it."""
+	"""
+	Wheel events over the 3D directions view end there (accepted), so that Qt does not hand
+	them on to the scroll area around it. (Checked live with real X wheel events.)
+	"""
 	def test_wheel_stops(self):
+		import types
 		from PySide2 import QtWidgets, QtCore, QtGui
-		from tracer.CoIn_rendering.qt_panel import _qt_filter
+		from tracer.CoIn_rendering.qt_panel import Hemisphere3D
 		app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
-		area = QtWidgets.QScrollArea()
-		inner = QtWidgets.QWidget()
-		inner.setFixedHeight(3000)
-		lay = QtWidgets.QVBoxLayout(inner)
-		holder = QtWidgets.QWidget()
-		holder.setFixedHeight(200)
-		lay.addWidget(holder)
-		area.setWidget(inner)
-		area.resize(300, 300)
-		f = _qt_filter()(lambda obj, ev: ev.type() == QtCore.QEvent.Wheel)
-		holder.installEventFilter(f)
-		def wheel(w):
-			c = QtCore.QPointF(5., 5.)
-			QtWidgets.QApplication.sendEvent(w, QtGui.QWheelEvent(c, c, QtCore.QPoint(), QtCore.QPoint(0, -120),
-				QtCore.Qt.NoButton, QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False))
-		wheel(holder)
-		self.assertEqual(area.verticalScrollBar().value(), 0)
-		wheel(area.viewport())
-		self.assertGreater(area.verticalScrollBar().value(), 0)
+		f = Hemisphere3D._wheel_filter(types.SimpleNamespace())
+		c = QtCore.QPointF(5., 5.)
+		ev = QtGui.QWheelEvent(c, c, QtCore.QPoint(), QtCore.QPoint(0, -120), QtCore.Qt.NoButton, QtCore.Qt.NoModifier,
+			QtCore.Qt.ScrollUpdate, False)
+		ev.ignore()
+		self.assertTrue(f.eventFilter(None, ev))
+		self.assertTrue(ev.isAccepted())
+		self.assertFalse(f.eventFilter(None, QtGui.QMouseEvent(QtCore.QEvent.MouseMove, c, QtCore.Qt.NoButton,
+			QtCore.Qt.NoButton, QtCore.Qt.NoModifier)))
 
 class TestAnalysis(TestDirections):
 	"""Spectra by direction, and the Analysis tab."""
@@ -1771,18 +1765,18 @@ class TestQtPanel(unittest.TestCase):
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel, Section
 		p = self.panel
 		titles = [x.header.text() for x in p.sections]
-		self.assertEqual(titles, ['Information', 'Surfaces', 'Selection', 'Scene', 'Exploded view', 'Rays',
+		self.assertEqual(titles, ['Information', 'Surfaces', 'Geometry', 'Mesh', 'Scene', 'Exploded view', 'Rays',
 			'Keys (in the 3D view)'])
 		self.assertIsNone(p.view_box) # no viewer
-		rays = p.sections[5]
+		rays = p.sections[6]
 		self.assertTrue(rays.is_open())
 		rays.header.click()
 		self.assertFalse(rays.is_open())
 		self.assertTrue(rays.content.isHidden())
 		again = ExplorerPanel(self.ex)
-		self.assertFalse(again.sections[5].is_open()) # remembered
-		self.assertFalse(again.sections[6].is_open()) # keys: folded by default
-		again.sections[5].set_open(True)
+		self.assertFalse(again.sections[6].is_open()) # remembered
+		self.assertFalse(again.sections[7].is_open()) # keys: folded by default
+		again.sections[6].set_open(True)
 
 	def test_boxes_and_explode_controls(self):
 		p, ex = self.panel, self.ex
@@ -1982,6 +1976,18 @@ class TestQtPanel(unittest.TestCase):
 		self.assertEqual(ex.vmin, 2.5)
 		p.trans_slider.setValue(30)
 		self.assertAlmostEqual(ex.transparency_of(ex.current), .3)
+		# Geometry: fixed colours instead of the optics' (surfaces without fluxmap).
+		plain = [e for e in ex.registry if id(e) not in ex._colored]
+		m = plain[0].meshes[0]
+		p.appearance_combo.setCurrentIndex(p.appearance_combo.findData('single'))
+		p.appearance_color.changed.emit((1., 0., 0.))
+		self.assertEqual(ex.appearance, 'single')
+		N.testing.assert_allclose(ex.face_rgb(m), [[1., 0., 0.]])
+		ex.set_appearance('objects')
+		N.testing.assert_allclose(ex.face_rgb(m)[0], ex.fixed_color(plain[0]))
+		ex.set_appearance('optics')
+		self.assertNotEqual(tuple(ex.face_rgb(m)[0]), (1., 0., 0.))
+		self.assertAlmostEqual(ex.transparency_of(ex.current), .3) # kept
 		p.res_spin.setValue(8)
 		p._apply_resolution()
 		self.assertEqual(len(ex.current.meshes[0].flux), 64)
