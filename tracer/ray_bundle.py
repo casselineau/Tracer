@@ -194,6 +194,47 @@ class RayBundle:
 		 
 		return outg 
 
+class RaySubset:
+	"""
+	Lazy subset of a bundle, given to the surfaces in intersection tests: only the
+	vertices and directions are gathered, which is all a geometry manager reads. Any
+	other use builds the full sub-bundle once, parent.inherit(idx), and is delegated
+	to it, so it behaves as the RayBundle that inherit() returns. Most surfaces tested
+	get no first hit, and never need more than the geometry.
+	"""
+	def __init__(self, parent, idx):
+		self._parent = parent
+		self._idx = idx
+		self._full = None
+		self._v = parent.get_vertices()[:,idx]
+		self._d = parent.get_directions()[:,idx]
+
+	def get_num_rays(self):
+		return len(self._idx)
+
+	def get_vertices(self, selector=None):
+		if self._full is not None:
+			return self._full.get_vertices(selector)
+		return self._v if selector is None else self._v[:,selector]
+
+	def get_directions(self, selector=None):
+		if self._full is not None:
+			return self._full.get_directions(selector)
+		return self._d if selector is None else self._d[:,selector]
+
+	def materialize(self):
+		"""The full sub-bundle (a RayBundle), built on first use."""
+		if self._full is None:
+			self._full = self._parent.inherit(self._idx, vertices=self._v, direction=self._d)
+			self._v = self._d = None
+		return self._full
+
+	def __getattr__(self, name):
+		# Only reached for attributes not defined above.
+		if name.startswith('__') or name in ('_parent', '_idx', '_full', '_v', '_d'):
+			raise AttributeError(name)
+		return getattr(self.materialize(), name)
+
 def concatenate_rays(bundles):
 	"""
 	Take a list of bundles and merge them into one bundle.

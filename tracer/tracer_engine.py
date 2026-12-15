@@ -1,7 +1,7 @@
 # Implements a tracer engine class
 
 import numpy as N
-from tracer.ray_bundle import RayBundle, concatenate_rays
+from tracer.ray_bundle import RayBundle, RaySubset, concatenate_rays
 from tracer.trace_tree import RayTree
 from tracer.accel_tree import KdTree
 import time
@@ -72,8 +72,8 @@ class TracerEngine():
 				in_rays = bundle
 			elif len(rel) == 0: # not a relevant surface for intersection, next surface
 				continue
-			else: # ...otherwise the bundle inherits the relevant rays only
-				in_rays = bundle.inherit(rel)
+			else: # ...otherwise only the relevant rays, gathered lazily (see RaySubset)
+				in_rays = RaySubset(bundle, rel)
 
 			# Fills the stack assigning rays to surfaces hit.
 			surf_stack = surf.register_incoming(in_rays) # find intersections using surface geometry manager

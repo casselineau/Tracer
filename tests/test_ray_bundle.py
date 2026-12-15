@@ -189,5 +189,33 @@ class TestDistributions(unittest.TestCase):
         rays = disk_bundle(5000, center, dir, R, theta_max, flux=1000.)
         N.testing.assert_array_equal(rays.get_energy(), N.pi*4/5.)
         
+class TestRaySubset(unittest.TestCase):
+    """RaySubset: lazy view used in intersection tests, equivalent to inherit()."""
+    def setUp(self):
+        rng = N.random.default_rng(0)
+        n = 50
+        self.parent = RB.RayBundle(rng.uniform(size=(3, n)), rng.uniform(size=(3, n)),
+            energy=rng.uniform(size=n), parents=N.arange(n), ref_index=N.full(n, 1.5),
+            wavelengths=rng.uniform(size=n))
+        self.idx = N.array([3, 7, 8, 20, 41])
+
+    def test_geometry_without_copy(self):
+        sub = RB.RaySubset(self.parent, self.idx)
+        N.testing.assert_array_equal(sub.get_vertices(), self.parent.get_vertices()[:, self.idx])
+        N.testing.assert_array_equal(sub.get_directions([1, 2]), self.parent.get_directions()[:, self.idx[[1, 2]]])
+        self.assertEqual(sub.get_num_rays(), len(self.idx))
+        self.assertIsNone(sub._full) # geometry only: no sub-bundle built
+
+    def test_other_uses_match_inherit(self):
+        sub = RB.RaySubset(self.parent, self.idx)
+        ref = self.parent.inherit(self.idx)
+        for prop in ('energy', 'parents', 'ref_index', 'wavelengths'):
+            N.testing.assert_array_equal(getattr(sub, 'get_' + prop)(), getattr(ref, 'get_' + prop)())
+        self.assertTrue(sub.has_property('wavelengths'))
+        out = sub.inherit(N.array([0, 2]), energy=N.r_[1., 2.])
+        N.testing.assert_array_equal(out.get_vertices(), ref.get_vertices()[:, [0, 2]])
+        N.testing.assert_array_equal(out.get_wavelengths(), ref.get_wavelengths()[[0, 2]])
+        N.testing.assert_array_equal(sub.get_vertices(), ref.get_vertices()) # after materializing
+
 if __name__ == '__main__':
     unittest.main()
