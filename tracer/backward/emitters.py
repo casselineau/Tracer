@@ -41,10 +41,18 @@ def _spectrum(spectrum):
 	return wl, s/spectral.integrate(s, wl)
 
 class Emitter(object):
+	"""
+	Medium of the light-traced rays of surface and point emitters (caustics, see
+	tracer.backward.caustics), attributes that can be set on an emitter: ref_index (refractive
+	index, or a material callable for a dispersive medium) and scat_coeff (scattering coefficient,
+	for scenes with scattering media). None: the camera's.
+	"""
 	at_infinity = False
 	delta = False # cannot be hit: reached by connect() only
 	guidable = True # can be sampled from points (next-event estimation, guiding)
 	spectrum = None
+	ref_index = None
+	scat_coeff = None
 
 	def radiance(self, points, directions):
 		raise NotImplementedError

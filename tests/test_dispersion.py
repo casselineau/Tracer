@@ -144,9 +144,35 @@ class TestSmooth(unittest.TestCase):
 		with self.assertRaisesRegex(ValueError, 'neither material'):
 			run(oc.Refractive(Air(), Glass()), poly(10, .2, ref_index=1.3))
 
-	def test_scattering_rejected(self):
-		with self.assertRaisesRegex(ValueError, 'does not support polychromatic rays'):
-			run(oc.RefractiveScattering(Air(), Glass(), 1., 1., 0., 0.), poly(10, .2))
+	def test_scattering_medium(self):
+		"""
+		Scattering medium in front of dispersive glass (RefractiveScattering): the rays scattered
+		before the interface keep their whole spectrum and medium; the others are collapsed and
+		refracted per node (Snell at their wavelength), each with its own collapsed spectrum.
+		"""
+		theta, n = .6, 20000
+		bund = poly(n, theta)
+		bund._create_property('scat_coeff', N.full(n, 1.))
+		E = bund.get_energy()
+		out = run(oc.RefractiveScattering(Air(), Glass(), 1., 0., 0., 0.), bund)
+		par = out.get_parents()
+		v, d = out.get_vertices(), out.get_directions()
+		scat = N.abs(v[2]) > 1e-9 # scattered in the air, before reaching z = 0
+		# fraction scattered: 1 - exp(-s_c L), L = 1/cos(theta)
+		p = 1. - N.exp(-1./N.cos(theta))
+		self.assertLess(abs(scat.mean() - p), 4.*N.sqrt(p*(1. - p)/n))
+		N.testing.assert_allclose(out.get_spectra()[:,scat], bund.get_spectra()[:,par[scat]], rtol=1e-12)
+		N.testing.assert_allclose(out.get_ref_index()[scat], 1.)
+		N.testing.assert_allclose(out.get_scat_coeff()[scat], 1.)
+		j = dispersion.single_node(out.get_spectra()[:,~scat])
+		self.assertTrue(N.all(j >= 0))
+		N.testing.assert_allclose(spectral.integrate(out.get_spectra(), GRID), E[par], rtol=1e-12)
+		trans = ~scat & (d[2] < 0.)
+		jt = dispersion.single_node(out.get_spectra()[:,trans])
+		n2 = Glass().m(GRID[jt])
+		N.testing.assert_allclose(d[0, trans], N.sin(theta)/n2.real, rtol=1e-12)
+		N.testing.assert_allclose(out.get_ref_index()[trans], n2)
+		N.testing.assert_allclose(out.get_scat_coeff()[trans], 0.)
 
 class TestRough(unittest.TestCase):
 	def setUp(self):

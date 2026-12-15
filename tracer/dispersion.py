@@ -106,3 +106,61 @@ def node_indices(materials, side, grid):
 	"""Real refractive indices (n_wl, n) of the materials side at the grid nodes."""
 	m = N.array([N.real(N.asarray(materials[k].m(grid))*N.ones(len(grid))) for k in (0, 1)]) # (2, n_wl)
 	return m[side].T
+
+def is_material(medium):
+	"""A material callable (an object with m(wavelengths)), as opposed to a scalar refractive index."""
+	return hasattr(medium, 'm') and callable(medium.m)
+
+def start_tag(medium, grid=None, wavelength=None):
+	"""
+	ref_index of rays starting in medium (a scalar index or a material callable): the material's
+	index at the rays' wavelength, or for polychromatic rays (grid) at grid[0], per the convention.
+	"""
+	if not is_material(medium):
+		return medium
+	if wavelength is not None:
+		return complex(N.asarray(medium.m(N.atleast_1d(float(wavelength))))[0])
+	if grid is None:
+		raise ValueError('Rays starting in a dispersive medium need a wavelength or a spectral grid')
+	return complex(N.asarray(medium.m(N.atleast_1d(float(grid[0]))))[0])
+
+class Media(object):
+	"""
+	Refractive index per node of the medium polychromatic rays are in, from their ref_index: the
+	dispersive materials of a scene are recognised by their index at the rays' tag wavelength (see
+	the convention above); any other ref_index is a non-dispersive medium, the same at every node.
+
+	materials - the material callables of the scene's dispersive optics.
+	"""
+	def __init__(self, materials):
+		seen, self.materials = set(), []
+		for m in materials:
+			if id(m) not in seen:
+				seen.add(id(m))
+				self.materials.append(m)
+		self._grid = None
+
+	def _table(self, grid):
+		if self._grid is None or len(self._grid) != len(grid) or N.any(self._grid != grid):
+			self._grid = N.array(grid, dtype=float)
+			self._m = N.array([N.asarray(m.m(self._grid))*N.ones(len(self._grid)) for m in self.materials],
+				dtype=complex).reshape(len(self.materials), len(self._grid))
+		return self._m
+
+	def node_indices(self, ref_index, spectra, grid):
+		"""Real refractive indices (n_wl, n) of the rays' media at the grid nodes."""
+		ref_index = N.asarray(ref_index)
+		n = len(ref_index)
+		out = N.real(ref_index).astype(float)[None,:]*N.ones((len(grid), 1))
+		if not self.materials or not n:
+			return out
+		m = self._table(grid) # (n_mat, n_wl)
+		j = single_node(spectra)
+		found = N.zeros(n, dtype=bool)
+		for nodes in (N.maximum(j, 0), N.zeros(n, dtype=int)): # either convention, as media()
+			for k in range(len(self.materials)):
+				match = ~found & N.isclose(ref_index, m[k, nodes], rtol=1e-12, atol=0.)
+				if match.any():
+					out[:, match] = N.real(m[k])[:,None]
+					found |= match
+		return out

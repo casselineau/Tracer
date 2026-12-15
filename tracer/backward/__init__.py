@@ -34,8 +34,10 @@ emitters with a spectrum by it: Batch.spectral holds the spectral densities per 
 sensors (wavelength=) give the spectral densities at one wavelength, with wavelength-dependent
 optics evaluated there. Dispersive refraction also works with spectral sensors, in one pass:
 smooth interfaces collapse each ray to one wavelength, rough ones (optics_callables.RoughRefractive)
-keep the spectrum (see tracer.dispersion). Emitters and sensors should be in non-dispersive media
-(the radiance factor (n_sensor/n)**2 uses the rays' ref_index).
+keep the spectrum (see tracer.dispersion). Sensors and emitters may sit in dispersive media: give
+the sensor's ref_index as a material callable (m(wavelengths)); the radiance factor
+(n_sensor/n)**2 is then taken per wavelength node, with the index of the medium the rays reach
+the light in (Tally.index_factor, dispersion.Media).
 
 Optics are seen by backward tracing through adapters (tracer.backward.bsdf): optics without one
 are treated as delta (correct, no next-event estimation on them). New optics join with
@@ -46,10 +48,20 @@ pixel rows (memory bounded by one band) and gives the mean and per-pixel standar
 processes=k traces batches in k worker processes (also trace_batches() for any sensor).
 
 Refraction: give sensors the ref_index of the medium they are in; emitter radiances are those in
-the medium the rays reach them in, and scores are scaled by (n_sensor/n_emitter)**2.
+the medium the rays reach them in, and scores are scaled by (n_sensor/n_emitter)**2. Light-traced
+emitters (caustics) start their rays in the camera's medium unless their ref_index (and
+scat_coeff) attributes are set.
 
-Limitations: NEE shadow rays do not use the Kd-tree, and treat any
-surface as opaque (light through transparent or refractive surfaces is still found by the paths).
+Scattering media (optics_callables.Scattering: RefractiveScattering, RefractiveScatteringHomogenous,
+the periodic boundaries): the rays carry the scattering coefficient of their medium (scat_coeff);
+sensors take a scat_coeff argument, 0 (a clear medium) by default. The scattering events are
+reciprocal (wavelength-independent coefficient, symmetric Henyey-Greenstein phase function) and are
+traced as delta interactions: no next-event estimation at them, and the caustic split counts them as
+delta on both sides. Polychromatic rays scatter with their whole spectrum.
+
+Limitations: NEE shadow rays treat any surface as opaque (light through transparent or refractive
+surfaces is still found by the paths, or light traced with the caustic split), so there is no
+next-event estimation from inside a medium bounded by surfaces.
 """
 from tracer.backward.emitters import Emitter, SurfaceEmitter, DirectionalEmitter, PointEmitter, \
 	EnvironmentEmitter, Target

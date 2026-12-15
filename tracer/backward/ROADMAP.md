@@ -107,15 +107,47 @@ Doc with renders and measurements: "Backward tracing in Tracer"
        residual noise behind the prism is 1.3× (R) to 1.9× (G, B) higher than with 31 per-node
        passes. Parts of the image not seen through dispersive glass keep full spectra and stay
        colour-noise free.
-  Limits: emitters and sensors should be in non-dispersive media (the tally's (n_s/n)² uses the
-  rays' ref_index, given at one wavelength for rays not collapsed). Dispersion is resolved at the
-  grid nodes; refining the grid mid-trace interpolates collapsed spectra.
+  Limits: dispersion is resolved at the grid nodes; refining the grid mid-trace interpolates
+  collapsed spectra.
+- [x] **Sensors and emitters in dispersive media (2026-12-14).** The tally's (n_s/n)² is per node:
+  a sensor's `ref_index` may be a material callable (n_s per node), and the index n of the
+  medium where the light is reached is found per node by `dispersion.Media` from the rays'
+  ref_index tag and the scene's dispersive materials. `DispersiveRoughAdapter` uses the same
+  per-node incident index. Before, a lamp inside dispersive glass reached by rays that kept their
+  spectrum (through `RoughRefractive`) was 13 % off at 400 nm (`test_emitter_in_dispersive_glass`).
+  Sensor in dispersive glass under a sky: the exact Fresnel integral at each node
+  (`test_sensor_in_dispersive_glass`). Light-traced emitters can be given their own medium
+  (`ref_index`, `scat_coeff` attributes; default: the camera's). Ambiguity left: two dispersive
+  materials with the same index at a ray's tag wavelength are not told apart (the first wins).
 - [ ] Lower colour noise behind smooth dispersive glass: draw the collapse node in proportion to
   S_k times the colour matching functions for colour renders, and stratify the draws over the
   samples of a pixel. Both stay unbiased (any p_k > 0 where S_k > 0), but a cmf-weighted draw no
   longer keeps each ray's energy, so make it a rendering option.
 - [x] `color_only=True`: XYZ per pixel for renders (74bc3c2). Keep full spectra as the default
   for radiative transfer studies.
+
+## Scattering media
+
+- [x] **Scattering media in backward tracing (2026-12-14).** `RefractiveScattering*` and the
+  scattering periodic boundaries failed in backward traces (camera rays had no `scat_coeff`).
+  Sensors take `scat_coeff` (default 0, set automatically when the scene has scattering optics);
+  light-traced rays too. Scattering is reciprocal here (wavelength-independent coefficient,
+  symmetric Henyey-Greenstein phase function, absorption by path length), so backward rays use the
+  forward sampling unchanged. Scattering events are delta for NEE and for the caustic split, on
+  both sides. Checks: scattering glass slab (optical depth 1, g = 0.5), forward = backward
+  (`test_scattering_slab`); scattering ball with and without the caustic split (8 % of the image
+  light traced) agree (`test_scattering_caustic_split`).
+- [x] **Polychromatic rays in scattering media with dispersive interfaces.** No longer refused:
+  scattered rays keep their spectrum, the rays reaching the interface are collapsed. Fixed the
+  indexing of the collapsed spectra when only part of the rays reach the interface
+  (`test_scattering_medium` in tests/test_dispersion.py; polychromatic vs per-node monochromatic
+  slab, `test_dispersive_scattering_slab`).
+- [ ] NEE inside media: shadow rays through the medium's boundary (index-matched boundaries,
+  transmittance exp(-mu_s d) along the shadow ray) and phase-function NEE at scattering vertices.
+  Large variance gains for fog-like media; needs shadow rays that see through surfaces.
+- [ ] Spectrally dependent scattering (mu_s(lambda), g(lambda)): spectral MIS of the free paths
+  (distance sampled with one node's coefficient, the others weighted by their transmittance ratio
+  over the mixture density), as the rough-interface mixture proxy. Forward optics first.
 
 ## Memory and speed
 

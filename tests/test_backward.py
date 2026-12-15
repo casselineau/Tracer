@@ -1035,12 +1035,12 @@ class TestDispersion(unittest.TestCase):
 		return PinholeCamera(N.r_[0., -.9, 1.6], N.r_[0., 0., .45], up=(0., 0., 1.), height_angle=.45,
 			resolution=(6, 4), spp=120, ref_index=1., **kw)
 
-	def check(self, glass, seed, **kw):
+	def check(self, glass, seed, cam_kw={}, **kw):
 		engine, ems = self.scene(glass)
 		nb = 10
 		N.random.seed(seed)
-		P = N.array([backward_trace(engine, self.camera(spectral_grid=self.GRID), ems, nee=True, reps=30, roulette=.05,
-			**kw).spectral for i in range(nb)])
+		P = N.array([backward_trace(engine, self.camera(spectral_grid=self.GRID, **cam_kw), ems, nee=True, reps=30,
+			roulette=.05, **kw).spectral for i in range(nb)])
 		pm, ps = P.mean(0), P.std(0, ddof=1)/N.sqrt(nb)
 		ref = []
 		for k, lam in enumerate(self.GRID):
@@ -1054,6 +1054,7 @@ class TestDispersion(unittest.TestCase):
 		# the nodes differ (the test sees dispersion): first and last node apart somewhere
 		(a, sa), (b, sb) = ref[0], ref[-1]
 		self.assertGreater(N.max(N.abs(a - b)/N.hypot(sa, sb)), 5.)
+		return ps
 
 	def test_smooth(self):
 		self.check(oc.Refractive(self.Air(), self.Glass()), 61)
@@ -1242,6 +1243,134 @@ class TestMonochromatic(unittest.TestCase):
 				return N.r_[b.radiance.mean()], b.n
 			mean, ci = batches(run, 8)
 			agree(self, mean, ci, ref, 0.)
+
+class TestMedia(unittest.TestCase):
+	"""
+	Scattering media (optics_callables.Scattering) and dispersive media at sensors and emitters
+	(Tally.index_factor, dispersion.Media).
+	"""
+	GRID = N.linspace(400e-9, 700e-9, 4)
+	Glass, Air = TestDispersion.Glass, TestDispersion.Air
+
+	def slab(self, optics_factory):
+		"""Lamp above a scattering slab (20 x 20 m, 0.2 m thick), small receiver below it."""
+		lamp = Surface(RoundPlateGM(.2), oc.LambertianReceiver(1.), location=N.r_[0., 0., .5])
+		top = Surface(RectPlateGM(20., 20.), optics_factory())
+		bottom = Surface(RectPlateGM(20., 20.), optics_factory(), location=N.r_[0., 0., -.2])
+		receiver = Surface(RectPlateGM(.3, .3), oc.LambertianReceiver(1.), location=N.r_[.1, 0., -.4])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, top, bottom, receiver)]))
+		return engine, lamp, receiver
+
+	def test_scattering_slab(self):
+		"""Light through a scattering glass slab (optical depth 1, g = 0.5): forward and backward agree."""
+		engine, lamp, receiver = self.slab(lambda: oc.RefractiveScatteringHomogenous(1., 1.5, 0., 5., 0., .5))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		def fwd():
+			receiver.get_optics_manager().reset()
+			b = em.forward_bundle(100000)
+			b.set_ref_index(N.ones(b.get_num_rays()))
+			b._create_property('scat_coeff', N.zeros(b.get_num_rays()))
+			engine.ray_tracer(b, reps=200, tree=False)
+			return N.r_[N.sum(receiver.get_optics_manager().get_all_hits()[0])], 100000
+		N.random.seed(11)
+		f, cf = batches(fwd, 8)
+		sensor = SurfaceSensor(receiver, 20000, ref_index=1.)
+		b, cb = batches(lambda: (backward_trace(engine, sensor, [em], nee=True, reps=200).flux.ravel(), 20000), 8)
+		self.assertGreater(f[0], 10.*cf[0])
+		agree(self, f, cf, b, cb)
+
+	def test_dispersive_scattering_slab(self):
+		"""Scattering slab of dispersive glass: polychromatic sensor vs monochromatic ones per node."""
+		engine, lamp, receiver = self.slab(lambda: oc.RefractiveScattering(self.Air(), self.Glass(), 0., 5., 0., .5))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back', spectrum=(self.GRID, N.ones(len(self.GRID))))
+		N.random.seed(12)
+		poly = SurfaceSensor(receiver, 20000, ref_index=1., spectral_grid=self.GRID)
+		p, cp = batches(lambda: (backward_trace(engine, poly, [em], nee=True, reps=200).spectral.ravel(), 20000), 8)
+		for k, lam in enumerate(self.GRID):
+			mono = SurfaceSensor(receiver, 20000, ref_index=1., wavelength=lam)
+			m, cm = batches(lambda: (backward_trace(engine, mono, [em], nee=True, reps=200).flux.ravel(), 20000), 8)
+			agree(self, p[k], cp[k], m, cm)
+
+	def test_sensor_in_dispersive_glass(self):
+		"""
+		Sensor in dispersive glass under a flat interface, uniform sky: at each node,
+		E = 2*pi*L*int(T(u)*u du) with the Fresnel transmittance at that node's index (as
+		TestRefraction.test_sky_into_glass), which needs the sensor's index per node.
+		"""
+		N.random.seed(13)
+		L = 100.
+		interface = Surface(RectPlateGM(2000., 2000.), oc.Refractive(self.Air(), self.Glass()), location=N.r_[0., 0., .1])
+		floor = Surface(RectPlateGM(2000., 2000.), oc.LambertianReceiver(1.), location=N.r_[0., 0., -.01])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[interface, floor])]))
+		r = .05
+		sensor = SurfaceSensor(Surface(RoundPlateGM(r), oc.Reflective(0.)), 20000, ref_index=self.Glass(),
+			spectral_grid=self.GRID)
+		sky = EnvironmentEmitter(L, spectrum=(self.GRID, N.ones(len(self.GRID))))
+		band = self.GRID[-1] - self.GRID[0] # flat spectrum: the spectral density is E/band at each node
+		mean, ci = batches(lambda: (backward_trace(engine, sensor, [sky], reps=50).spectral.ravel()*band/(N.pi*r**2), 20000), 8)
+		u = N.linspace(0., 1., 200001)
+		for k, lam in enumerate(self.GRID):
+			n = self.Glass().m(lam).real
+			st = N.sqrt(1. - u**2)/n
+			ct = N.sqrt(1. - st**2)
+			T = 1. - (((u - n*ct)/(u + n*ct))**2 + ((ct - n*u)/(ct + n*u))**2)/2.
+			agree(self, mean[k], ci[k], 2.*N.pi*L*N.trapezoid(T*u, u), 0.)
+
+	def test_emitter_in_dispersive_glass(self):
+		"""
+		Lamp inside dispersive glass under a rough interface (RoughRefractive keeps the whole spectrum,
+		so the rays reaching the lamp are not collapsed): polychromatic vs monochromatic sensors per
+		node, which needs the rays' medium index per node (dispersion.Media).
+		"""
+		N.random.seed(14)
+		interface = Surface(RectPlateGM(20., 20.), oc.RoughRefractive(self.Air(), self.Glass(), alpha=.3))
+		lamp = Surface(RectPlateGM(20., 20.), oc.LambertianReceiver(1.), location=N.r_[0., 0., -.3])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (interface, lamp)]))
+		em = SurfaceEmitter(lamp, radiance=10., spectrum=(self.GRID, N.ones(len(self.GRID))))
+		aperture = Surface(RoundPlateGM(.1), oc.Reflective(0.), location=N.r_[0., 0., .2])
+		poly = SurfaceSensor(aperture, 20000, side='back', ref_index=1., spectral_grid=self.GRID)
+		p, cp = batches(lambda: (backward_trace(engine, poly, [em], nee=True).spectral.ravel(), 20000), 8)
+		for k, lam in enumerate(self.GRID):
+			mono = SurfaceSensor(aperture, 20000, side='back', ref_index=1., wavelength=lam)
+			m, cm = batches(lambda: (backward_trace(engine, mono, [em], nee=True).flux.ravel(), 20000), 8)
+			agree(self, p[k], cp[k], m, cm)
+
+	def test_scattering_caustic_split(self):
+		"""
+		Scattering ball (smooth boundary) over a floor, lamp above, camera: the image with the caustic
+		split (light through the ball onto the floor is light traced, scattering counting as delta on
+		both sides) agrees with the backward-only image, pixel group by pixel group.
+		"""
+		lamp = Surface(RoundPlateGM(.3), oc.LambertianReceiver(1.), location=N.r_[0., 0., 1.6])
+		ball = Surface(SphericalGM(.3), oc.RefractiveScatteringHomogenous(1., 1.5, 0., 4., 0., .3), location=N.r_[0., 0., .5])
+		floor = Surface(RectPlateGM(3., 3.), oc.Lambertian(.3))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in (lamp, ball, floor)]))
+		em = SurfaceEmitter(lamp, exitance=2000., side='back')
+		cam = PinholeCamera(N.r_[0., -2., 1.4], N.r_[0., 0., .3], up=(0., 0., 1.), resolution=(8, 6), spp=300, ref_index=1.)
+		N.random.seed(15)
+		res = []
+		for split in (None, 30000):
+			imgs = [backward_trace(engine, cam, [em], nee=True, reps=100, caustics=split).values.ravel() for k in range(10)]
+			res.append((N.mean(imgs, axis=0), 3.*N.std(imgs, axis=0, ddof=1)/N.sqrt(10)))
+		(a, ca), (b, cb) = res
+		self.assertGreater(a.sum(), 0.)
+		# halves of the image (pixel groups) and the whole
+		for sel in (slice(0, 24), slice(24, 48), slice(None)):
+			agree(self, a[sel].sum(), N.sqrt(N.sum(ca[sel]**2)), b[sel].sum(), N.sqrt(N.sum(cb[sel]**2)))
+
+	def test_media_node_indices(self):
+		"""dispersion.Media: per-node indices of collapsed and non-collapsed rays, and of other media."""
+		from tracer import dispersion
+		g, grid = self.Glass(), self.GRID
+		media = dispersion.Media([self.Air(), g])
+		spectra = N.ones((len(grid), 3))
+		spectra[:,1] = 0.
+		spectra[2,1] = 1. # collapsed at node 2
+		tags = N.r_[g.m(grid[0]), g.m(grid[2]), 1.33]
+		nn = media.node_indices(tags, spectra, grid)
+		N.testing.assert_allclose(nn[:,0], g.m(grid).real)
+		N.testing.assert_allclose(nn[:,1], g.m(grid).real)
+		N.testing.assert_allclose(nn[:,2], 1.33)
 
 if __name__ == '__main__':
 	unittest.main()

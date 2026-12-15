@@ -5,8 +5,28 @@ from tracer.backward.wrappers import AdjointOptics, bare_optics
 from tracer.backward.emitters import SurfaceEmitter
 from tracer.backward.guiding import Guide
 from tracer.backward.nee import NEE
+from tracer import dispersion
+from tracer.optics_callables import Scattering, BiFacial
 
 MODES = ('exact', 'render')
+
+def scene_media(surfaces):
+	"""
+	Whether the surfaces' optics include scattering media (optics_callables.Scattering), and the
+	material callables of their dispersive optics (refractive indices depending on wavelength).
+	"""
+	scattering, materials = False, []
+	for s in surfaces:
+		o = bare_optics(s.get_optics_manager())
+		opts = [o]
+		if isinstance(o, BiFacial):
+			opts = [bare_optics(o.OpticsCallable_front), bare_optics(o.OpticsCallable_back)]
+		for o in opts:
+			scattering |= isinstance(o, Scattering)
+			mats = getattr(o, '_materials', None)
+			if mats is not None and not hasattr(o, '_ref_idxs'):
+				materials += [m for m in mats if dispersion.is_material(m)]
+	return scattering, materials
 
 def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
 		tree=False, guide=None, nee=False, roulette=None, adjoint=True, caustics=None, photons=None,
@@ -67,6 +87,12 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	start = sensor.generate(nee=nee)
 	tally = start.tally
 	surfaces = engine._asm.get_surfaces()
+	scattering, materials = scene_media(surfaces)
+	if materials:
+		tally.media = dispersion.Media(materials)
+	if scattering and not start.bundle.has_property('scat_coeff'):
+		# scattering media tell their sides apart by the rays' scattering coefficient
+		start.bundle._create_property('scat_coeff', N.zeros(start.bundle.get_num_rays()))
 	by_surface = {}
 	for e in emitters:
 		if isinstance(e, SurfaceEmitter):
@@ -104,7 +130,8 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		from tracer.backward.caustics import CausticTracer, PhotonMap, Split
 		pmap = None if not photons else PhotonMap(photons, sensor.spectral_grid)
 		# light tracing first: its photons are used by the backward rays
-		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap).run()
+		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap,
+			scattering).run()
 		split = Split(pmap)
 		start.bundle._create_property('caustic_state', N.zeros(start.bundle.get_num_rays(), dtype=int))
 	elif photons:

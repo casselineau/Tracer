@@ -75,10 +75,12 @@ class Tally(object):
 	n_bins - number of bins.
 	grid - wavelength grid of a spectral sensor (polychromatic rays): the spectral densities of
 		the contributions are also accumulated per bin at these nodes.
-	ref_index - refractive index of the medium the sensor rays start in, or None. Radiance
-		divided by the square of the refractive index is what is conserved along rays: an
-		emitter reached in a medium of index n contributes its radiance times
-		(ref_index/n)**2 (e.g. light entering glass is concentrated in the narrower refracted cone).
+	ref_index - refractive index of the medium the sensor rays start in, or None; or a material
+		callable (m(wavelengths)) for a sensor in a dispersive medium. Radiance divided by the
+		square of the refractive index is what is conserved along rays: an emitter reached in a
+		medium of index n contributes its radiance times (n_sensor/n)**2 (e.g. light entering glass
+		is concentrated in the narrower refracted cone). Per wavelength node for polychromatic rays
+		when the sensor's medium or the rays' medium is dispersive (see media).
 	monochromatic - the rays carry one wavelength each (property wavelengths): emitters score
 		their spectral radiance at it, L*s(lambda), and must have a spectrum.
 	color - with a grid: accumulate the CIE XYZ of the contributions per bin instead of their
@@ -87,7 +89,13 @@ class Tally(object):
 	"""
 	def __init__(self, bin_of_sample, n_bins, grid=None, ref_index=None, monochromatic=False, color=False):
 		self.monochromatic = monochromatic
-		self.ref_index = None if ref_index is None else float(ref_index)
+		from tracer import dispersion
+		# medium: the sensor's material callable (dispersive medium), or None
+		self.medium = ref_index if dispersion.is_material(ref_index) else None
+		self.ref_index = None if ref_index is None else (1. if self.medium is not None else float(ref_index))
+		# media: dispersion.Media of the scene's dispersive materials, set by backward_trace (None:
+		# the rays' ref_index is their medium's index at every wavelength)
+		self.media = None
 		self.bin_of_sample = N.asarray(bin_of_sample, dtype=int)
 		self.n_bins = int(n_bins)
 		self.totals = N.zeros(len(self.bin_of_sample))
@@ -123,10 +131,12 @@ class Tally(object):
 		spectral_factor = factor.ndim == 2 # per node of the rays' grid and ray
 		if not spectral_factor:
 			factor = factor*N.ones(len(selector))
-		if self.ref_index is not None:
-			n = _ref_index(rays, selector)
-			if n is not None:
-				factor = factor*(self.ref_index/n)**2
+		g = self.index_factor(rays, selector)
+		if g is not None:
+			if N.ndim(g) == 2 and not spectral_factor:
+				factor, spectral_factor = factor[None,:]*g, True
+			else:
+				factor = factor*g
 		if not spectral.is_polychromatic(rays):
 			if spectral_factor:
 				raise ValueError('Spectral factors need polychromatic rays')
@@ -160,6 +170,39 @@ class Tally(object):
 			index = self.bin_of_sample[ids]*K + N.arange(K)[:,None] # (K, n): bin-major, as target
 			target += N.bincount(index.ravel(), weights=at_nodes.ravel(),
 				minlength=self.n_bins*K).reshape(self.n_bins, K)
+
+	def index_factor(self, rays, selector):
+		"""
+		(n_sensor/n)**2 for the rays selector scored where they are (n: their medium's index), None
+		if the sensor has no medium or the rays no ref_index. Per node of the rays' grid, shape
+		(n_wl, n), for polychromatic rays when the sensor's medium is dispersive or the scene has
+		dispersive media; per ray otherwise.
+		"""
+		if self.ref_index is None:
+			return None
+		n = _ref_index(rays, selector)
+		if n is None:
+			return None
+		poly = spectral.is_polychromatic(rays)
+		if poly and (self.medium is not None or self.media is not None):
+			grid = rays.spectral_grid
+			if self.media is not None:
+				nn = self.media.node_indices(rays.get_ref_index(selector), rays.get_spectra(selector), grid)
+			else:
+				nn = n[None,:]*N.ones((len(grid), 1))
+			ns = self._sensor_index(grid)[:,None] if self.medium is not None else self.ref_index
+			return (ns/nn)**2
+		if self.medium is not None:
+			if not rays.has_property('wavelengths'):
+				raise ValueError('A sensor in a dispersive medium needs monochromatic or polychromatic rays')
+			ns = self._sensor_index(rays.get_wavelengths(selector))
+		else:
+			ns = self.ref_index
+		return (ns/n)**2
+
+	def _sensor_index(self, wavelengths):
+		w = N.atleast_1d(N.asarray(wavelengths, dtype=float))
+		return N.real(N.asarray(self.medium.m(w))*N.ones(len(w))).astype(float)
 
 	def score_bins(self, bins, energy, spectra=None, grid=None):
 		"""

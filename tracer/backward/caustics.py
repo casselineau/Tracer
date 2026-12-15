@@ -36,6 +36,7 @@ from tracer.backward.bsdf import adapter_for
 from tracer.backward.emitters import SurfaceEmitter, PointEmitter
 from tracer.backward.nee import NEE
 from tracer.backward.tally import _ref_index
+from tracer import spectral, dispersion
 from tracer.optics_callables import scale_spectra
 
 # Path states of backward rays (property caustic_state). START: no interaction yet. PRE: delta
@@ -184,8 +185,9 @@ class CausticTracer(object):
 	n_rays - rays per light-traced emitter.
 	"""
 	def __init__(self, engine, camera, emitters, tally, n_rays, reps=100, min_energy=1e-10, accel=False,
-			Kd_Tree=None, photon_map=None):
+			Kd_Tree=None, photon_map=None, scattering=False):
 		self.engine, self.camera, self.tally = engine, camera, tally
+		self.scattering = scattering # the scene has scattering media: the rays need scat_coeff
 		self.photon_map = photon_map
 		self.emitters = [e for e in emitters if light_traced(e)]
 		self.n_rays = int(n_rays)
@@ -212,8 +214,13 @@ class CausticTracer(object):
 			for e in self.emitters:
 				bundle = e.forward_bundle(self.n_rays, spectral_grid=self.camera.spectral_grid)
 				n = bundle.get_num_rays()
-				if self.camera.ref_index is not None:
-					bundle.set_ref_index(N.full(n, float(self.camera.ref_index)))
+				medium = e.ref_index if e.ref_index is not None else self.camera.ref_index
+				if medium is not None:
+					grid = bundle.spectral_grid if spectral.is_polychromatic(bundle) else None
+					bundle.set_ref_index(N.full(n, dispersion.start_tag(medium, grid)))
+				s_c = e.scat_coeff if e.scat_coeff is not None else getattr(self.camera, 'scat_coeff', None)
+				if s_c is not None or self.scattering:
+					bundle._create_property('scat_coeff', N.full(n, 0. if s_c is None else float(s_c)))
 				bundle._create_property('caustic_k', N.zeros(n, dtype=int))
 				self.engine.ray_tracer(bundle, reps=self.reps, min_energy=self.min_energy, tree=False,
 					accel=self.accel, Kd_Tree=self.Kd_Tree, keep_last=False)
@@ -282,10 +289,9 @@ class CausticTracer(object):
 		if not len(idx):
 			return
 		g = geom[idx]
-		if self.tally.ref_index is not None:
-			nr = _ref_index(rays, selector[idx])
-			if nr is not None:
-				g = g*(self.tally.ref_index/nr)**2
+		gi = self.tally.index_factor(rays, selector[idx]) # (n_camera/n)**2, per node in dispersive media
+		if gi is not None:
+			g = g*gi
 		bins = i[idx]*W + j[idx]
 		sel = selector[idx]
 		if rays.has_property('spectra') and rays.get_spectra() is not None and rays.spectral_grid is not None:

@@ -362,14 +362,13 @@ class DispersiveRoughAdapter(RoughRefractiveAdapter):
 	is per node of the grid, with each node's indices, and pdf is the density of the mixture the
 	optics samples from (wavelength-independent, so that the MIS weights are scalar).
 
-	The index ratio of f_cos is taken from the rays' ref_index (n_a, the index the tally uses for
-	the shadow ray's light) to the index of the medium the light is in at each node: the tally's
-	(n_sensor/n_a)**2 then gives (n_sensor/n_light)**2 per node. For collapsed and monochromatic
-	rays n_a is the incident index, as for RoughRefractiveAdapter.
+	The index ratio of f_cos is taken from the incident medium's index n_a (per node for
+	polychromatic rays: the index the tally uses for the shadow ray's light, see Tally.index_factor)
+	to the index of the medium the light is in at each node: the tally's (n_sensor/n_a)**2 then
+	gives (n_sensor/n_light)**2 per node.
 	"""
 	def prepare(self, rays, selector, geometry=None):
 		self._eta, self._eta_o, side = self.optics.indices(rays, selector)
-		self._tag = N.real(rays.get_ref_index(selector)).astype(float)
 		self._c = dispersion.node_probabilities(rays.get_spectra(selector), rays.spectral_grid) \
 			if spectral.is_polychromatic(rays) else None
 
@@ -386,7 +385,7 @@ class DispersiveRoughAdapter(RoughRefractiveAdapter):
 		else:
 			f = self.model.value(theta_i, o, self._eta, self._eta_o)*N.abs(o[2])
 		light = N.where(o[2] < 0., self._eta_o, self._eta)
-		return f*(self._tag/light)**2
+		return f*(self._eta/light)**2
 
 register(oc.RoughRefractive, DispersiveRoughAdapter)
 

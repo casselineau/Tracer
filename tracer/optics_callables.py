@@ -33,9 +33,9 @@ the order energy, spectral, location, directions. Aliases: Receiver = Location +
 Directional + Location + Absorber, Transmitter = Location + Scatterer.
 
 Not done yet: refractive optics and volume (absorbing, scattering) media in the same part-based form;
-spectrally dependent scattering (mu_s(lambda), g(lambda)); scattering media with wavelength dependent
-materials reject polychromatic rays. Refractive and RoughRefractive (wavelength dependent materials)
-take polychromatic rays: see tracer.dispersion.
+spectrally dependent scattering (mu_s(lambda), g(lambda)). Refractive, RoughRefractive and the
+scattering media (wavelength dependent materials, wavelength independent scattering) take
+polychromatic rays: see tracer.dispersion.
 """
 def copy_optical_manager(opt):
 	'''
@@ -541,9 +541,6 @@ class Refractive(object):
 		"""
 		self._collapsed = None
 		if spectral.is_polychromatic(rays):
-			if isinstance(self, Scattering):
-				reject_polychromatic(self, rays, 'scattering media with dispersive interfaces are not '
-					'implemented for polychromatic rays')
 			grid = rays.spectral_grid
 			spectra = rays.get_spectra(selector)
 			side = dispersion.media(self._materials, rays.get_ref_index(selector), spectra, grid)
@@ -984,6 +981,11 @@ class RefractiveScattering(Refractive, Scattering):
 		directions, wavelengths, m1, energy = self._get_ray_data(rays, selector)
 		# make scattering bundle:
 		scattered_rays, nonscat = self._make_scattering_bundle(rays, selector, inters, directions)
+		# Polychromatic rays in dispersive media: only the rays reaching the interface are refracted
+		# with their collapsed spectra; the scattered rays keep their spectra (the scattering
+		# coefficient and phase function do not depend on wavelength).
+		if getattr(self, '_collapsed', None) is not None:
+			self._collapsed = self._collapsed[:, nonscat]
 
 		hits = nonscat.any()
 		scat = scattered_rays is not None
