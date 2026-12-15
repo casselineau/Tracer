@@ -13,7 +13,7 @@ classes). From these the explorer shows the fluxmaps with their colour scale, se
 surfaces and cells, and plots the spectra of the selection (in the exported bands; in any
 bands, and at any wavelength, when the exact spectra were exported). What needs the hits
 themselves is not available, and greyed out in the panel: other resolutions, directions,
-rays, boundary boxes and Kd-tree cells, saving the simulation.
+rays, Kd-tree cells, saving the simulation.
 
 The .vtm format keeps everything. The others keep less: .vtp (one block, split back into
 surfaces), .ply (the values every surface has), .glb (at most 8 values per surface, so

@@ -202,19 +202,21 @@ class ExplorerPanel(QtWidgets.QWidget):
 			self.mode_button.setCheckable(True)
 			self.mode_button.setToolTip('Selection mode (Tab): clicks select surfaces; off: the mouse moves the camera')
 			self.mode_button.toggled.connect(lambda on: self._guard(self._set_select_mode, on))
+			self.seek_button = QtWidgets.QPushButton('Seek mode')
+			self.seek_button.setCheckable(True)
+			self.seek_button.setToolTip('Seek mode (s): click a point of the scene to fly the camera towards it '
+				'(the pointer is a cross until then)')
+			self.seek_button.toggled.connect(lambda on: self._guard(ex.set_seek, on))
+			self.persp_check = QtWidgets.QCheckBox('Perspective')
+			self.persp_check.toggled.connect(lambda on: self._guard(self._set_perspective, on))
+			bl.addWidget(_row(self.mode_button, self.seek_button, self.persp_check))
 			b_all = QtWidgets.QPushButton('View all')
 			b_all.clicked.connect(v.viewAll)
-			b_seek = QtWidgets.QPushButton('Seek')
-			b_seek.setToolTip('Then click a point (in view mode) to fly the camera towards it')
-			b_seek.clicked.connect(lambda: (v.setViewing(True), v.setSeekMode(True), ex.update()))
-			bl.addWidget(_row(self.mode_button, b_all, b_seek))
 			b_home = QtWidgets.QPushButton('Home')
 			b_home.clicked.connect(v.resetToHomePosition)
 			b_sethome = QtWidgets.QPushButton('Set home')
 			b_sethome.clicked.connect(v.saveHomePosition)
-			self.persp_check = QtWidgets.QCheckBox('Perspective')
-			self.persp_check.toggled.connect(lambda on: self._guard(self._set_perspective, on))
-			bl.addWidget(_row(b_home, b_sethome, self.persp_check))
+			bl.addWidget(_row(b_all, b_home, b_sethome))
 			views = []
 			for name, d, up in VIEWS:
 				b = QtWidgets.QPushButton(name)
@@ -231,8 +233,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 			lay.addWidget(box)
 			self.view_box = box
 
-		# Selection
-		box = Section('Selection')
+		# Information: the selection and the last clicked surface
+		box = Section('Information')
 		bl = box.body
 		self.sel_label = QtWidgets.QLabel()
 		bl.addWidget(self.sel_label)
@@ -259,12 +261,20 @@ class ExplorerPanel(QtWidgets.QWidget):
 		lay.addWidget(box)
 		self.sel_box = box
 
-		# Fluxmap
-		box = Section('Flux map')
+		# Surfaces: their fluxmaps
+		box = Section('Surfaces')
 		bl = box.body
 		self.flux_check = QtWidgets.QCheckBox('Show the flux map of the selection')
 		self.flux_check.toggled.connect(self._flux_toggled)
 		bl.addWidget(self.flux_check)
+		self.quantity_combo = QtWidgets.QComboBox()
+		self.quantity_combo.addItem('Flux (W/m\u00b2)', 'flux')
+		self.quantity_combo.addItem('Power per cell (W)', 'power')
+		self.quantity_combo.setToolTip('Per unit area, or intercepted by each cell (the flux times the cell area; '
+			'spectral views likewise per cell)')
+		self.quantity_combo.currentIndexChanged.connect(
+			lambda i: self._guard(ex.set_flux_quantity, self.quantity_combo.itemData(i)))
+		bl.addWidget(_row('Values', self.quantity_combo, stretch_last=True))
 		self.cmap_combo = QtWidgets.QComboBox()
 		self.cmap_combo.addItems(COLORMAPS)
 		self.cmap_combo.currentTextChanged.connect(lambda name: self._guard(ex.set_cmap, name))
@@ -300,8 +310,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 		lay.addWidget(box)
 		self.flux_box = box
 
-		# Selected surfaces
-		box = Section('Selected surfaces')
+		# Selection: the selected surfaces' transparency and resolution
+		box = Section('Selection')
 		bl = box.body
 		self.trans_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		self.trans_slider.setRange(0, 100)
@@ -381,6 +391,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 
 		# Scene
 		box = Section('Scene')
+		self.scene_box = box
 		bl = box.body
 		self.bg_button = ColorButton(ex.background, 'Background colour')
 		self.bg_button.changed.connect(ex.set_background)
@@ -402,14 +413,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 			c.toggled.connect(lambda on, name=name: self._guard(ex.set_boxes, name, on))
 			if name == 'kd':
 				c.setToolTip('Leaf cells of the acceleration tree used by the trace, coloured by depth')
-			else:
-				c.setToolTip("The objects' BoundaryBox boundaries (used by the acceleration tree)")
 			self.box_checks[name] = c
-			bl.addWidget(c)
-		if ex.results_only:
-			c = QtWidgets.QCheckBox('Boundary boxes')
-			c.setEnabled(False)
-			c.setToolTip(RESULTS_TIP)
 			bl.addWidget(c)
 		if 'kd' not in ex.box_layers:
 			c = QtWidgets.QCheckBox('Kd-tree cells' if ex.results_only else 'Kd-tree cells (trace with accel=True)')
@@ -495,6 +499,17 @@ class ExplorerPanel(QtWidgets.QWidget):
 		keys = Section('Keys (in the 3D view)', collapsed=True)
 		keys.body.addWidget(QtWidgets.QLabel('\n'.join(HELP)))
 		lay.addWidget(keys)
+		self.keys_box = keys
+		# Order: View, Information, Exploded view, Scene, Rays, Keys; Selection and Surfaces
+		# after them (the window moves these two to the Analysis tab).
+		order = [self.view_box, self.sel_box, self.explode_box, self.scene_box, self.rays_box, keys,
+			self.surf_box, self.flux_box]
+		for w in order:
+			if w is not None:
+				lay.removeWidget(w)
+		for w in order:
+			if w is not None:
+				lay.addWidget(w)
 		self.sections = [w for w in self.findChildren(Section)]
 		lay.addStretch(1)
 
@@ -700,6 +715,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 
 			shown = bool(ex.group)
 			self.flux_check.setChecked(shown)
+			self.quantity_combo.setCurrentIndex(self.quantity_combo.findData(ex.flux_quantity))
 			if self.cmap_combo.findText(ex.cmap) < 0:
 				self.cmap_combo.addItem(ex.cmap)
 			self.cmap_combo.setCurrentText(ex.cmap)
@@ -714,8 +730,8 @@ class ExplorerPanel(QtWidgets.QWidget):
 				for ctl, v in ((self.vmin_ctl, ex.vmin), (self.vmax_ctl, ex.vmax)):
 					ctl.set_range(lo, hi)
 					ctl.set_value(v)
-				self.range_label.setText('Data range: %s to %s  (%i surface%s)' % (_fmt(dr[0]), _fmt(dr[1]),
-					len(ex.group), 's' if len(ex.group) > 1 else ''))
+				self.range_label.setText('Data range: %s to %s  (%i surface%s); total intercepted power %s W'
+					% (_fmt(dr[0]), _fmt(dr[1]), len(ex.group), 's' if len(ex.group) > 1 else '', _fmt(ex.group_power())))
 			else:
 				self.range_label.setText('No flux map shown' if not shown else 'No flux on these surfaces')
 
@@ -735,6 +751,7 @@ class ExplorerPanel(QtWidgets.QWidget):
 			self.explode_only.setChecked(ex.explode['only'] is not None)
 			if self.view_box is not None:
 				self.mode_button.setChecked(not ex.viewing)
+				self.seek_button.setChecked(ex.seeking)
 				from pivy import coin
 				cam = ex.viewer.getCamera()
 				if cam is not None:
@@ -1148,7 +1165,7 @@ class SpectrumPanel(QtWidgets.QWidget):
 		lay.addLayout(row)
 		self.dir_ranges = QtWidgets.QLineEdit('0-30; 30-60; 60-90')
 		self.dir_ranges.setToolTip('Direction ranges, separated by ;: \u03b8 from-to in degrees from the normal, '
-			'optionally / \u03c6 from-to (e.g. 0-30; 30-90 / -90-90). Shift+click a bin of the directions map to '
+			'optionally / \u03c6 from-to (e.g. 0-30; 30-90 / -90-90). Ctrl+click a bin of the directions map to '
 			'add it.')
 		self.dir_ranges.returnPressed.connect(lambda: self.refresh(force=True))
 		self.dir_ranges.setVisible(False)
@@ -1477,6 +1494,29 @@ class SpectrumPanel(QtWidgets.QWidget):
 			self.ex.message = 'spectrum written to %s' % path
 			self.ex.update()
 
+class HeightGrip(QtWidgets.QFrame):
+	"""A thin handle under a widget: drag it to make the widget taller or shorter (its height is remembered)."""
+	def __init__(self, target, minimum=120, maximum=2000, parent=None):
+		QtWidgets.QFrame.__init__(self, parent)
+		self.target, self.minimum, self.maximum = target, minimum, maximum
+		self.setFixedHeight(7)
+		self.setCursor(QtCore.Qt.SizeVerCursor)
+		self.setFrameShape(QtWidgets.QFrame.HLine)
+		self.setFrameShadow(QtWidgets.QFrame.Sunken)
+		self.setToolTip('Drag to resize the plot above')
+		self._start = None
+
+	def mousePressEvent(self, ev):
+		self._start = (ev.globalPos().y(), self.target.height())
+
+	def mouseMoveEvent(self, ev):
+		if self._start is not None:
+			y0, h0 = self._start
+			self.target.setFixedHeight(int(N.clip(h0 + ev.globalPos().y() - y0, self.minimum, self.maximum)))
+
+	def mouseReleaseEvent(self, ev):
+		self._start = None
+
 class DirectionPanel(QtWidgets.QWidget):
 	"""
 	Where the light absorbed on the selected cells (or on all the cells of the selected
@@ -1493,11 +1533,13 @@ class DirectionPanel(QtWidgets.QWidget):
 		self._signature = None
 		self.grid = None
 		self._guarding = False
-		self.on_add_range = None # f(theta (lo, hi), phi (lo, hi) or None) in degrees: Shift+click on a bin
+		self.on_add_range = None # f(theta (lo, hi), phi (lo, hi) or None) in degrees: Ctrl+click on a bin
 		lay = QtWidgets.QVBoxLayout(self)
 		lay.setContentsMargins(4, 4, 4, 4)
-		text = ('\u03b8: from the surface normal; \u03c6: about it, from the first mesh direction. Click a bin to keep '
-			'only its directions in the spectra and fluxmaps; Shift+click to add it to the spectrum curves.')
+		text = ('\u03b8: from the surface normal; \u03c6: about it, from the first mesh direction. Click a bin of the '
+			'map (or a ring of the \u03b8 profile) to keep only its directions in the spectra and fluxmaps; Shift+click '
+			'adds or removes bins, a drag selects the bins between the press and the release (Shift+drag: adds them); '
+			'Ctrl+click adds a bin to the spectrum curves.')
 		hint = QtWidgets.QLabel(('Light absorbed on the selected cells (Ctrl+click, Ctrl+drag in selection mode) or '
 			'surfaces, by the direction it came from. ' if hint else '') + text)
 		hint.setWordWrap(True)
@@ -1506,12 +1548,12 @@ class DirectionPanel(QtWidgets.QWidget):
 		form = QtWidgets.QGridLayout()
 		form.addWidget(QtWidgets.QLabel('Bins'), 0, 0)
 		self.n_theta = QtWidgets.QSpinBox()
-		self.n_theta.setRange(1, 45)
+		self.n_theta.setRange(1, 180)
 		self.n_theta.setValue(9)
 		self.n_theta.setPrefix('\u03b8 ')
 		self.n_theta.setToolTip('Rings of equal solid angle from the normal to grazing')
 		self.n_phi = QtWidgets.QSpinBox()
-		self.n_phi.setRange(1, 72)
+		self.n_phi.setRange(1, 360)
 		self.n_phi.setValue(12)
 		self.n_phi.setPrefix('\u03c6 ')
 		self.n_phi.setToolTip('Sectors about the normal')
@@ -1557,11 +1599,30 @@ class DirectionPanel(QtWidgets.QWidget):
 		lay.addWidget(self.info)
 		from matplotlib.figure import Figure
 		from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
-		self.figure = Figure(figsize=(4., 5.), tight_layout=True)
+		row = QtWidgets.QHBoxLayout()
+		row.addWidget(QtWidgets.QLabel('Plot'))
+		self.plot_mode = QtWidgets.QComboBox()
+		self.plot_mode.addItem('Hemisphere map', 'map')
+		self.plot_mode.addItem('3D (radius: value)', '3d')
+		self.plot_mode.setToolTip('Map: equal-area projection of the hemisphere (drag a bin or a box of bins to '
+			'select them). 3D: each direction at a distance from the centre equal to its value, coloured by it; '
+			'drag to rotate')
+		self.plot_mode.currentIndexChanged.connect(lambda i: self.refresh(force=True))
+		row.addWidget(self.plot_mode, 1)
+		lay.addLayout(row)
+		# The map and the theta profile, each resized by the handle below it.
+		self.figure = Figure(figsize=(4., 3.6), tight_layout=True)
 		self.canvas = FigureCanvasQTAgg(self.figure)
-		self.canvas.setMinimumHeight(320)
-		self.canvas.mpl_connect('button_press_event', self._clicked)
-		lay.addWidget(self.canvas, 1)
+		self.canvas.setFixedHeight(340)
+		self.profile_figure = Figure(figsize=(4., 2.), tight_layout=True)
+		self.profile_canvas = FigureCanvasQTAgg(self.profile_figure)
+		self.profile_canvas.setFixedHeight(180)
+		for c in (self.canvas, self.profile_canvas):
+			c.mpl_connect('button_press_event', self._pressed)
+			c.mpl_connect('button_release_event', self._released)
+			lay.addWidget(c)
+			lay.addWidget(HeightGrip(c))
+		self._press = None
 		self.export = QtWidgets.QPushButton('Export CSV...')
 		self.export.clicked.connect(self.export_csv)
 		lay.addWidget(self.export)
@@ -1598,28 +1659,92 @@ class DirectionPanel(QtWidgets.QWidget):
 		self.f_phi.clear()
 		self.ex.set_direction_filter()
 
+	# Bins of the plots, selected with the mouse: a click keeps a bin's directions, Shift+click
+	# adds or removes a bin, a drag selects the bins between the press and the release (Shift:
+	# adds them), Ctrl+click adds the bin to the spectrum curves. On the theta profile: rings.
+
+	def _bin_at(self, ev):
+		"""('map', i, j) or ('ring', i, None) of the bin under a mouse event, or None."""
+		g = self.grid
+		if g is None or g['values'] is None or ev.inaxes is None or ev.xdata is None:
+			return None
+		te, pe = g['theta_edges'], g['phi_edges']
+		if ev.inaxes.name == 'polar':
+			phi = (ev.xdata + N.pi) % (2.*N.pi) - N.pi
+			theta = 2.*N.arcsin(min(ev.ydata/N.sqrt(2.), 1.))
+			i = int(min(N.searchsorted(te, theta, side='right') - 1, len(te) - 2))
+			j = int(min(N.searchsorted(pe, phi, side='right') - 1, len(pe) - 2))
+			return ('map', i, j)
+		if ev.inaxes is getattr(self, 'profile_ax', None):
+			theta = N.radians(N.clip(ev.xdata, 0., 90.))
+			i = int(min(N.searchsorted(te, theta, side='right') - 1, len(te) - 2))
+			return ('ring', i, None)
+		return None
+
+	def _pressed(self, ev):
+		self._press = (self._bin_at(ev), getattr(ev, 'key', None))
+
+	def _released(self, ev):
+		start, key = self._press if self._press is not None else (None, None)
+		self._press = None
+		end = self._bin_at(ev)
+		if start is None or end is None or start[0] != end[0]:
+			return
+		key = key or ''
+		g = self.grid
+		te, pe = N.degrees(g['theta_edges']), N.degrees(g['phi_edges'])
+		def box(a, b):
+			i0, i1 = sorted((a[1], b[1]))
+			if a[0] == 'ring':
+				return [(te[i], te[i + 1], -180., 180.) for i in range(i0, i1 + 1)]
+			n = len(pe) - 1
+			ccw = (b[2] - a[2]) % n # the shorter way round from the press to the release
+			js = [(a[2] + k) % n for k in range(ccw + 1)] if ccw <= n - ccw else \
+				[(b[2] + k) % n for k in range(n - ccw + 1)]
+			return [(te[i], te[i + 1], pe[j], pe[j + 1]) for i in range(i0, i1 + 1) for j in js]
+		bins = [self._key(b) for b in box(start, end)]
+		if 'control' in key or 'ctrl' in key:
+			if self.on_add_range is not None and start == end:
+				t0, t1, p0, p1 = bins[0]
+				self.on_add_range((t0, t1), None if start[0] == 'ring' else (p0, p1))
+			return
+		current = set(self.selected_bins())
+		if 'shift' in key:
+			if start == end: # toggle
+				b0 = bins[0]
+				current = current - {b0} if b0 in current else current | {b0}
+			else:
+				current |= set(bins)
+		else:
+			current = set(bins)
+		self.f_theta.clear()
+		self.f_phi.clear()
+		if current:
+			self.ex.set_direction_filter(bins=sorted(current))
+		else:
+			self.ex.set_direction_filter()
+
+	def selected_bins(self):
+		"""The bins of the direction filter, in degrees (none if it is not made of bins)."""
+		f = self.ex.direction_filter
+		if f is None or 'bins' not in f:
+			return []
+		return [self._key(N.degrees(b)) for b in f['bins']]
+
+	@staticmethod
+	def _key(b):
+		"""A bin (degrees) rounded, so that the same bin compares equal however it was computed."""
+		return tuple(round(float(x), 6) for x in b)
+
 	def _clicked(self, ev):
-		"""A click on a bin of the map: keep its directions."""
-		if self.grid is None or self.grid['values'] is None or ev.inaxes is None or ev.inaxes.name != 'polar':
-			return
-		phi = (ev.xdata + N.pi) % (2.*N.pi) - N.pi
-		theta = 2.*N.arcsin(min(ev.ydata/N.sqrt(2.), 1.))
-		te, pe = self.grid['theta_edges'], self.grid['phi_edges']
-		i = min(N.searchsorted(te, theta, side='right') - 1, len(te) - 2)
-		j = min(N.searchsorted(pe, phi, side='right') - 1, len(pe) - 2)
-		t = N.degrees(te[i:i + 2])
-		p = N.degrees(pe[j:j + 2]) if len(pe) > 2 else None
-		if getattr(ev, 'key', None) == 'shift' and self.on_add_range is not None:
-			self.on_add_range(tuple(t), None if p is None else tuple(p))
-			return
-		self.f_theta.setText('%.4g-%.4g' % tuple(t))
-		self.f_phi.setText('' if p is None else '%.4g-%.4g' % tuple(p))
-		self.ex.set_direction_filter(theta=tuple(t), phi=None if p is None else tuple(p))
+		"""A click (press and release) at a mouse event's position (tests, scripts)."""
+		self._pressed(ev)
+		self._released(ev)
 
 	def _signature_now(self):
 		ex = self.ex
 		return (tuple(id(e) for e in ex.selection), tuple(sorted((k, tuple(sorted(v))) for k, v in ex.cells.items())),
-			self.n_theta.value(), self.n_phi.value(), self.quantity(), str(ex.direction_filter),
+			self.n_theta.value(), self.n_phi.value(), self.quantity(), str(ex.direction_filter), self.plot_mode.currentData(),
 			tuple(id(e) for e in ex.registry))
 
 	def sync(self):
@@ -1638,33 +1763,31 @@ class DirectionPanel(QtWidgets.QWidget):
 		d = self.directional
 		self.grid = g = self.ex.selection_directions(self.n_theta.value(), self.n_phi.value(), self.quantity())
 		self.figure.clear()
+		self.profile_figure.clear()
+		self.profile_ax = None
 		self.export.setEnabled(g['values'] is not None)
 		if g['values'] is None:
 			self.info.setText('Select surfaces whose optics record directions (e.g. LambertianDirectionalReceiver, '
 				'..._PolychromaticDirectionalPolychromaticReceiver).' + (' (%i selected surface(s) without directions)'
 				% g['skipped'] if g['skipped'] else ''))
 			self.canvas.draw_idle()
+			self.profile_canvas.draw_idle()
 			return
 		te, pe, Q = g['theta_edges'], g['phi_edges'], g['values']
-		ax = self.figure.add_subplot(2, 1, 1, projection='polar')
-		r = N.sqrt(2.)*N.sin(te/2.) # equal-area radius
-		mesh = ax.pcolormesh(pe, r, Q, cmap=self.ex.cmap, shading='flat')
-		if g['filter'] is not None: # dim the bins left out
-			ax.pcolormesh(pe, r, N.where(g['inside'], N.nan, 1.), cmap='Greys', vmin=0., vmax=1.5, alpha=.55,
-				shading='flat')
-		ax.set_ylim(0., 1.)
-		ticks = N.radians([30., 60., 90.])
-		ax.set_yticks(N.sqrt(2.)*N.sin(ticks/2.))
-		ax.set_yticklabels(['30\u00b0', '60\u00b0', '90\u00b0'], fontsize=7)
-		ax.tick_params(axis='x', labelsize=7)
-		ax.grid(alpha=.3)
-		self.figure.colorbar(mesh, ax=ax, shrink=.8, pad=.1).set_label(d.QUANTITIES[g['quantity']], fontsize=8)
-		ax2 = self.figure.add_subplot(2, 1, 2)
+		label = d.QUANTITIES[g['quantity']]
+		if self.plot_mode.currentData() == '3d':
+			self._draw_3d(te, pe, Q, label)
+		else:
+			self._draw_map(te, pe, Q, g, label)
+		ax2 = self.profile_ax = self.profile_figure.add_subplot(1, 1, 1)
 		ax2.stairs(g['profile'], N.degrees(te), color='k', linewidth=1.5)
+		for t0, t1, p0, p1 in self.selected_bins(): # the rings (and parts of rings) kept
+			ax2.axvspan(t0, t1, color='tab:orange', alpha=.25 if p1 - p0 >= 360. - 1e-6 else .12, linewidth=0)
 		ax2.set_xlabel('\u03b8 from the normal (\u00b0)')
-		ax2.set_ylabel(d.QUANTITIES[g['quantity']].split(' (')[0], fontsize=8)
+		ax2.set_ylabel(label.split(' (')[0], fontsize=8)
 		ax2.set_xlim(0., 90.)
 		ax2.grid(alpha=.3)
+		self.profile_canvas.draw_idle()
 		mean = N.degrees(N.sum(g['energy'].sum(axis=1)*.5*(te[:-1] + te[1:]))/max(g['total'], 1e-300))
 		self.info.setText('%s: %i cell%s on %i surface%s, area %.4g m\u00b2, absorbed %.4g W; mean \u03b8 %.3g\u00b0 '
 			'(bin centres). Spectra and fluxmaps: %s.%s' % ('Selected cells' if g['what'] == 'cells' else
@@ -1672,6 +1795,88 @@ class DirectionPanel(QtWidgets.QWidget):
 			else '', g['area'], g['total'], mean, d.filter_text(g['filter']), ' (%i selected surface(s) without '
 			'directions)' % g['skipped'] if g['skipped'] else ''))
 		self.canvas.draw_idle()
+
+	SUBDIVIDE = 96 # points along phi of the map's rings (curved bins)
+
+	def _draw_map(self, te, pe, Q, g, label):
+		"""Equal-area map of the hemisphere: bins as curved patches; selected bins outlined."""
+		ax = self.figure.add_subplot(1, 1, 1, projection='polar')
+		k = max(1, int(N.ceil(self.SUBDIVIDE/float(len(pe) - 1)))) # points per sector
+		fine = N.concatenate([N.linspace(pe[j], pe[j + 1], k + 1)[:-1] for j in range(len(pe) - 1)] + [pe[-1:]])
+		r = N.sqrt(2.)*N.sin(te/2.) # equal-area radius
+		from matplotlib import cm
+		V = N.repeat(Q, k, axis=1)
+		mesh = ax.pcolormesh(fine, r, V, cmap=self.ex.cmap, shading='flat', edgecolors='face', linewidth=.2)
+		sm = cm.ScalarMappable(norm=mesh.norm, cmap=mesh.cmap)
+		if g['filter'] is not None: # one mesh, its colours: the bins left out dimmed, those kept tinted
+			rgba = mesh.to_rgba(V)
+			inside = N.repeat(N.asarray(g['inside']), k, axis=1)
+			rgba[~inside, :3] = .45*rgba[~inside, :3] + .55*.8
+			rgba[inside, :3] = .75*rgba[inside, :3] + .25*N.r_[1., .55, .1]
+			mesh.set_array(None)
+			mesh.set_facecolor(rgba.reshape(-1, 4))
+			mesh.set_edgecolor(rgba.reshape(-1, 4))
+		ax.set_ylim(0., 1.)
+		ticks = N.radians([30., 60., 90.])
+		ax.set_yticks(N.sqrt(2.)*N.sin(ticks/2.))
+		ax.set_yticklabels(['30\u00b0', '60\u00b0', '90\u00b0'], fontsize=7)
+		ax.tick_params(axis='x', labelsize=7)
+		ax.grid(alpha=.3)
+		self.figure.colorbar(sm, ax=ax, shrink=.8, pad=.1).set_label(label, fontsize=8)
+
+	def _draw_3d(self, te, pe, Q, label):
+		"""
+		Rotatable 3D plot: the direction of each bin at a distance from the origin equal to its
+		value (radii interpolated between the bin centres, so the surface is continuous),
+		coloured by the bin's value; z: the surface normal, x: the first mesh direction.
+		"""
+		from matplotlib import cm, colors
+		V = N.nan_to_num(N.asarray(Q, dtype=float))
+		nt, nph = V.shape
+		# Values at the bin corners: mean of the bins around each (phi wraps; one value at the pole).
+		Vp = N.c_[V[:, -1:], V, V[:, :1]]
+		corners = N.zeros((nt + 1, nph + 1))
+		corners[0] = V[0].mean()
+		inner = .5*(Vp[:, :-1] + Vp[:, 1:]) # (nt, nph + 1): at the phi edges, along each ring
+		corners[1:-1] = .5*(inner[:-1] + inner[1:]) if nt > 1 else corners[1:-1]
+		corners[-1] = inner[-1]
+		kt = max(1, int(N.ceil(36./nt)))
+		kp = max(1, int(N.ceil(72./nph)))
+		# Fine grid: bilinear radii inside each bin, the bin's colour.
+		tt = N.concatenate([N.linspace(te[i], te[i + 1], kt + 1)[:-1] for i in range(nt)] + [te[-1:]])
+		pp = N.concatenate([N.linspace(pe[j], pe[j + 1], kp + 1)[:-1] for j in range(nph)] + [pe[-1:]])
+		ui = N.interp(N.arange(len(tt)), N.arange(0, len(tt), kt), N.arange(nt + 1))
+		uj = N.interp(N.arange(len(pp)), N.arange(0, len(pp), kp), N.arange(nph + 1))
+		i0 = N.minimum(N.floor(ui).astype(int), nt - 1)
+		j0 = N.minimum(N.floor(uj).astype(int), nph - 1)
+		a, b = (ui - i0)[:, None], (uj - j0)[None, :]
+		R = ((1 - a)*(1 - b)*corners[i0][:, j0] + a*(1 - b)*corners[i0 + 1][:, j0] + (1 - a)*b*corners[i0][:, j0 + 1]
+			+ a*b*corners[i0 + 1][:, j0 + 1])
+		T, P = N.meshgrid(tt, pp, indexing='ij')
+		X, Y, Z = R*N.sin(T)*N.cos(P), R*N.sin(T)*N.sin(P), R*N.cos(T)
+		norm = colors.Normalize(N.nanmin(V), N.nanmax(V) if N.nanmax(V) > N.nanmin(V) else N.nanmin(V) + 1.)
+		import matplotlib
+		cmap = matplotlib.colormaps[self.ex.cmap]
+		fi = N.minimum(N.arange(len(tt) - 1)//kt, nt - 1)
+		fj = N.minimum(N.arange(len(pp) - 1)//kp, nph - 1)
+		face = cmap(norm(V[fi][:, fj]))
+		inside = self.grid.get('inside')
+		if self.ex.direction_filter is not None and inside is not None: # dim the bins left out
+			out = ~N.asarray(inside)[fi][:, fj]
+			face[out, :3] = .55*face[out, :3] + .45*.85
+		ax = self.figure.add_subplot(1, 1, 1, projection='3d')
+		ax.plot_surface(X, Y, Z, facecolors=face, rstride=1, cstride=1, linewidth=0, antialiased=False, shade=False)
+		top = float(N.nanmax(R)) or 1.
+		ax.set_xlim(-top, top)
+		ax.set_ylim(-top, top)
+		ax.set_zlim(0., top)
+		ax.set_box_aspect((2., 2., 1.))
+		ax.set_xlabel('x (\u03c6 0\u00b0)', fontsize=7)
+		ax.set_ylabel('y (\u03c6 90\u00b0)', fontsize=7)
+		ax.set_zlabel('normal', fontsize=7)
+		ax.tick_params(labelsize=6)
+		sm = cm.ScalarMappable(norm=norm, cmap=cmap)
+		self.figure.colorbar(sm, ax=ax, shrink=.6, pad=.02, orientation='horizontal').set_label(label, fontsize=8)
 
 	def export_csv(self):
 		if not self.grid or self.grid['values'] is None:
@@ -1692,13 +1897,16 @@ class AnalysisPanel(QtWidgets.QScrollArea):
 	HINT = ('Selection mode (Tab): Ctrl+click a cell, Ctrl+Shift+click to add or remove cells, Ctrl+drag for the '
 		'cells in a box. Without cells: all the cells of the selected surfaces.')
 
-	def __init__(self, explorer, parent=None):
+	def __init__(self, explorer, parent=None, top=()):
+		"""top: sections put first (the window's Selection and Surfaces sections)."""
 		QtWidgets.QScrollArea.__init__(self, parent)
 		self.setWidgetResizable(True)
 		self.setFrameShape(QtWidgets.QFrame.NoFrame)
 		inner = QtWidgets.QWidget()
 		lay = QtWidgets.QVBoxLayout(inner)
 		lay.setContentsMargins(4, 4, 4, 4)
+		for w in top:
+			lay.addWidget(w)
 		hint = QtWidgets.QLabel(self.HINT)
 		hint.setWordWrap(True)
 		hint.setStyleSheet('color: gray')
@@ -1811,14 +2019,13 @@ class ExplorerWindow(object):
 		hl.setContentsMargins(0, 0, 0, 0)
 		hl.setSpacing(0)
 		self.tabs = QtWidgets.QTabWidget()
-		self.tabs.addTab(scroll, 'Controls')
+		self.tabs.addTab(scroll, 'Exploration')
+		# Analysis: the selection's resolution and transparency, the fluxmaps, directions, spectra.
+		self.analysis = AnalysisPanel(ex, top=(self.panel.surf_box, self.panel.flux_box))
+		self.spectrum, self.directions = self.analysis.spectrum, self.analysis.directions
+		self.tabs.addTab(self.analysis, 'Analysis')
 		self.scene_tree = SceneTree(ex)
-		self.tabs.addTab(self.scene_tree, 'Scene')
-		self.analysis = self.spectrum = self.directions = None
-		if ex.has_spectra() or ex.has_directions() or ex.results_only:
-			self.analysis = AnalysisPanel(ex)
-			self.spectrum, self.directions = self.analysis.spectrum, self.analysis.directions
-			self.tabs.addTab(self.analysis, 'Analysis')
+		self.tabs.addTab(self.scene_tree, 'Scene tree')
 		self.tabs.setMinimumWidth(240)
 		hl.addWidget(self.tabs)
 		self.fold_button = QtWidgets.QToolButton()
@@ -1849,6 +2056,17 @@ class ExplorerWindow(object):
 		file_menu.setToolTipsVisible(True)
 		file_menu.addAction('Export 3D...').triggered.connect(self.panel.export_3d)
 		view = mw.menuBar().addMenu('&View')
+		self.seek_action = act = view.addAction('Seek mode')
+		act.setCheckable(True)
+		act.setShortcut('S')
+		act.setToolTip('Click a point of the scene to fly the camera towards it')
+		act.toggled.connect(lambda on: on != ex.seeking and ex.set_seek(on))
+		def sync_seek():
+			if self.seek_action.isChecked() != ex.seeking:
+				self.seek_action.blockSignals(True)
+				self.seek_action.setChecked(ex.seeking)
+				self.seek_action.blockSignals(False)
+		ex.listeners.append(sync_seek)
 		self.panel_action = act = view.addAction('Explorer panel')
 		act.setCheckable(True)
 		act.setShortcut('Ctrl+P')

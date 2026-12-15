@@ -841,7 +841,13 @@ class TestExplorerScene(unittest.TestCase):
 
 	def test_gradient_background(self):
 		ex = self.ex
+		# The sky gradient by default; a plain colour; then another gradient.
+		self.assertEqual(ex.gradient_switch.whichChild.getValue(), coin.SO_SWITCH_ALL)
+		self.assertEqual(ex.background_top, next(b for b in ex.BACKGROUNDS if b[0].startswith('Sky'))[2])
+		ex.set_background((.9, .9, .8))
 		self.assertEqual(ex.gradient_switch.whichChild.getValue(), coin.SO_SWITCH_NONE)
+		self.assertEqual(Renderer(self.ex.registry[0].surface, axes=False, background=(1., 1., 1.)).background,
+			(1., 1., 1.))
 		ex.set_background((.05, .05, .05), top=(.3, .3, .4))
 		self.assertEqual(ex.gradient_switch.whichChild.getValue(), coin.SO_SWITCH_ALL)
 		cols = [int(c) for c in ex._gradient_nodes[0].orderedRGBA.getValues()]
@@ -882,18 +888,13 @@ class TestExplorerScene(unittest.TestCase):
 			self.assertTrue(((cells[:, 0] <= c) & (c <= cells[:, 1])).all(axis=1).any())
 		r = Renderer(engine, axes=False)
 		ex = r.explorer()
-		self.assertEqual(sorted(ex.box_layers), ['boundaries', 'kd'])
+		self.assertEqual(sorted(ex.box_layers), ['kd']) # (no boundary box option any more)
 		ex.set_boxes('kd', True)
 		self.assertTrue(ex.boxes_shown('kd'))
 		ex.set_boxes('kd', False)
 		self.assertFalse(ex.boxes_shown('kd'))
-		ex.set_boxes('boundaries', True)
-		self.assertTrue(ex.boxes_shown('boundaries'))
 		# Traced without accel: no cells to show.
-		self.assertEqual(list(self.ex.box_layers), ['boundaries'])
-		self.ex.set_boxes('boundaries', True)
-		self.assertFalse(self.ex.boxes_shown('boundaries'))
-		self.assertIn('no boundary boxes', self.ex.message)
+		self.assertEqual(list(self.ex.box_layers), [])
 
 class TestSpectral(unittest.TestCase):
 	"""Spectra of cells and groups of cells (spectral.py and the Explorer)."""
@@ -1431,8 +1432,31 @@ class TestDirections(unittest.TestCase):
 		p._clicked(ev)
 		f = ex.direction_filter
 		te = directional.theta_edges(9)
-		N.testing.assert_allclose(f['theta'], te[4:6])
-		N.testing.assert_allclose(N.degrees(f['phi']), [90., 120.]) # 12 sectors from -180: edges every 30 deg
+		(t0, t1, p0, p1), = f['bins']
+		N.testing.assert_allclose((t0, t1), te[4:6])
+		N.testing.assert_allclose(N.degrees((p0, p1)), [90., 120.]) # 12 sectors from -180: edges every 30 deg
+		# Shift+click another bin: both kept; again: removed.
+		ev.key = 'shift'
+		ev.xdata = N.radians(-100.)
+		p._clicked(ev)
+		self.assertEqual(len(ex.direction_filter['bins']), 2)
+		p._clicked(ev)
+		self.assertEqual(len(ex.direction_filter['bins']), 1)
+		# A drag from bin (2, phi 0-30) to bin (3, phi 60-90): the 2 x 3 bins between.
+		ev.key = None
+		ev2 = Ev()
+		ev2.inaxes, ev2.key = ev.inaxes, None
+		ev.xdata, ev.ydata = N.radians(10.), N.sqrt(2.)*N.sin(.5*(te[2] + te[3])/2.)
+		ev2.xdata, ev2.ydata = N.radians(80.), N.sqrt(2.)*N.sin(.5*(te[3] + te[4])/2.)
+		p._pressed(ev)
+		p._released(ev2)
+		self.assertEqual(len(ex.direction_filter['bins']), 6)
+		# Rings from the theta profile: a click keeps a whole ring.
+		ev.inaxes, ev.xdata, ev.ydata = p.profile_ax, 5., 0.
+		p._clicked(ev)
+		(t0, t1, p0, p1), = ex.direction_filter['bins']
+		N.testing.assert_allclose((t0, t1, p0, p1), (0., te[1], -N.pi, N.pi))
+		self.assertIn('\u03b8 0-', directional.filter_text(ex.direction_filter))
 		p.f_theta.setText('0-45')
 		p.f_phi.setText('')
 		p.apply_filter()
@@ -1450,6 +1474,89 @@ class TestDirections(unittest.TestCase):
 		self.assertEqual(lines[2], 'theta_lo_deg,theta_hi_deg,phi_lo_deg,phi_hi_deg,energy_W,value')
 		self.assertEqual(len(lines), 3 + 9*12)
 		self.assertAlmostEqual(sum(float(l.split(',')[4]) for l in lines[3:]), 3.)
+
+class TestDirectionBins(TestDirections):
+	"""Direction filters made of hemisphere bins; the 3D plot; power per cell."""
+	def test_bins_share_out(self):
+		from tracer.CoIn_rendering import directional
+		ex, e = self.ex, self.e
+		ex.click(e)
+		te, pe = N.degrees(directional.theta_edges(9)), N.degrees(directional.phi_edges(12))
+		total = 0.
+		for i in range(9): # every bin once, ring by ring: the rings add up to everything
+			ex.set_direction_filter(bins=[(te[i], te[i + 1], pe[j], pe[j + 1]) for j in range(12)])
+			total += sum(N.nansum(m.flux*ex._face_areas(e, m)) for m in e.meshes if m.flux is not None)
+		self.assertAlmostEqual(total, 3., places=9)
+		# A (theta 30) is in ring i (27.3-38.9 deg); phi 0 is the edge of two sectors: in one only.
+		i = int(N.searchsorted(te, 30.)) - 1
+		ex.set_direction_filter(bins=[(te[i], te[i + 1], -30., 0.), (te[i], te[i + 1], 0., 30.)])
+		self.assertAlmostEqual(ex.group_power([e]), 3.) # the absorbed power, whatever the filter
+		got = sum(N.nansum(m.flux*ex._face_areas(e, m)) for m in e.meshes)
+		self.assertAlmostEqual(got, 1., places=9)
+		ex.set_direction_filter(bins=[(te[i], te[i + 1], 0., 30.)])
+		one = sum(N.nansum(m.flux*ex._face_areas(e, m)) for m in e.meshes)
+		ex.set_direction_filter(bins=[(te[i], te[i + 1], -30., 0.)])
+		other = sum(N.nansum(m.flux*ex._face_areas(e, m)) for m in e.meshes)
+		self.assertAlmostEqual(one + other, 1., places=9)
+		self.assertEqual(directional.filter_text(dict(bins=[(0., .1, -N.pi, N.pi)])), '\u03b8 0-5.73\u00b0')
+
+	def test_power_per_cell(self):
+		ex, e = self.ex, self.e
+		ex.click(e)
+		ex.show_group([e])
+		flux = e.meshes[0].flux.copy()
+		ex.set_flux_quantity('power')
+		N.testing.assert_allclose(e.meshes[0].flux, flux*ex._face_areas(e, e.meshes[0]))
+		self.assertEqual(ex.label, 'Power per cell (W)')
+		self.assertAlmostEqual(N.sum(e.meshes[0].flux), 3.)
+		self.assertAlmostEqual(ex.group_power(), 3.)
+		from tracer.CoIn_rendering import spectral
+		ex.set_bands(spectral.Bands.parse('450:950:100', 'bands', 'nm'))
+		ex.show_flux_view('band', band=0)
+		self.assertIn('(W)', ex.label)
+		self.assertAlmostEqual(N.sum(e.meshes[0].flux), 1.) # A: 1 W at 500 nm
+		ex.set_resolution([e], 6) # rebuilt: still per cell
+		e = ex.registry[0]
+		self.assertAlmostEqual(N.sum(e.meshes[0].flux), 1.)
+		ex.set_flux_quantity('flux')
+		ex.show_flux_view('total')
+		self.assertAlmostEqual(N.sum(e.meshes[0].flux*ex._face_areas(e, e.meshes[0])), 3.)
+
+	def test_3d_plot_and_panels(self):
+		import os
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestDirectionBins.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering.qt_panel import DirectionPanel, AnalysisPanel, ExplorerPanel, HeightGrip
+		ex = self.ex
+		ex.click(self.e)
+		p = DirectionPanel(ex)
+		p.n_theta.setValue(120)
+		p.n_phi.setValue(240)
+		p.plot_mode.setCurrentIndex(p.plot_mode.findData('3d'))
+		p.refresh(force=True)
+		self.assertEqual(p.figure.axes[0].name, '3d')
+		p.plot_mode.setCurrentIndex(0)
+		p.refresh(force=True)
+		self.assertEqual(p.figure.axes[0].name, 'polar')
+		# The map's handle resizes it.
+		grip = p.findChildren(HeightGrip)[0]
+		self.assertIs(grip.target, p.canvas)
+		class Ev(object):
+			def __init__(self, y): self.y = y
+			def globalPos(self): return type('P', (), {'y': lambda s, y=self.y: y})()
+		grip.mousePressEvent(Ev(100))
+		grip.mouseMoveEvent(Ev(250))
+		self.assertEqual(p.canvas.height(), 340 + 150)
+		# Selection and Surfaces first in the Analysis tab.
+		panel = ExplorerPanel(ex)
+		a = AnalysisPanel(ex, top=(panel.surf_box, panel.flux_box))
+		lay = a.widget().layout()
+		self.assertEqual([lay.itemAt(k).widget().header.text() for k in (0, 1)], ['Selection', 'Surfaces'])
+		self.assertIsNot(panel.surf_box.parent(), panel)
+		panel.quantity_combo.setCurrentIndex(1)
+		self.assertEqual(ex.flux_quantity, 'power')
 
 class TestAnalysis(TestDirections):
 	"""Spectra by direction, and the Analysis tab."""
@@ -1497,11 +1604,11 @@ class TestAnalysis(TestDirections):
 		self.assertEqual([c[0] for c in p.spectrum['curves']], ['\u03b8 0-45\u00b0', '\u03b8 45-90\u00b0, \u03c6 60-120\u00b0'])
 		N.testing.assert_allclose(p.spectrum['curves'][1][1]*4., [0., 0., 0., 2., 0.]) # W/m2 per band x 4 m2
 		self.assertIn('each direction range', p.info.text())
-		# Shift+click on the map's bin (4, 9): added to the ranges.
+		# Ctrl+click on the map's bin (4, 9): added to the ranges.
 		d = a.directions
 		d.refresh(force=True)
 		class Ev(object):
-			key = 'shift'
+			key = 'control'
 		ev = Ev()
 		ev.inaxes = d.figure.axes[0]
 		ev.xdata, ev.ydata = N.radians(100.), N.sqrt(2.)*N.sin(N.radians(30.))
@@ -1573,7 +1680,7 @@ class TestQtPanel(unittest.TestCase):
 		from tracer.CoIn_rendering.qt_panel import ExplorerPanel, Section
 		p = self.panel
 		titles = [x.header.text() for x in p.sections]
-		self.assertEqual(titles, ['Selection', 'Flux map', 'Selected surfaces', 'Scene', 'Exploded view', 'Rays',
+		self.assertEqual(titles, ['Information', 'Surfaces', 'Selection', 'Scene', 'Exploded view', 'Rays',
 			'Keys (in the 3D view)'])
 		self.assertIsNone(p.view_box) # no viewer
 		rays = p.sections[5]
@@ -1588,7 +1695,7 @@ class TestQtPanel(unittest.TestCase):
 
 	def test_boxes_and_explode_controls(self):
 		p, ex = self.panel, self.ex
-		self.assertEqual(sorted(p.box_checks), ['boundaries'])
+		self.assertEqual(sorted(p.box_checks), []) # no Kd-tree here, no boundary box option
 		p.explode_sliders['surfaces'].setValue(100)
 		self.assertEqual(ex.explode['surfaces'], 1.)
 		t = ex._explode_nodes[id(self.side)]
@@ -1715,7 +1822,11 @@ class TestQtPanel(unittest.TestCase):
 					else coin.SoPerspectiveCamera()
 			def resetToHomePosition(self): calls.append('home')
 			def saveHomePosition(self): pass
-			def setSeekMode(self, on): calls.append('seek')
+			seek = False
+			def setSeekMode(self, on):
+				self.seek = on
+				calls.append('seek')
+			def isSeekMode(self): return self.seek
 		ex = self.ex
 		ex.viewer = Viewer()
 		p = ExplorerPanel(ex)
@@ -1734,6 +1845,25 @@ class TestQtPanel(unittest.TestCase):
 		N.testing.assert_allclose(rot.multVec(coin.SbVec3f(0., 0., -1.)).getValue(), (0., 1., 0.), atol=1e-6)
 		N.testing.assert_allclose(rot.multVec(coin.SbVec3f(0., 1., 0.)).getValue(), (0., 0., 1.), atol=1e-6)
 		self.assertEqual(calls[-1], 'all')
+		# Seek mode: the button and the s key, in view mode, the button following the viewer.
+		ex.toggle_viewing() # selection mode
+		p.seek_button.click()
+		self.assertTrue(ex.seeking and ex.viewing and p.seek_button.isChecked())
+		p.seek_button.click()
+		self.assertFalse(ex.seeking)
+		self.assertTrue(ex.key('s'))
+		self.assertTrue(p.seek_button.isChecked())
+		ex.key('s')
+		self.assertFalse(ex.seeking or p.seek_button.isChecked())
+		# The flight: the camera ends looking at the point, at half its distance.
+		cam = coin.SoPerspectiveCamera()
+		cam.position = (0., 0., 10.)
+		ex.viewer.cam = cam
+		ex.seek_to((3., 0., 6.), steps=0)
+		N.testing.assert_allclose(cam.position.getValue().getValue(), (1.5, 0., 8.), atol=1e-6)
+		look_dir = cam.orientation.getValue().multVec(coin.SbVec3f(0., 0., -1.)).getValue()
+		N.testing.assert_allclose(look_dir, N.r_[3., 0., -4.]/5., atol=1e-6)
+		self.assertAlmostEqual(cam.focalDistance.getValue(), 2.5, places=6)
 		ex.viewer = None
 
 	def test_follows_explorer(self):

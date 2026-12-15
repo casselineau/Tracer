@@ -270,9 +270,11 @@ class Renderer(object):
 
 	The scene graph is self.r: geom() and rays() add to it, in the order they are called.
 	'''
-	def __init__(self, sim, axes=True, axes_length=1., background=(.9, .9, .8)):
+	def __init__(self, sim, axes=True, axes_length=1., background=None):
 		self.sim = sim
-		self.background = tuple(background)
+		# None: light (.9, .9, .8) for show() and screenshots, the sky gradient in explore().
+		self._background_given = background is not None
+		self.background = tuple(background) if background is not None else (.9, .9, .8)
 		self.camera = None
 		self.r = coin.SoSeparator()
 		if axes:
@@ -638,9 +640,6 @@ class Renderer(object):
 		self.r.insertChild(ex.events, 0)
 		self.r.insertChild(ex.background_node, 0) # gradient background, drawn first
 		self.r.addChild(ex.overlay_node)
-		asm = self.sim._asm
-		if not getattr(self.sim, 'results_only', False): # exported results: no boundaries
-			ex.add_box_layer('boundaries', 'Boundary boxes', lambda: wire_boxes(boundary_boxes(asm), (0., 0., 0.)))
 		kd = getattr(self.sim, 'Kd_Tree', None)
 		if kd is not None: # only after a trace with accel=True: the tree that was used
 			def kd_cells():
@@ -652,6 +651,9 @@ class Renderer(object):
 			if ex.viewer is not None:
 				ex.viewer.setBackgroundColor(coin.SbColor(*rgb))
 		ex.hooks['background'] = background
+		if not self._background_given: # the explorer's default: the sky gradient
+			name, bottom, top = next(b for b in ex.BACKGROUNDS if b[0].startswith('Sky'))
+			ex.set_background(bottom, top)
 		if getattr(self.sim, 'tree', None) is not None and self.sim.tree.num_bunds():
 			ex._rays_builder = build_rays
 			ex.n_source_rays = len(self.sim.tree[0].get_energy())

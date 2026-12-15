@@ -32,15 +32,15 @@ bunny + floor.
 	                    cells can be shown from the panel's Scene section)
 	--spectral          polychromatic sun (5778 K blackbody, 300-2500 nm, one wavelength per
 	                    ray) on spectral optics: a dish mirror absorbing the UV, a green specular
-	                    coating on the bunny; the panel's Spectrum tab plots the spectra of the
+	                    coating on the bunny; the Analysis tab (Spectrum) plots the spectra of the
 	                    selected surfaces or cells (Ctrl+click, Ctrl+drag in select mode)
 	All optics record the incident directions of their hits (Directional optics): the
-	Directions tab shows where the absorbed light came from and can keep only some
+	Analysis tab (Directions) shows where the absorbed light came from and can keep only some
 	directions in the spectra and fluxmaps.
 	--polychromatic     every ray carries the sun's spectrum (5778 K blackbody, 45 nodes
 	                    from 300 to 2500 nm, piecewise linear) on polychromatic optics: a grey
 	                    dish mirror, a selective absorber in the cavity, green paint on the
-	                    bunny, white paint on the floor; the Spectrum tab shows the exact
+	                    bunny, white paint on the floor; the Analysis tab shows the exact
 	                    spectra of cells, piecewise linear between the nodes
 """
 import argparse
@@ -178,9 +178,9 @@ def main():
 		help='trace without the Kd-tree (its cells cannot be shown then)')
 	g = p.add_mutually_exclusive_group()
 	g.add_argument('--spectral', dest='spectra', action='store_const', const=True,
-		help='one wavelength per ray, from the sun spectrum, on spectral optics (Spectrum tab)')
+		help='one wavelength per ray, from the sun spectrum, on spectral optics (Analysis tab)')
 	g.add_argument('--polychromatic', dest='spectra', action='store_const', const='polychromatic',
-		help='a spectrum per ray on polychromatic optics (Spectrum tab, exact spectra)')
+		help='a spectrum per ray on polychromatic optics (Analysis tab, exact spectra)')
 	args = p.parse_args()
 	logging.disable(logging.WARNING)
 	N.random.seed(1)
@@ -198,7 +198,7 @@ def main():
 		engine = TracerEngine(scene)
 		print('tracing %i rays per beam ...' % args.rays)
 		t = time.time()
-		# The Kd-tree over the objects' boundary boxes (cells shown from the panel's Scene
+		# The Kd-tree over the objects' boundary boxes (cells shown from the Exploration tab's Scene
 		# section); --no-accel to trace without it.
 		engine.ray_tracer(beams(args.rays, spectral=args.spectra), reps=20, min_energy=1e-9, tree=True, accel=args.accel)
 		print('traced %i rays per beam in %.1f s' % (args.rays, time.time() - t))

@@ -63,6 +63,7 @@ HELP = [
 	'drag the colour bar to move it',
 	'r: reset limits, Esc or c: clear, h: help',
 	'p: show / hide the side panel (Qt)',
+	's: seek mode (the next click flies the camera to the point)',
 ]
 
 def entry_for_path(registry, path):
@@ -315,6 +316,7 @@ class Explorer(object):
 		self.show_help = False
 		self.viewer = None
 		self._viewing = True   # without a viewer (tests, screenshots)
+		self._seek = False     # seek mode (see set_seek())
 		self.fade_without_viewer = False
 		self.background = tuple(background)
 		self.transparency = {} # id(surface): transparency set from the viewer
@@ -355,6 +357,7 @@ class Explorer(object):
 		self.wl_unit = None    # 'nm' or 'um' (None: chosen from the data)
 		self.band = None       # band shown as fluxmap (flux_view 'band'), else None
 		self.flux_view = dict(kind='total') # what the fluxmaps show (see show_flux_view())
+		self.flux_quantity = 'flux' # 'flux' (per unit area) or 'power' (per cell): see set_flux_quantity()
 		self.direction_filter = None # dict(theta=(lo, hi), phi=None or (lo, hi)) radians: only these directions
 		self._filter_caches = {} # repr(filter): (token, spectral caches) of spectra_by_directions()
 		self._spec_hits = {}   # id(surface): (surface, hits or None)
@@ -768,7 +771,7 @@ class Explorer(object):
 			self._spec_cells.pop(id(old), None)
 			for key in [k for k in self._spec_cells if isinstance(k, tuple) and k[1] == id(old)]:
 				del self._spec_cells[key] # node spectra, mean wavelengths, directions...
-			if self.flux_view['kind'] != 'total':
+			if self.flux_view['kind'] != 'total' or self.flux_quantity == 'power' or self.direction_filter is not None:
 				self._set_band_flux(new)
 			self._colored.discard(id(old))
 			self._outlines.pop(id(old), None)
@@ -849,6 +852,8 @@ class Explorer(object):
 			self.update()
 		elif ch == 'p' and 'panel' in self.hooks:
 			self.hooks['panel']()
+		elif ch == 's':
+			self.set_seek(not self.seeking)
 		elif len(ch) == 1 and ch in '123456789':
 			self.select_group(int(ch) - 1)
 		else:
@@ -861,7 +866,87 @@ class Explorer(object):
 	def viewing(self):
 		return self.viewer.isViewing() if self.viewer is not None else self._viewing
 
+	SEEK_TIME = .8      # seconds of the flight to a point (seek mode)
+	SEEK_DISTANCE = .5  # the camera ends at this fraction of its distance to the point
+
+	@property
+	def seeking(self):
+		"""True while the next click flies the camera to the point clicked (seek mode)."""
+		return self._seek
+
+	def set_seek(self, on=True):
+		"""
+		Seek mode (s): the next click on the scene flies the camera towards the point clicked,
+		which ends at the centre of the view, at half its distance (in view mode, switched to
+		if needed); the pointer is a cross meanwhile. (pivy does not expose the viewer's own
+		seek mode: done here.)
+		"""
+		on = bool(on)
+		if self.viewer is None or on == self._seek:
+			return
+		if on and not self.viewer.isViewing():
+			self.viewer.setViewing(True)
+		self._seek = on
+		self.message = 'seek: click a point to fly towards it' if on else ''
+		if 'seek' in self.hooks:
+			self.hooks['seek'](on)
+		self.update()
+
+	def _seek_point(self, pixel):
+		"""Global point of the scene at a viewport pixel, or None."""
+		pa = coin.SoRayPickAction(self.viewer.getViewportRegion())
+		pa.setPoint(coin.SbVec2s(int(pixel[0]), int(pixel[1])))
+		pa.apply(self.viewer.getSceneManager().getSceneGraph())
+		pp = pa.getPickedPoint()
+		return None if pp is None else N.array(pp.getPoint().getValue(), dtype=float)
+
+	def seek_to(self, point, steps=None):
+		"""
+		Fly the camera towards a global point: it ends looking at it, at SEEK_DISTANCE of its
+		distance, in SEEK_TIME seconds (steps: frames; 0 jumps there at once).
+		"""
+		cam = self.viewer.getCamera()
+		p0 = N.array(cam.position.getValue(), dtype=float)
+		q0 = coin.SbRotation(cam.orientation.getValue().getValue())
+		view = N.array(q0.multVec(coin.SbVec3f(0., 0., -1.)).getValue(), dtype=float)
+		d = N.asarray(point, dtype=float) - p0
+		dist = float(N.linalg.norm(d))
+		if dist <= 0.:
+			return
+		q1 = q0*coin.SbRotation(coin.SbVec3f(*view), coin.SbVec3f(*(d/dist)))
+		p1 = N.asarray(point) - d/dist*dist*self.SEEK_DISTANCE
+		f1 = dist*self.SEEK_DISTANCE
+		steps = int(round(self.SEEK_TIME/.02)) if steps is None else steps
+		def frame(t):
+			s = .5 - .5*N.cos(N.pi*t) # ease in and out
+			cam.position = coin.SbVec3f(*(p0 + s*(p1 - p0)))
+			cam.orientation = coin.SbRotation.slerp(q0, q1, float(s))
+			if hasattr(cam, 'focalDistance'):
+				cam.focalDistance = float(dist + s*(f1 - dist))
+		if steps <= 0 or 'timer' not in self.hooks:
+			frame(1.)
+			return
+		k = [0]
+		def tick():
+			k[0] += 1
+			frame(min(k[0]/float(steps), 1.))
+			return k[0] < steps
+		self.hooks['timer'](tick, 20)
+
+	def _seek_click(self, pos):
+		"""The click of seek mode at pos (normalised coordinates): fly there; seek mode ends."""
+		pixel = ((pos[0] + 1.)/2.*self.size[0], (pos[1] + 1.)/2.*self.size[1])
+		point = self._seek_point(pixel)
+		self.set_seek(False)
+		if point is None:
+			self.message = 'seek: nothing there'
+		else:
+			self.seek_to(point)
+		self.update()
+
 	def toggle_viewing(self):
+		if self.seeking and self.viewing: # leaving view mode ends seek mode
+			self.set_seek(False)
 		if self.viewer is not None:
 			self.viewer.setViewing(not self.viewer.isViewing())
 		else:
@@ -904,6 +989,9 @@ class Explorer(object):
 		the press was used (the viewer should then not act on it).
 		"""
 		hit = self.overlay_hit(pos)
+		if self._seek and button == 1 and hit is None:
+			self._seek_click(pos)
+			return True
 		if button == 2:
 			self.open_menu(entry, pos)
 			return True
@@ -1298,15 +1386,20 @@ class Explorer(object):
 			return None
 		return directional.in_filter(a['theta'], a['phi'], self.direction_filter)
 
-	def set_direction_filter(self, theta=None, phi=None):
+	def set_direction_filter(self, theta=None, phi=None, bins=None):
 		"""
 		Only the light from some directions: theta (lo, hi) and phi (lo, hi) in degrees (phi
-		counter-clockwise from lo to hi, across 180 if hi < lo; None: all). The spectra and the
-		fluxmaps then count only the hits from these directions, on surfaces whose optics
-		record directions (others are left out). theta=None and phi=None: all directions.
+		counter-clockwise from lo to hi, across 180 if hi < lo; None: all), or bins: a list of
+		(theta lo, theta hi, phi lo, phi hi) in degrees, the directions of any of them (cells
+		of the hemisphere map). The spectra and the fluxmaps then count only the hits from these
+		directions, on surfaces whose optics record directions (others are left out).
+		No argument: all directions.
 		"""
 		from tracer.CoIn_rendering import directional
-		if theta is None and phi is None:
+		if bins is not None:
+			bins = [tuple(float(x) for x in N.radians(b)) for b in bins]
+			filt = dict(bins=sorted(set(bins))) if bins else None
+		elif theta is None and phi is None:
 			filt = None
 		else:
 			t = N.radians(theta if theta is not None else (0., 90.))
@@ -1669,7 +1762,7 @@ class Explorer(object):
 		Write the scene (selection=True: the selected surfaces) with its results to a 3D file,
 		in the format of its extension (.vtm, .vtp, .glb, .ply, .obj, .stl; see
 		ray_trace_utils.mesh_io): faces are the fluxmap cells at the current resolutions,
-		coloured as shown, with their flux, area, power, band fluxes (the Spectrum tab's bands)
+		coloured as shown, with their flux, area, power, band fluxes (the Analysis tab's bands)
 		and exact spectra of polychromatic results. Returns the meshes written.
 		"""
 		from ray_trace_utils import mesh_io, scene_export
@@ -1815,6 +1908,11 @@ class Explorer(object):
 			self._label_total = self.label
 		if label is None:
 			label = self._label_total
+			if self.flux_quantity == 'power':
+				label = 'Power per cell (W)'
+		elif self._per_power(kind): # per cell: W instead of W/m2
+			label = label.replace('W/m\u00b2 per band', 'W per band').replace('(W/m\u00b2', '(W')
+			label = label.replace('W/m\u00b2/', 'W/')
 		if self.direction_filter is not None:
 			from tracer.CoIn_rendering import directional
 			label += ' [%s]' % directional.filter_text(self.direction_filter)
@@ -1828,7 +1926,42 @@ class Explorer(object):
 			self.message = 'fluxmap: %s' % (label or 'total flux')
 		self.update()
 
+	def set_flux_quantity(self, quantity):
+		"""
+		What the fluxmaps show per cell: 'flux' (W/m2, the default) or 'power' (W: the flux
+		times the cell area; band and wavelength views likewise per cell, the mean wavelength
+		unchanged).
+		"""
+		if quantity not in ('flux', 'power'):
+			raise ValueError("quantity is 'flux' or 'power', not %r" % quantity)
+		self.flux_quantity = quantity
+		self._show_view(dict(self.flux_view), quiet=True)
+		self.message = 'fluxmap: %s per cell' % ('power' if quantity == 'power' else 'flux')
+		self.update()
+
+	def group_power(self, entries=None):
+		"""Total power (W) intercepted by entries (default: the surfaces shown), from their absorbed flux and cell areas."""
+		total = 0.
+		for e in (self.group if entries is None else entries):
+			for m in e.meshes:
+				f = getattr(m, 'flux_total', m.flux)
+				if f is not None:
+					total += float(N.nansum(N.asarray(f, dtype=float)*self._face_areas(e, m)))
+		return total
+
+	def _per_power(self, kind):
+		return self.flux_quantity == 'power' and kind not in ('mean_wavelength', 'exported')
+
 	def _set_band_flux(self, e):
+		"""Set entry's mesh flux to what the current flux view shows, per cell area or per cell (power)."""
+		self._set_view_values(e)
+		if self._per_power(self.flux_view['kind']):
+			for m in e.meshes:
+				if m.flux is not None:
+					a = self._face_areas(e, m)
+					m.flux = N.asarray(m.flux, dtype=float)*a if len(a) == len(m.flux) else m.flux
+
+	def _set_view_values(self, e):
 		"""Set entry's mesh flux to what the current flux view shows (None where it has no value)."""
 		from tracer.CoIn_rendering import spectral
 		for m in e.meshes:
@@ -2222,12 +2355,12 @@ void main() {
 				self._restore(m)
 
 	BACKGROUNDS = [ # name, bottom (or plain) colour, top colour of a gradient (None: plain)
-		('Light (default)', (.9, .9, .8), None),
+		('Light', (.9, .9, .8), None),
 		('White', (1., 1., 1.), None),
 		('Grey', (.55, .55, .57), None),
 		('Dark', (.13, .13, .15), None),
 		('Black', (0., 0., 0.), None),
-		('Sky gradient', (.96, .96, .97), (.52, .66, .86)),
+		('Sky gradient', (.96, .96, .97), (.52, .66, .86)), # the explorer's default
 		('Dark gradient', (.04, .04, .06), (.30, .32, .38)),
 	]
 
@@ -2920,6 +3053,23 @@ void main() {
 				top = (c.redF(), c.greenF(), c.blueF())
 			self.set_background(bottom, top)
 		self.hooks.setdefault('pick_background', pick_background)
+
+		# Seek mode: a cross pointer until the click; the viewer's own seek key sent to it.
+		def seek(on):
+			if on:
+				w.setCursor(QtCore.Qt.CrossCursor)
+			else:
+				w.unsetCursor()
+		self.hooks.setdefault('seek', seek)
+		def timer(tick, ms):
+			t = QtCore.QTimer(w)
+			def step():
+				if not tick():
+					t.stop()
+					t.deleteLater()
+			t.timeout.connect(step)
+			t.start(ms)
+		self.hooks.setdefault('timer', timer)
 
 	def _qt_key_name(self, ev):
 		Qt = self._qt[0].Qt

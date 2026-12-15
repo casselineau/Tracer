@@ -131,9 +131,22 @@ def to_quantity(E, area, te, pe, quantity='sr'):
 QUANTITIES = {'sr': 'W/m²/sr', 'radiance': 'W/m²/sr (projected: radiance)'}
 
 def in_filter(theta, phi, filt):
-	"""Mask of the hits inside a direction filter dict(theta=(lo, hi), phi=(lo, hi)) (radians; phi may wrap)."""
+	"""
+	Mask of the hits inside a direction filter (radians): dict(theta=(lo, hi), phi=(lo, hi)
+	or None; phi may wrap), or dict(bins=[(theta lo, hi, phi lo, hi)...]) (any of the bins;
+	each half-open, closed at the hemisphere's edges, so that adjacent bins share nothing).
+	"""
 	m = N.ones(len(theta), dtype=bool)
 	if filt is None:
+		return m
+	if 'bins' in filt:
+		theta, phi = N.asarray(theta), N.asarray(phi)
+		m = N.zeros(len(theta), dtype=bool)
+		for t0, t1, p0, p1 in filt['bins']:
+			inside = (theta >= t0) & ((theta < t1) | (t1 >= N.pi/2. - 1e-12))
+			if p1 - p0 < 2.*N.pi - 1e-12:
+				inside &= (phi >= p0) & ((phi < p1) | (p1 >= N.pi - 1e-12))
+			m |= inside
 		return m
 	lo, hi = filt.get('theta', (0., N.pi/2.))
 	m &= (theta >= lo) & (theta <= hi)
@@ -146,6 +159,12 @@ def in_filter(theta, phi, filt):
 def filter_text(filt):
 	if filt is None:
 		return 'all directions'
+	if 'bins' in filt:
+		b = N.degrees(N.asarray(filt['bins']))
+		if len(b) == 1:
+			t = '\u03b8 %.4g-%.4g\u00b0' % tuple(b[0, :2])
+			return t + ('' if b[0, 3] - b[0, 2] >= 360. - 1e-9 else ', \u03c6 %.4g-%.4g\u00b0' % tuple(b[0, 2:]))
+		return '%i bins (\u03b8 %.4g-%.4g\u00b0)' % (len(b), b[:, 0].min(), b[:, 1].max())
 	lo, hi = N.degrees(filt['theta'])
 	t = 'θ %.4g-%.4g°' % (lo, hi)
 	if filt.get('phi') is not None:
