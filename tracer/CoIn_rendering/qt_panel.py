@@ -1521,6 +1521,12 @@ class Hemisphere3D(QtWidgets.QWidget):
 		v.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
 		self.gl = wrap_widget(v.getWidget())
 		hl.addWidget(self.gl)
+		# The wheel zooms the view; it must not then also scroll the panel: wheel events that
+		# the viewer leaves (ignored) stop at its holder instead of reaching the scroll area.
+		self._wheel = _qt_filter()(lambda obj, ev: ev.type() == QtCore.QEvent.Wheel)
+		holder.installEventFilter(self._wheel)
+		self.gl.installEventFilter(self._wheel)
+		self.holder = holder
 		lay.addWidget(holder, 1)
 		self.bar_figure = Figure(figsize=(4., .7))
 		self.bar_canvas = FigureCanvasQTAgg(self.bar_figure)
@@ -1603,20 +1609,60 @@ def _qt_filter():
 	from tracer.CoIn_rendering.interactive import _qt_filter_class
 	return _qt_filter_class()
 
-class HeightGrip(QtWidgets.QFrame):
-	"""A thin handle under a widget: drag it to make the widget taller or shorter (its height is remembered)."""
+class HeightGrip(QtWidgets.QWidget):
+	"""
+	A handle along the bottom of a plot: a bar with grip marks and 'drag to resize', lit
+	under the pointer; drag it up or down to make the plot shorter or taller.
+	"""
+	TEXT = 'drag to resize'
+
 	def __init__(self, target, minimum=120, maximum=2000, parent=None):
-		QtWidgets.QFrame.__init__(self, parent)
+		QtWidgets.QWidget.__init__(self, parent)
 		self.target, self.minimum, self.maximum = target, minimum, maximum
-		self.setFixedHeight(7)
+		self.setFixedHeight(16)
 		self.setCursor(QtCore.Qt.SizeVerCursor)
-		self.setFrameShape(QtWidgets.QFrame.HLine)
-		self.setFrameShadow(QtWidgets.QFrame.Sunken)
-		self.setToolTip('Drag to resize the plot above')
+		self.setToolTip('Drag up or down to resize the plot above')
+		self.setMouseTracking(True)
 		self._start = None
+		self._hover = False
+
+	def enterEvent(self, ev):
+		self._hover = True
+		self.update()
+
+	def leaveEvent(self, ev):
+		self._hover = False
+		self.update()
+
+	def paintEvent(self, ev):
+		p = QtGui.QPainter(self)
+		p.setRenderHint(QtGui.QPainter.Antialiasing)
+		pal = self.palette()
+		lit = self._hover or self._start is not None
+		bar = pal.color(QtGui.QPalette.Highlight) if lit else pal.color(QtGui.QPalette.Mid)
+		r = self.rect().adjusted(1, 2, -1, -2)
+		fill = QtGui.QColor(bar)
+		fill.setAlpha(110 if lit else 70)
+		p.setPen(QtGui.QPen(bar, 1))
+		p.setBrush(fill)
+		p.drawRoundedRect(r, 4, 4)
+		# Grip marks, and the hint, in the middle.
+		f = p.font()
+		f.setPointSizeF(max(f.pointSizeF() - 2., 6.))
+		p.setFont(f)
+		w = QtGui.QFontMetrics(f).horizontalAdvance(self.TEXT)
+		cx, cy = r.center().x(), r.center().y()
+		p.setPen(QtGui.QPen(pal.color(QtGui.QPalette.Text if lit else QtGui.QPalette.Shadow), 1.4))
+		for dx in (-w/2. - 26, -w/2. - 16, w/2. + 10, w/2. + 20):
+			p.drawLine(QtCore.QPointF(cx + dx, cy - 2.5), QtCore.QPointF(cx + dx + 6, cy - 2.5))
+			p.drawLine(QtCore.QPointF(cx + dx, cy + 2.5), QtCore.QPointF(cx + dx + 6, cy + 2.5))
+		p.setPen(pal.color(QtGui.QPalette.Text))
+		p.drawText(r, QtCore.Qt.AlignCenter, self.TEXT)
+		p.end()
 
 	def mousePressEvent(self, ev):
 		self._start = (ev.globalPos().y(), self.target.height())
+		self.update()
 
 	def mouseMoveEvent(self, ev):
 		if self._start is not None:
@@ -1625,6 +1671,7 @@ class HeightGrip(QtWidgets.QFrame):
 
 	def mouseReleaseEvent(self, ev):
 		self._start = None
+		self.update()
 
 class DirectionPanel(QtWidgets.QWidget):
 	"""
@@ -1941,11 +1988,16 @@ class DirectionPanel(QtWidgets.QWidget):
 			mesh.set_facecolor(rgba.reshape(-1, 4))
 			mesh.set_edgecolor(rgba.reshape(-1, 4))
 		ax.set_ylim(0., 1.)
-		ticks = N.radians([30., 60., 90.])
-		ax.set_yticks(N.sqrt(2.)*N.sin(ticks/2.))
-		ax.set_yticklabels(['30\u00b0', '60\u00b0', '90\u00b0'], fontsize=7)
-		ax.tick_params(axis='x', labelsize=7)
-		ax.grid(alpha=.3)
+		# theta every 15 deg (rings), phi every 30 deg (signed, as in the filters: -180 to 180)
+		ticks = N.arange(15., 91., 15.)
+		ax.set_yticks(N.sqrt(2.)*N.sin(N.radians(ticks)/2.))
+		ax.set_yticklabels(['%i\u00b0' % t for t in ticks], fontsize=6, color='0.25')
+		ax.set_rlabel_position(-67.5) # between two phi lines
+		phis = N.arange(0., 360., 30.) # (ticks in 0-360: negative ones would shrink the polar axes)
+		signed = N.where(phis > 180., phis - 360., phis)
+		ax.set_xticks(N.radians(phis))
+		ax.set_xticklabels(['\u03c6 %i\u00b0' % p if p in (0., 90.) else '%i\u00b0' % p for p in signed], fontsize=7)
+		ax.grid(alpha=.35, linewidth=.6)
 		self.figure.colorbar(sm, ax=ax, shrink=.8, pad=.1).set_label(label, fontsize=8)
 
 	VIEW_3D = None # the class of the 3D view (Hemisphere3D; replaced in tests)

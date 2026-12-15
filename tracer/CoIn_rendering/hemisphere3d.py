@@ -94,7 +94,11 @@ def _label(text, at, rgb=(.15, .15, .15)):
 	return sep
 
 def reference_frame(size):
-	"""Axes (normal, phi 0, phi 90) and the hemisphere of radius size (equator and two meridians), labelled."""
+	"""
+	Axes (normal, phi 0, phi 90) and the hemisphere of radius size, as a graticule: meridians
+	every 30 deg of phi (labelled around the equator) and parallels every 15 deg of theta
+	(labelled along the phi -45 deg meridian).
+	"""
 	sep = coin.SoSeparator()
 	ps = coin.SoPickStyle()
 	ps.style = coin.SoPickStyle.UNPICKABLE
@@ -103,16 +107,30 @@ def reference_frame(size):
 	sep.addChild(_line([(0, 0, 0), (0, 0, a)], (.1, .1, .1), 2.))
 	sep.addChild(_line([(0, 0, 0), (a, 0, 0)], (.75, .2, .2), 2.))
 	sep.addChild(_line([(0, 0, 0), (0, a, 0)], (.2, .55, .2), 2.))
-	s = N.linspace(0., 2.*N.pi, 97)
-	grey = (.6, .6, .6)
-	sep.addChild(_line(N.c_[size*N.cos(s), size*N.sin(s), 0.*s], grey))
-	h = N.linspace(-N.pi/2., N.pi/2., 49)
-	sep.addChild(_line(N.c_[size*N.sin(h), 0.*h, size*N.cos(h)], grey))
-	sep.addChild(_line(N.c_[0.*h, size*N.sin(h), size*N.cos(h)], grey))
-	sep.addChild(_label('normal', (0., 0., 1.05*a)))
+	grey, light = (.55, .55, .55), (.8, .8, .8)
+	s = N.linspace(0., 2.*N.pi, 145)
+	for t in range(15, 91, 15): # parallels (90: the equator)
+		st, ct = N.sin(N.radians(t)), N.cos(N.radians(t))
+		sep.addChild(_line(N.c_[size*st*N.cos(s), size*st*N.sin(s), N.full(len(s), size*ct)],
+			grey if t in (30, 60, 90) else light))
+	h = N.radians(N.linspace(0., 90., 31))
+	for p in range(0, 360, 30): # meridians
+		cp, sp = N.cos(N.radians(p)), N.sin(N.radians(p))
+		sep.addChild(_line(N.c_[size*N.sin(h)*cp, size*N.sin(h)*sp, size*N.cos(h)], grey if p % 90 == 0 else light))
 	# ASCII: Coin's SoText2 does not draw the Greek letters
+	sep.addChild(_label('normal', (0., 0., 1.05*a)))
 	sep.addChild(_label('phi 0 deg', (1.05*a, 0., 0.), (.6, .1, .1)))
 	sep.addChild(_label('phi 90 deg', (0., 1.05*a, 0.), (.1, .45, .1)))
+	for p in range(30, 360, 30): # phi around the equator (signed, as in the filters)
+		if p == 90:
+			continue
+		q = N.radians(p)
+		sep.addChild(_label('%i' % (p if p <= 180 else p - 360), (1.06*size*N.cos(q), 1.06*size*N.sin(q), 0.),
+			(.35, .35, .35)))
+	q = N.radians(-45.)
+	for t in range(15, 91, 15): # theta along a meridian
+		r = N.radians(t)
+		sep.addChild(_label('th %i' % t, (size*N.sin(r)*N.cos(q), size*N.sin(r)*N.sin(q), size*N.cos(r)), (.3, .3, .5)))
 	return sep
 
 def hemisphere_scene(te, pe, Q, cmap, norm, inside=None, shader=None, points=(36, 72)):

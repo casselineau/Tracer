@@ -1567,6 +1567,16 @@ class TestDirectionBins(TestDirections):
 		grip.mousePressEvent(Ev(100))
 		grip.mouseMoveEvent(Ev(250))
 		self.assertEqual(p.canvas.height(), 340 + 150)
+		grip.mouseReleaseEvent(None)
+		self.assertEqual(grip.height(), 16) # a visible bar, labelled
+		grip.grab() # paints
+		# Map ticks: phi every 30 deg (signed), theta every 15 deg, the whole disc kept.
+		p.refresh(force=True)
+		ax = p.figure.axes[0]
+		self.assertEqual(len(ax.get_xticks()), 12)
+		self.assertIn('-90\u00b0', [t.get_text() for t in ax.get_xticklabels()])
+		self.assertEqual(len(ax.get_yticks()), 6)
+		self.assertAlmostEqual(ax.get_xlim()[1] - ax.get_xlim()[0], 2.*N.pi)
 		# Selection and Surfaces first in the Analysis tab.
 		panel = ExplorerPanel(ex)
 		a = AnalysisPanel(ex, top=(panel.surf_box, panel.flux_box))
@@ -1612,6 +1622,32 @@ class TestHemisphere3D(unittest.TestCase):
 		pa.setPoint(coin.SbVec2s(5, 5)) # outside: the frame's lines are not pickable
 		pa.apply(root)
 		self.assertIsNone(h3.picked_bin(pa.getPickedPoint(), b2))
+
+class TestWheelBlock(unittest.TestCase):
+	"""Wheel events left by the 3D directions view do not scroll the panel around it."""
+	def test_wheel_stops(self):
+		from PySide2 import QtWidgets, QtCore, QtGui
+		from tracer.CoIn_rendering.qt_panel import _qt_filter
+		app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+		area = QtWidgets.QScrollArea()
+		inner = QtWidgets.QWidget()
+		inner.setFixedHeight(3000)
+		lay = QtWidgets.QVBoxLayout(inner)
+		holder = QtWidgets.QWidget()
+		holder.setFixedHeight(200)
+		lay.addWidget(holder)
+		area.setWidget(inner)
+		area.resize(300, 300)
+		f = _qt_filter()(lambda obj, ev: ev.type() == QtCore.QEvent.Wheel)
+		holder.installEventFilter(f)
+		def wheel(w):
+			c = QtCore.QPointF(5., 5.)
+			QtWidgets.QApplication.sendEvent(w, QtGui.QWheelEvent(c, c, QtCore.QPoint(), QtCore.QPoint(0, -120),
+				QtCore.Qt.NoButton, QtCore.Qt.NoModifier, QtCore.Qt.NoScrollPhase, False))
+		wheel(holder)
+		self.assertEqual(area.verticalScrollBar().value(), 0)
+		wheel(area.viewport())
+		self.assertGreater(area.verticalScrollBar().value(), 0)
 
 class TestAnalysis(TestDirections):
 	"""Spectra by direction, and the Analysis tab."""
