@@ -65,13 +65,22 @@ class KdTree(object):
 			if len(bounds_o) == 0:
 				always_relevant.append(idx_surfs_per_object[index])
 			else:
+				covered = N.zeros(len(idx_surfs_per_object[index]), dtype=bool)
 				for b in bounds_o:
-					bound_surfs.append(idx_surfs_per_object[index])
+					sub = getattr(b, 'surfaces', None) # boundary of a subset of the object's surfaces
+					if sub is None:
+						covered[:] = True
+						bound_surfs.append(idx_surfs_per_object[index])
+					else:
+						covered[sub] = True
+						bound_surfs.append(idx_surfs_per_object[index][sub])
 					minpoints[:,i] = b._minpoint
 					maxpoints[:,i] = b._maxpoint
 					bounds[:,2*i] = b._minpoint
 					bounds[:,2*i+1] = b._maxpoint
 					i+=1
+				if not covered.all(): # surfaces outside every boundary subset: always tested
+					always_relevant.append(idx_surfs_per_object[index][~covered])
 		if len(always_relevant):
 			self.always_relevant = N.hstack(always_relevant).astype(int)
 		else:
