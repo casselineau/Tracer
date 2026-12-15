@@ -63,6 +63,24 @@ class TestCollapse(unittest.TestCase):
 		self.assertTrue(N.all(j == 2))
 		N.testing.assert_allclose(new, spectra)
 
+	def test_stratified(self):
+		"""
+		Stratified draws over groups of K rays (as a pixel's rays): each node keeps its power on
+		average, and the per-node means of the groups are less noisy than with independent draws.
+		"""
+		K, groups = 4, 50000
+		n = K*groups
+		spectra = N.tile(SHAPE[:,None], (1, n))
+		u = (N.tile(N.arange(K), groups) + N.random.uniform(size=n))/K
+		res = []
+		for uu in (u, None):
+			j, new = dispersion.collapse(spectra, GRID, uu)
+			means = new.reshape(len(GRID), groups, K).mean(axis=2) # per group (pixel)
+			m, se = means.mean(axis=1), means.std(axis=1)/N.sqrt(groups)
+			self.assertTrue(N.all(N.abs(m - SHAPE) < 4.*se))
+			res.append(means.var(axis=1))
+		self.assertTrue(N.all(res[0] < .9*res[1]) and res[0].sum() < .7*res[1].sum(), res)
+
 	def test_float32(self):
 		j, new = dispersion.collapse(N.tile(SHAPE[:,None], (1, 10)).astype(N.float32), GRID)
 		self.assertEqual(new.dtype, N.float32)

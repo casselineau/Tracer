@@ -544,7 +544,7 @@ class Refractive(object):
 			grid = rays.spectral_grid
 			spectra = rays.get_spectra(selector)
 			side = dispersion.media(self._materials, rays.get_ref_index(selector), spectra, grid)
-			j, collapsed = dispersion.collapse(spectra, grid)
+			j, collapsed = dispersion.collapse(spectra, grid, dispersion.strata(rays, selector))
 			wavelengths = grid[j]
 			m1 = N.where(side == 0, self._materials[0].m(wavelengths), self._materials[1].m(wavelengths))
 			self._collapsed = collapsed

@@ -217,6 +217,13 @@ class PinholeCamera(object):
 	rows - None (all pixels), or (r0, r1): trace only the pixel rows r0 to r1 - 1 (from the top), the
 		others getting 0, so that a large image can be rendered in bands of bounded memory (see
 		tracer.backward.render.render, which sets it).
+	stratified - with spectral_grid: stratified wavelength collapse. At smooth dispersive interfaces
+		(see tracer.dispersion) the spp rays of a pixel collapse in different parts of their spectrum:
+		ray k of the pixel draws its node from the k-th of spp equal shares of its energy. Each pixel
+		then covers the whole spectrum with the rays it already has: less colour noise behind the
+		glass, the same number of rays, and the pixel mean stays unbiased. The rays of a pixel are
+		then not independent: use between-batch statistics (render(), several batches), not the
+		within-batch ones of a single Batch.
 
 	Batch.values (and .radiance) is the image, shape (height, width), first row at the top.
 	"""
@@ -224,7 +231,10 @@ class PinholeCamera(object):
 
 	def __init__(self, position, target, up=(0., 0., 1.), height_angle=N.pi/4., resolution=(64, 48), spp=4,
 			ref_index=None, spectral_grid=None, wavelength=None, color_only=False, rows=None, spectra_dtype=float,
-			scat_coeff=None):
+			scat_coeff=None, stratified=False):
+		if stratified and spectral_grid is None:
+			raise ValueError('stratified needs a spectral_grid')
+		self.stratified = bool(stratified)
 		self.position = N.asarray(position, dtype=float)
 		self.target = N.asarray(target, dtype=float)
 		self.up = N.asarray(up, dtype=float)
@@ -273,6 +283,10 @@ class PinholeCamera(object):
 		vertices, dirs = self._rays(x, y, f, r, u)
 		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
 		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf), self.wavelength, self.spectra_dtype, self.scat_coeff)
+		if self.stratified:
+			# rank of each ray within its pixel: the strata of the wavelength collapse (dispersion.collapse)
+			bundle._create_property('stratum', N.arange(n) % self.spp)
+			bundle._create_property('n_strata', N.full(n, self.spp))
 		tally = Tally(pixel, n_pix, self.spectral_grid, self.ref_index, self.wavelength is not None, self.color_only)
 		return Start(bundle, tally, N.ones(n_pix), (H, W))
 
@@ -285,9 +299,9 @@ class OrthographicCamera(PinholeCamera):
 
 	def __init__(self, position, target, height, up=(0., 0., 1.), resolution=(64, 48), spp=4,
 			ref_index=None, spectral_grid=None, wavelength=None, color_only=False, rows=None, spectra_dtype=float,
-			scat_coeff=None):
+			scat_coeff=None, stratified=False):
 		PinholeCamera.__init__(self, position, target, up, None, resolution, spp, ref_index, spectral_grid, wavelength,
-			color_only, rows, spectra_dtype, scat_coeff)
+			color_only, rows, spectra_dtype, scat_coeff, stratified)
 		self.height = float(height)
 
 	def _rays(self, x, y, f, r, u):

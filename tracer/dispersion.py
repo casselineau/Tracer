@@ -10,7 +10,9 @@ depends on wavelength, two unbiased estimators keep the rays polychromatic:
   (w the trapezoid weights, S the spectrum, E = w.S the energy), and the ray continues with the
   spectrum S_j/p_j at node j and 0 elsewhere. E[S'_k] = S_k at every node and the energy is kept
   exactly. A ray non-zero at a single node keeps it (p_j = 1): once collapsed, a ray follows the
-  path of its wavelength at every later dispersive interface.
+  path of its wavelength at every later dispersive interface. With a stratified camera
+  (PinholeCamera(stratified=True)), the rays of a pixel draw their nodes in different shares of
+  their energy (strata()), so that each pixel covers the whole spectrum.
 - Rough interfaces: proxy sampling with a mixture proxy. One direction is sampled for the whole
   spectrum, with the index of a node drawn with probability c_k = w_k S_k / E, and node k is
   weighted f_k |cos| / p_mix with p_mix = sum_m c_m p_m: the one-sample balance heuristic over the
@@ -50,24 +52,45 @@ def node_probabilities(spectra, grid):
 def trapezoid(grid):
 	return spectral.trapezoid_weights(grid)
 
-def draw_nodes(c):
-	"""One node per ray from the probabilities c (n_wl, n)."""
+def draw_nodes(c, u=None):
+	"""
+	One node per ray from the probabilities c (n_wl, n), by inverse CDF of the uniform numbers u in
+	[0, 1) (drawn if None; given for stratified draws).
+	"""
 	cdf = N.cumsum(c, axis=0)
-	u = N.random.uniform(size=c.shape[1])*cdf[-1]
+	if u is None:
+		u = N.random.uniform(size=c.shape[1])
+	u = u*cdf[-1]
 	return N.minimum(N.sum(cdf <= u[None,:], axis=0), c.shape[0] - 1)
 
-def collapse(spectra, grid):
+def collapse(spectra, grid, u=None):
 	"""
 	Wavelength collapse (unbiased): node j drawn with probability w_j S_j / E; the spectrum becomes
 	E/w_j at node j, 0 elsewhere. Returns the nodes (n,) and the new spectra (n_wl, n), same dtype.
+	u - None, or the uniform numbers in [0, 1) of the draws (see strata()).
 	"""
 	c = node_probabilities(spectra, grid)
-	j = draw_nodes(c)
+	j = draw_nodes(c, u)
 	n = spectra.shape[1]
 	E = spectral.integrate(spectra, grid)
 	new = N.zeros_like(spectra)
 	new[j, N.arange(n)] = E/trapezoid(grid)[j]
 	return j, new
+
+def strata(rays, selector):
+	"""
+	Uniform numbers of the collapse draws of the rays selector: stratified, (k + U)/K, for rays of
+	a stratified camera (properties stratum k and n_strata K: ray k of a pixel's K rays draws from
+	the k-th of K equal shares of its energy, so that the pixel's rays cover the whole spectrum);
+	None (independent draws) otherwise. The pixel mean stays unbiased: the K rays of a pixel are
+	identically distributed up to their collapse (independent jitter) and take every stratum once,
+	so their sum has the expectation of K independent draws.
+	"""
+	if not rays.has_property('stratum') or rays.get_stratum() is None:
+		return None
+	k = rays.get_stratum(selector)
+	K = rays.get_n_strata(selector)
+	return (k + N.random.uniform(size=len(k)))/K
 
 def tag_wavelengths(spectra, grid):
 	"""Wavelength at which each ray's medium index (ref_index) is given: its node if collapsed, else grid[0]."""

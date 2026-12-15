@@ -1056,6 +1056,20 @@ class TestDispersion(unittest.TestCase):
 		self.assertGreater(N.max(N.abs(a - b)/N.hypot(sa, sb)), 5.)
 		return ps
 
+	def test_smooth_stratified(self):
+		"""
+		Stratified collapse (the camera's rays of a pixel collapse in different shares of the spectrum):
+		the same images as per-node monochromatic cameras, with lower per-node noise than independent draws.
+		"""
+		glass = oc.Refractive(self.Air(), self.Glass())
+		s = self.check(glass, 65, cam_kw=dict(stratified=True))
+		engine, ems = self.scene(glass)
+		N.random.seed(66)
+		P = N.array([backward_trace(engine, self.camera(spectral_grid=self.GRID), ems, nee=True, reps=30,
+			roulette=.05).spectral for i in range(10)])
+		ps = P.std(0, ddof=1)/N.sqrt(10)
+		self.assertLess(N.mean(s**2), .8*N.mean(ps**2), (N.mean(s**2), N.mean(ps**2)))
+
 	def test_smooth(self):
 		self.check(oc.Refractive(self.Air(), self.Glass()), 61)
 

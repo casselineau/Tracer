@@ -119,10 +119,24 @@ Doc with renders and measurements: "Backward tracing in Tracer"
   (`test_sensor_in_dispersive_glass`). Light-traced emitters can be given their own medium
   (`ref_index`, `scat_coeff` attributes; default: the camera's). Ambiguity left: two dispersive
   materials with the same index at a ray's tag wavelength are not told apart (the first wins).
-- [ ] Lower colour noise behind smooth dispersive glass: draw the collapse node in proportion to
-  S_k times the colour matching functions for colour renders, and stratify the draws over the
-  samples of a pixel. Both stay unbiased (any p_k > 0 where S_k > 0), but a cmf-weighted draw no
-  longer keeps each ray's energy, so make it a rendering option.
+- [x] **Stratified collapse (2026-12-15), `PinholeCamera(..., stratified=True)`.** The spp rays of
+  a pixel draw their collapse node from different shares of their energy (ray k from the k-th of
+  spp shares, `dispersion.strata`), so each pixel covers the whole spectrum with the rays it
+  already has. Same rays, same memory; the pixel mean stays unbiased (a pixel's rays are
+  identically distributed up to the collapse and take every stratum once), but the within-batch
+  per-pixel statistics are no longer valid (use between-batch ones, as `render()`). Prism 240 × 135,
+  spp 4, 31 nodes, 256 batches (345 s): colour error inside the prism 0.071 → 0.048 (2.2× the
+  efficiency), per-node error unchanged (0.190 → 0.182), rest of the image unchanged; z against the
+  31-pass reference: mean −0.05, sd 1.09, as without stratification. Single-wavelength tracing stays
+  about 3× more efficient inside the glass (was 5.8×). Ball test, spp 120, 4 nodes: per-node
+  variance 2.4× lower (`test_smooth_stratified`, `TestCollapse.test_stratified`).
+- [ ] Colour-weighted collapse: draw the node in proportion to S_k times the colour matching
+  functions for colour renders. Unbiased (any p_k > 0 where S_k > 0), but the rays no longer keep
+  their energy, so a rendering option.
+- [ ] Spectral splatting at the camera (discussed 2026-12-15): follow one colour through the glass to
+  the first non-delta point, then give the other colours to the pixels that see that point. Exact
+  only with the per-colour solve of the specular chain and the sample-count (Jacobian) weight; a
+  locally flat version would be a rendering option.
 - [x] `color_only=True`: XYZ per pixel for renders (74bc3c2). Keep full spectra as the default
   for radiative transfer studies.
 
