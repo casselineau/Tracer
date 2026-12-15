@@ -3,7 +3,6 @@ import time
 from tracer.object import AssembledObject
 from ray_trace_utils.vector_manipulations import AABB
 import logging
-from array import array
 
 class Kdtodo(object):
 	'''
@@ -34,6 +33,7 @@ class KdTree(object):
 		self.fast = fast
 		self.min_leaf=min_leaf
 		self.max_depth=max_depth
+		self.traversal_chunk = 1<<18 # rays traversed together (bounds the frontier memory)
 
 		# Get boundaries
 		if isinstance(assembly, AssembledObject):
@@ -199,15 +199,13 @@ class KdTree(object):
 		leaf_arrays = [nd.surfaces_idxs for nd in self.nodes if nd.flag == 3]
 		self.leaf_surfs = N.concatenate(leaf_arrays).astype(N.int64) if len(leaf_arrays) else N.zeros(0, dtype=N.int64)
 
-	def _leaf_pairs_to_keys(self, hit_leaves, hit_rays, nrays):
+	def _leaf_pairs_to_keys(self, leaves, rays, nrays):
 		'''
-		Expand (leaf, ray) pairs into unique (surface, ray) pairs, encoded as
+		Expand (leaf, ray) pairs (int64 arrays) into unique (surface, ray) pairs, encoded as
 		surface*nrays + ray (sorted by surface, then ray).
 		'''
-		if len(hit_leaves) == 0:
+		if len(leaves) == 0:
 			return N.zeros(0, dtype=N.int64)
-		leaves = N.frombuffer(hit_leaves, dtype=N.int64)
-		rays = N.frombuffer(hit_rays, dtype=N.int64)
 		starts = self.leaf_ptr[leaves]
 		counts = self.leaf_ptr[leaves+1] - starts
 		total = counts.sum()
@@ -294,62 +292,42 @@ class KdTree(object):
 		inters, t_mins, t_maxs = self.intersect_bounds(poss, dirs, inv_dirs, bounds)
 		any_inter = False
 		key_chunks = [] # unique surface*nrays + ray keys, per batch of rays
+		self.node_visits = 0 # (node, ray) steps of the last traversal
 
 		if inters.any() or self.always_relevant.size > 0:
-			# Python lists: scalar access is ~10x faster than numpy element indexing.
-			P, D, ID = poss.tolist(), dirs.tolist(), inv_dirs.tolist()
-			tmins, tmaxs = t_mins.tolist(), t_maxs.tolist()
-			flags, splits, childs = self.node_flag.tolist(), self.node_split.tolist(), self.node_child.tolist()
-			hit_leaves, hit_rays = array('q'), array('q') # (leaf, ray) pairs, applied in batches
-			flush_size = 1<<20
-			stack = []
-			# for rays that do intersect, go down the tree:
-			for r in N.flatnonzero(inters).tolist():
-				t_min, t_max = tmins[r], tmaxs[r]
-				t_exit = t_max
-				node = 0
-
-				while True:
-					if t_exit < t_min:
-						break
-					flag = flags[node]
-					if flag != 3: # interior
-						# is ray intersecting split?
-						split_pos = splits[node]
-						pos = P[flag][r]
-						t_plane = (split_pos-pos) * ID[flag][r]
-
-						# Get node children and sort them:
-						c1 = childs[node]
-						c2 = c1 + 1
-						if not ((pos < split_pos) or (pos == split_pos and D[flag][r] <= 0.)):
-							c1, c2 = c2, c1
-
-						if (t_plane>t_max) or (t_plane<=0.):
-							node = c1
-						elif (t_plane<t_min):
-							node = c2
-						else:
-							stack.append((c2, t_plane, t_max))
-							node = c1
-							t_max = t_plane
-					else: # leaf
-						hit_leaves.append(node)
-						hit_rays.append(r)
-						any_inter = True
-
-						if stack:
-							node, t_min, t_max = stack.pop()
-						else:
+			# Level by level over the whole bundle: the frontier holds (node, ray, t_min, t_max)
+			# entries, all advanced at once, so the Python work grows with the tree depth and
+			# not with rays x nodes. Same branch rules as the PBRT per-ray traversal.
+			ray_ids = N.flatnonzero(inters)
+			P, D, ID = poss.ravel(), dirs.ravel(), inv_dirs.ravel() # [axis*nrays + ray]
+			for c in range(0, len(ray_ids), self.traversal_chunk):
+				r = ray_ids[c:c+self.traversal_chunk]
+				node = N.zeros(len(r), dtype=N.int64)
+				t_min, t_max = t_mins[r], t_maxs[r]
+				while len(r):
+					self.node_visits += len(r)
+					flag = self.node_flag[node]
+					leaf = flag == 3
+					if leaf.any():
+						key_chunks.append(self._leaf_pairs_to_keys(node[leaf], r[leaf], nrays))
+						inner = ~leaf
+						node, r, t_min, t_max, flag = node[inner], r[inner], t_min[inner], t_max[inner], flag[inner]
+						if not len(r):
 							break
-
-				if len(hit_leaves) > flush_size:
-					key_chunks.append(self._leaf_pairs_to_keys(hit_leaves, hit_rays, nrays))
-					hit_leaves, hit_rays = array('q'), array('q')
-
-			key_chunks.append(self._leaf_pairs_to_keys(hit_leaves, hit_rays, nrays))
-			del hit_leaves, hit_rays
-
+					split_pos = self.node_split[node]
+					idx = flag.astype(N.int64)*nrays + r
+					pos = P[idx]
+					t_plane = (split_pos-pos)*ID[idx]
+					# Near child first: below the plane, or on it going down (or parallel).
+					below = (pos < split_pos) | ((pos == split_pos) & (D[idx] <= 0.))
+					c1 = self.node_child[node]
+					near_only = (t_plane > t_max) | (t_plane <= 0.)
+					far_only = ~near_only & (t_plane < t_min)
+					to_near, to_far = ~far_only, ~near_only # both: each child, split at t_plane
+					node = N.concatenate((c1[to_near] + ~below[to_near], c1[to_far] + below[to_far]))
+					r = N.concatenate((r[to_near], r[to_far]))
+					t_min, t_max = (N.concatenate((t_min[to_near], N.where(far_only, t_min, t_plane)[to_far])),
+						N.concatenate((N.where(near_only, t_max, t_plane)[to_near], t_max[to_far])))
 			any_inter = True
 
 		# Sparse relevancy: per surface, the sorted indices of the rays to test.
