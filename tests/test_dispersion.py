@@ -92,33 +92,46 @@ class TestSmooth(unittest.TestCase):
 	def test_paths_per_node(self):
 		"""
 		Refraction into dispersive glass: every outgoing ray carries one node, refracted by Snell's law
-		at its wavelength, with the glass index at its wavelength as ref_index; reflected rays keep
-		the air index.
+		at its wavelength, with the glass index at its wavelength as ref_index. Reflected rays are
+		not collapsed: specular, whole spectrum weighted by R(lambda)/P (P the ray's reflected energy
+		share), the air index, the ray's energy.
 		"""
 		theta = .6
-		out = run(oc.Refractive(Air(), Glass()), poly(20000, theta))
-		j = dispersion.single_node(out.get_spectra())
-		self.assertTrue(N.all(j >= 0))
+		bund = poly(20000, theta)
+		out = run(oc.Refractive(Air(), Glass()), bund)
 		d = out.get_directions()
-		lam = GRID[j]
-		n2 = Glass().m(lam)
 		trans = d[2] < 0.
-		N.testing.assert_allclose(d[0, trans], N.sin(theta)/n2.real[trans], rtol=1e-12)
-		N.testing.assert_allclose(out.get_ref_index()[trans], n2[trans])
-		N.testing.assert_allclose(out.get_ref_index()[~trans], 1.)
+		j = dispersion.single_node(out.get_spectra()[:, trans])
+		self.assertTrue(N.all(j >= 0))
+		n2 = Glass().m(GRID[j])
+		N.testing.assert_allclose(d[0, trans], N.sin(theta)/n2.real, rtol=1e-12)
+		N.testing.assert_allclose(out.get_ref_index()[trans], n2)
 		self.assertTrue(len(N.unique(N.round(d[0, trans], 12))) == len(GRID))
+		refl = ~trans
+		self.assertTrue(refl.any())
+		N.testing.assert_allclose(out.get_ref_index()[refl], 1.)
+		N.testing.assert_allclose(d[:, refl], N.c_[[N.sin(theta), 0., N.cos(theta)]]*N.ones(refl.sum()), atol=1e-12)
+		R = N.array([optics.fresnel(N.c_[[N.sin(theta), 0., -N.cos(theta)]], N.c_[[0., 0., 1.]], N.r_[1.+0j],
+			N.r_[Glass().m(lam)])[0].real for lam in GRID])
+		S = bund.get_spectra()[:, 0]
+		w = spectral.trapezoid_weights(GRID)
+		P = N.sum(w*S*R)/N.sum(w*S)
+		N.testing.assert_allclose(out.get_spectra()[:, refl], ((S*R/P)[:,None])*N.ones(refl.sum()), rtol=1e-12)
+		N.testing.assert_allclose(out.get_energy(), bund.get_energy()[out.get_parents()], rtol=1e-12)
 
 	def test_fresnel_per_node(self):
-		"""Transmitted spectral power at each node: the Fresnel transmittance of its wavelength."""
+		"""Transmitted and reflected spectral power at each node: the Fresnel values of its wavelength."""
 		theta, n = 1.2, 400000
 		bund = poly(n, theta)
 		out = run(oc.Refractive(Air(), Glass()), bund)
 		trans = out.get_directions()[2] < 0.
 		S = bund.get_spectra()[:,0]
 		for k, lam in enumerate(GRID):
+			R = optics.fresnel(N.c_[[N.sin(theta), 0., -N.cos(theta)]], N.c_[[0., 0., 1.]], N.r_[1.+0j], N.r_[Glass().m(lam)])[0].real
 			x = N.where(trans, out.get_spectra()[k], 0.)/S[k]
-			R = optics.fresnel(N.c_[[N.sin(theta), 0., -N.cos(theta)]], N.c_[[0., 0., 1.]], N.r_[1.+0j], N.r_[Glass().m(lam)])[0]
 			self.assertLess(abs(x.mean() - (1. - R)), 4.*x.std()/N.sqrt(n))
+			x = N.where(~trans, out.get_spectra()[k], 0.)/S[k]
+			self.assertLess(abs(x.mean() - R), 4.*x.std()/N.sqrt(n))
 
 	def test_exit(self):
 		"""Rays collapsed in the glass leave it by their own wavelength's index (both ref_index conventions)."""
@@ -153,10 +166,21 @@ class TestSmooth(unittest.TestCase):
 		make_polychromatic(bund, GRID, SHAPE)
 		E = bund.get_energy()
 		out = run(oc.RefractiveAbsorbant(Air(), glass, single_ray=True), bund)
-		j = dispersion.single_node(out.get_spectra())
+		trans = out.get_directions()[2] > 0. # out of the glass (the rays come from below)
+		par = out.get_parents()
+		j = dispersion.single_node(out.get_spectra()[:, trans])
 		w = spectral.trapezoid_weights(GRID)
-		expect = E[out.get_parents()]/w[j]*N.exp(-4.*N.pi*glass.k*L[out.get_parents()]/GRID[j])
-		N.testing.assert_allclose(out.get_spectra()[j, N.arange(len(j))], expect, rtol=1e-12)
+		expect = E[par[trans]]/w[j]*N.exp(-4.*N.pi*glass.k*L[par[trans]]/GRID[j])
+		N.testing.assert_allclose(out.get_spectra()[j, N.flatnonzero(trans)], expect, rtol=1e-12)
+		# reflected back into the glass: whole spectrum, R(lambda)/P, attenuated per node
+		refl = ~trans
+		self.assertTrue(refl.any())
+		m = glass.m(GRID)
+		R = N.array([optics.fresnel(N.c_[[0., 0., 1.]], N.c_[[0., 0., -1.]], N.r_[m[k]], N.r_[1.+0j])[0].real for k in range(len(GRID))])
+		P = N.sum(w*SHAPE*R)/N.sum(w*SHAPE)
+		S0 = bund.get_spectra()[:, 0]
+		att = N.exp(-4.*N.pi*glass.k*L[0]/GRID)
+		N.testing.assert_allclose(out.get_spectra()[:, refl], ((S0*R/P*att)[:,None])*N.ones(refl.sum()), rtol=1e-12)
 
 	def test_unknown_medium(self):
 		with self.assertRaisesRegex(ValueError, 'neither material'):
@@ -182,10 +206,12 @@ class TestSmooth(unittest.TestCase):
 		N.testing.assert_allclose(out.get_spectra()[:,scat], bund.get_spectra()[:,par[scat]], rtol=1e-12)
 		N.testing.assert_allclose(out.get_ref_index()[scat], 1.)
 		N.testing.assert_allclose(out.get_scat_coeff()[scat], 1.)
-		j = dispersion.single_node(out.get_spectra()[:,~scat])
-		self.assertTrue(N.all(j >= 0))
 		N.testing.assert_allclose(spectral.integrate(out.get_spectra(), GRID), E[par], rtol=1e-12)
 		trans = ~scat & (d[2] < 0.)
+		self.assertTrue(N.all(dispersion.single_node(out.get_spectra()[:,trans]) >= 0))
+		refl = ~scat & (d[2] > 0.)
+		self.assertTrue(refl.any() and N.all(dispersion.single_node(out.get_spectra()[:,refl]) == -1))
+		N.testing.assert_allclose(out.get_scat_coeff()[refl], 1.)
 		jt = dispersion.single_node(out.get_spectra()[:,trans])
 		n2 = Glass().m(GRID[jt])
 		N.testing.assert_allclose(d[0, trans], N.sin(theta)/n2.real, rtol=1e-12)

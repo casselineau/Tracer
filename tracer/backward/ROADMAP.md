@@ -130,6 +130,14 @@ Doc with renders and measurements: "Backward tracing in Tracer"
   31-pass reference: mean −0.05, sd 1.09, as without stratification. Single-wavelength tracing stays
   about 3× more efficient inside the glass (was 5.8×). Ball test, spp 120, 4 nodes: per-node
   variance 2.4× lower (`test_smooth_stratified`, `TestCollapse.test_stratified`).
+- [x] **Reflect before collapse (2026-12-15), `Refractive._polychromatic_refraction`.** The
+  reflected direction is the same for every wavelength, so only refracted rays are collapsed.
+  Fresnel R_k at every node; reflection with probability P = the ray's reflected energy share,
+  reflected spectrum S R/P (whole spectrum), refracted S (1 - R)/(1 - P) then collapsed (stratified
+  if the camera is). Unbiased; for a single-node ray it is the monochromatic Fresnel choice.
+  Gallery BK7 ball (48 batches): noise in the lamp reflection 15 % → 7 %, brightest 0.3 % of
+  pixels 2.5× lower variance, whole image 1.2×, z against the previous render mean 0.02, sd 0.97;
+  render time 395 → 441 s (Fresnel at 31 nodes).
 - [ ] Colour-weighted collapse: draw the node in proportion to S_k times the colour matching
   functions for colour renders. Unbiased (any p_k > 0 where S_k > 0), but the rays no longer keep
   their energy, so a rendering option.
