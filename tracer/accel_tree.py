@@ -17,15 +17,15 @@ class KdTree(object):
 	'''
 	Acceleration tree stucture class containing building methods and traversal methods.
 	'''
-	def __init__(self, assembly, max_depth=N.inf, min_leaf=1, loglevel=logging.DEBUG, debug=False, fast=False, t_trav=1., t_isec=0.5, empty_bonus=0.2, split_threshold=None):
+	def __init__(self, assembly, max_depth=N.inf, min_leaf=1, loglevel=logging.DEBUG, debug=False, fast=False, t_trav=1., t_isec=1., empty_bonus=0.2, split_threshold=None):
 		self.loglevel = loglevel
 		self.nodes = []
 		
-		# SAH costs. Only the ratio t_isec/t_trav matters. Each surface is intersected once per
-		# bounce for all its rays, so the per-call overhead dominates and a deep tree costs more
-		# in (Python) traversal and build than it saves: 0.5 was near the shortest build + trace
-		# on meshes, heliostat fields, sphere beds and tube banks; above about 10 the tree is
-		# split down to max_depth.
+		# SAH costs: only the ratio t_isec/t_trav matters. Measured with the numpy traversal:
+		# 50-90 ns per (node, ray) step, and 50-110 ns per ray tested by a triangle, plate, sphere,
+		# cylinder or dish (plus a fixed 35-90 us per surface call, not in the SAH). Hence
+		# t_isec = t_trav, which was within 3% of the fastest trace at 200k-400k rays on a
+		# mesh, a heliostat field, a sphere bed and a tube bank.
 		self.t_trav=t_trav
 		self.t_isec=t_isec
 		self.empty_bonus=empty_bonus
@@ -223,7 +223,7 @@ class KdTree(object):
 			return N.array([], dtype=int)
 		return N.unique(N.concatenate([bound_surfs[i] for i in idx])).astype(int)
 
-	def determine_split(self, minpoint_parent, maxpoint_parent, minpoints, maxpoints, bounds, n_bounds=None, t_trav=1., t_isec=0.5, empty_bonus=0.2):
+	def determine_split(self, minpoint_parent, maxpoint_parent, minpoints, maxpoints, bounds, n_bounds=None, t_trav=1., t_isec=1., empty_bonus=0.2):
 		'''
 		Surface Area Heuristic split selection, based on:
 		https://pbr-book.org/3ed-2018/Primitives_and_Intersection_Acceleration/Kd-Tree_Accelerator
