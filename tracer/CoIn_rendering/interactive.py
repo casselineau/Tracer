@@ -321,6 +321,7 @@ class Explorer(object):
 		self.background = tuple(background)
 		self.transparency = {} # id(surface): transparency set from the viewer
 		self.appearance, self.appearance_rgb = 'optics', (.8, .8, .8) # see set_appearance()
+		self.appearances = {} # id(surface): (mode, rgb) set for some surfaces
 		self.listeners = []    # functions called after each update (e.g. the Qt panel)
 		self.hooks = {}        # 'menu': f(items) shows a native menu; 'panel': f() shows/hides
 		                       # a panel; 'background': f(rgb) applies a background colour;
@@ -768,7 +769,7 @@ class Explorer(object):
 				self.current = new
 			self._prepare(new)
 			self._apply_transparency(new)
-			if self.appearance != 'optics' and id(old) not in self._colored:
+			if self.appearance_of(new)[0] != 'optics' and id(old) not in self._colored:
 				for m in new.meshes:
 					self._restore(m, new)
 			self._forget_cells(old)
@@ -2367,31 +2368,43 @@ void main() {
 	PALETTE = [(.12, .47, .71), (1., .5, .05), (.17, .63, .17), (.84, .15, .16), (.58, .4, .74), (.55, .34, .29),
 		(.89, .47, .76), (.5, .5, .5), (.74, .74, .13), (.09, .75, .81)] # tab10
 
-	def set_appearance(self, mode, rgb=None):
+	def set_appearance(self, mode, rgb=None, entries=None):
 		"""
-		Colours of the surfaces without fluxmap: 'optics' (their optics' colours, as built),
+		Colours of surfaces without fluxmap: 'optics' (their optics' colours, as built),
 		'objects' (a fixed colour per object), 'surfaces' (per surface) or 'single' (rgb, or the
-		last one given, for all).
+		colour they had, for all of them). entries: the surfaces concerned (entries of the
+		registry); None: all, and the default of surfaces drawn later.
 		"""
 		if mode not in [a for a, _ in self.APPEARANCES]:
 			raise ValueError('appearance: one of %s' % ', '.join(a for a, _ in self.APPEARANCES))
-		self.appearance = mode
-		if rgb is not None:
-			self.appearance_rgb = tuple(float(c) for c in rgb[:3])
+		if entries is None:
+			entries = self.registry
+			self.appearances.clear()
+			self.appearance = mode
+			if rgb is not None:
+				self.appearance_rgb = tuple(float(c) for c in rgb[:3])
+		for e in entries:
+			old = self.appearance_of(e)[1]
+			self.appearances[id(e.surface)] = (mode, tuple(float(c) for c in rgb[:3]) if rgb is not None else old)
 		for e in self.registry:
 			if id(e) not in self._colored:
 				for m in e.meshes:
 					self._restore(m, e)
 		self.update()
 
+	def appearance_of(self, entry):
+		"""(mode, rgb): how entry is coloured without fluxmap (see set_appearance())."""
+		return self.appearances.get(id(entry.surface), (self.appearance, self.appearance_rgb))
+
 	def fixed_color(self, entry):
-		"""The fixed colour of entry in the current appearance, or None (its optics' colours)."""
-		if self.appearance == 'optics':
+		"""The fixed colour of entry in its appearance, or None (its optics' colours)."""
+		mode, rgb = self.appearance_of(entry)
+		if mode == 'optics':
 			return None
-		if self.appearance == 'single':
-			return self.appearance_rgb
+		if mode == 'single':
+			return rgb
 		def key(e):
-			if self.appearance == 'surfaces' or not e.parents:
+			if mode == 'surfaces' or not e.parents:
 				return id(e.surface)
 			return id(e.parents[-1][0])
 		order = []

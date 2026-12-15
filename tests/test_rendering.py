@@ -1588,6 +1588,22 @@ class TestDirectionBins(TestDirections):
 
 class TestHemisphere3D(unittest.TestCase):
 	"""The 3D directions plot's Coin scene (hemisphere3d.py)."""
+	def test_origin_fixed(self):
+		"""A camera move that would shift the origin (a pan) is undone: the pivot stays on it."""
+		import types
+		from tracer.CoIn_rendering.qt_panel import Hemisphere3D
+		cam = coin.SoPerspectiveCamera()
+		cam.position = (0., -5., 0.)
+		cam.pointAt(coin.SbVec3f(0., 0., 0.), coin.SbVec3f(0., 0., 1.))
+		cam.focalDistance = 5.
+		view = types.SimpleNamespace(camera=cam)
+		self.assertAlmostEqual(Hemisphere3D.origin_offset(view), 0., 6)
+		cam.position = (1., -5., .5) # panned
+		self.assertGreater(Hemisphere3D.origin_offset(view), .5)
+		Hemisphere3D._recentre(view)
+		self.assertAlmostEqual(Hemisphere3D.origin_offset(view), 0., 6)
+		N.testing.assert_allclose(cam.position.getValue().getValue(), (0., -5., 0.), atol=1e-5)
+
 	def test_mesh_and_pick(self):
 		import matplotlib
 		from matplotlib import colors
@@ -1977,16 +1993,33 @@ class TestQtPanel(unittest.TestCase):
 		p.trans_slider.setValue(30)
 		self.assertAlmostEqual(ex.transparency_of(ex.current), .3)
 		# Geometry: fixed colours instead of the optics' (surfaces without fluxmap).
+		# The colours follow the selection: a colour picked for one surface changes it only.
 		plain = [e for e in ex.registry if id(e) not in ex._colored]
-		m = plain[0].meshes[0]
-		p.appearance_combo.setCurrentIndex(p.appearance_combo.findData('single'))
+		self.assertGreaterEqual(len(plain), 2)
+		m, other = plain[0].meshes[0], plain[1].meshes[0]
+		before = ex.face_rgb(other).copy()
+		sel = ex.selection
+		ex.selection = [plain[0]]
+		p.sync()
 		p.appearance_color.changed.emit((1., 0., 0.))
-		self.assertEqual(ex.appearance, 'single')
+		self.assertEqual(ex.appearance_of(plain[0]), ('single', (1., 0., 0.)))
 		N.testing.assert_allclose(ex.face_rgb(m), [[1., 0., 0.]])
-		ex.set_appearance('objects')
+		N.testing.assert_allclose(ex.face_rgb(other), before) # not selected: unchanged
+		p.sync()
+		self.assertEqual(p.appearance_combo.currentData(), 'single')
+		self.assertIn('1 selected surface', p.trans_what.text())
+		# Nothing selected: for all (and the colours set per surface are dropped).
+		ex.selection = []
+		p.sync()
+		i = p.appearance_combo.findData('objects')
+		p.appearance_combo.setCurrentIndex(i)
+		p.appearance_combo.activated.emit(i)
+		self.assertEqual(ex.appearance_of(plain[0])[0], 'objects')
 		N.testing.assert_allclose(ex.face_rgb(m)[0], ex.fixed_color(plain[0]))
+		N.testing.assert_allclose(ex.face_rgb(other)[0], ex.fixed_color(plain[1]))
 		ex.set_appearance('optics')
-		self.assertNotEqual(tuple(ex.face_rgb(m)[0]), (1., 0., 0.))
+		N.testing.assert_allclose(ex.face_rgb(other), before)
+		ex.selection = sel
 		self.assertAlmostEqual(ex.transparency_of(ex.current), .3) # kept
 		p.res_spin.setValue(8)
 		p._apply_resolution()

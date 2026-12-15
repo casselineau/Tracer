@@ -316,23 +316,26 @@ class ExplorerPanel(QtWidgets.QWidget):
 		self.appearance_combo = QtWidgets.QComboBox()
 		for key, name in ex.APPEARANCES:
 			self.appearance_combo.addItem(name, key)
-		self.appearance_combo.setToolTip('Colours of the surfaces without fluxmap: their optics\' colours, or fixed '
-			'colours (per object, per surface, or one colour for all)')
+		self.appearance_combo.setToolTip('Colours of the selected surfaces (of all if none is selected) without '
+			'fluxmap: their optics\' colours, or fixed colours (per object, per surface, or the colour picked)')
 		self.appearance_color = ColorButton(ex.appearance_rgb, 'Colour of the surfaces')
-		self.appearance_combo.currentIndexChanged.connect(
-			lambda i: self._guard(ex.set_appearance, self.appearance_combo.itemData(i)))
-		self.appearance_color.changed.connect(lambda rgb: self._guard(ex.set_appearance, 'single', rgb))
+		self.appearance_color.setToolTip('Pick a colour for the selected surfaces (all if none is selected)')
+		self.appearance_combo.activated.connect(
+			lambda i: self._guard(ex.set_appearance, self.appearance_combo.itemData(i), None, ex.selection or None))
+		self.appearance_color.changed.connect(
+			lambda rgb: self._guard(ex.set_appearance, 'single', rgb, ex.selection or None))
 		bl.addWidget(_row('Colours', self.appearance_combo, self.appearance_color))
 		self.trans_slider = QtWidgets.QSlider(QtCore.Qt.Horizontal)
 		self.trans_slider.setRange(0, 100)
-		self.trans_slider.setToolTip('Transparency of the selected surfaces (of all the surfaces if none is selected)')
+		self.trans_slider.setToolTip('Transparency of the selected surfaces (of all if none is selected)')
 		self.trans_label = QtWidgets.QLabel()
 		self.trans_label.setMinimumWidth(self.trans_label.fontMetrics().horizontalAdvance('100 %') + 4)
 		self.trans_slider.valueChanged.connect(lambda i: self._guard(ex.set_transparency,
 			ex.selection or ex.registry, i/100.))
-		self.trans_what = QtWidgets.QLabel()
+		self.trans_what = QtWidgets.QLabel() # which surfaces the section changes
+		self.trans_what.setWordWrap(True)
+		bl.insertWidget(0, self.trans_what)
 		bl.addWidget(_row('Transparency', self.trans_slider, self.trans_label, stretch_last=True))
-		bl.addWidget(self.trans_what)
 		lay.addWidget(box)
 		self.geom_box = box
 
@@ -763,10 +766,12 @@ class ExplorerPanel(QtWidgets.QWidget):
 				t = ex.transparency_of(on[-1])
 				self.trans_slider.setValue(int(round(100*t)))
 				self.trans_label.setText('%i %%' % round(100*t))
-			self.trans_what.setText('Transparency of the %i selected surface%s' % (len(ex.selection),
-				's' if len(ex.selection) != 1 else '') if ex.selection else 'Transparency of all the surfaces (none selected)')
-			self.appearance_combo.setCurrentIndex(self.appearance_combo.findData(ex.appearance))
-			self.appearance_color.set_color(ex.appearance_rgb) # (a colour picked: 'One colour')
+			n = len(ex.selection)
+			self.trans_what.setText('For the %i selected surface%s:' % (n, 's' if n != 1 else '') if n
+				else 'For all the surfaces (none selected):')
+			mode, rgb = ex.appearance_of(ex.selection[-1]) if n else (ex.appearance, ex.appearance_rgb)
+			self.appearance_combo.setCurrentIndex(self.appearance_combo.findData(mode))
+			self.appearance_color.set_color(rgb) # (a colour picked: 'One colour')
 
 			self.bg_button.set_color(ex.background)
 			self.font_spin.setValue(int(round(ex.font_size)))
@@ -1523,7 +1528,8 @@ class SpectrumPanel(QtWidgets.QWidget):
 class Hemisphere3D(QtWidgets.QWidget):
 	"""
 	The directions plot in 3D, drawn by Coin3D in an examiner viewer of its own (drag:
-	rotate, wheel: zoom, middle drag: pan), with a colour bar below. A click without drag on
+	rotate, wheel: zoom, both about the origin, which stays in place: no panning), with a
+	colour bar below. A click without drag on
 	the surface calls on_pick((i, j), key) with the bin and the modifier ('shift', 'control'
 	or None).
 	"""
@@ -1543,6 +1549,7 @@ class Hemisphere3D(QtWidgets.QWidget):
 		hl.setContentsMargins(0, 0, 0, 0)
 		self.viewer = v = SoGuiExaminerViewer(holder)
 		v.setDecoration(False)
+		v.setAnimationEnabled(False) # no spinning on after a drag
 		v.setBackgroundColor(coin.SbColor(.97, .97, .98))
 		v.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
 		self.gl = wrap_widget(v.getWidget())
@@ -1564,6 +1571,11 @@ class Hemisphere3D(QtWidgets.QWidget):
 		self.content = coin.SoSeparator()
 		self.root.addChild(self.content)
 		v.setSceneGraph(self.root)
+		# The origin stays where it is: the camera turns and zooms about it, and any other move
+		# (pan with a modifier, seek) is undone at once.
+		self._centring = coin.SoNodeSensor(self._recentre, None)
+		self._centring.setPriority(0) # immediate
+		self._centring.attach(self.camera)
 		self.bins = None
 		self._shape = None
 		self._down = None
@@ -1596,10 +1608,7 @@ class Hemisphere3D(QtWidgets.QWidget):
 		shape = (len(te), len(pe), round(hi, 12))
 		if shape != self._shape: # a new grid or scale: frame it, seen from above at an angle
 			self._shape = shape
-			r = max(hi, 1e-300)
-			self.camera.position = (2.2*r, -2.6*r, 2.4*r)
-			self.camera.pointAt(coin_vec((0., 0., .3*r)), coin_vec((0., 0., 1.)))
-			self.viewer.viewAll()
+			self.frame(max(hi, 1e-300))
 		self.bar_figure.clear()
 		ax = self.bar_figure.add_axes([.06, .42, .88, .26])
 		from matplotlib import cm
@@ -1608,12 +1617,49 @@ class Hemisphere3D(QtWidgets.QWidget):
 		ax.set_title(label, fontsize=8, pad=2)
 		self.bar_canvas.draw_idle()
 
+	VIEW_FROM = (2.2, -2.6, 2.4) # direction of the camera from the origin, at first
+
+	def frame(self, r):
+		"""The camera at a distance fitting a hemisphere of radius r, looking at the origin (its pivot)."""
+		d = N.asarray(self.VIEW_FROM)/N.linalg.norm(self.VIEW_FROM)
+		dist = 3.4*r
+		self._radius = r
+		cam = self.camera
+		self._centring.detach() # (it would move the camera between the steps)
+		cam.position = coin_vec(d*dist)
+		cam.pointAt(coin_vec((0., 0., 0.)), coin_vec((0., 0., 1.)))
+		cam.focalDistance = dist
+		self._centring.attach(cam)
+		self.viewer.saveHomePosition()
+
+	def origin_offset(self):
+		"""Where the camera turns about (its focal point), relative to the hemisphere's radius: 0 when fixed."""
+		cam = self.camera
+		p = N.array(cam.position.getValue())
+		d = N.array(cam.orientation.getValue().multVec(coin_vec((0., 0., -1.))))
+		return N.linalg.norm(p + d*cam.focalDistance.getValue())
+
+	def _recentre(self, data=None, sensor=None):
+		"""Keep the focal point (the pivot of rotation and zoom) on the origin."""
+		cam = self.camera
+		f = cam.focalDistance.getValue()
+		d = N.array(cam.orientation.getValue().multVec(coin_vec((0., 0., -1.))))
+		p = N.array(cam.position.getValue())
+		if N.linalg.norm(p + d*f) > 1e-6*max(f, 1e-300):
+			cam.position = coin_vec(-d*f)
+
 	def pick(self, x, y):
 		"""The bin at a pixel of the view (Qt coordinates, from its top left), or None."""
 		from pivy import coin
 		from tracer.CoIn_rendering import hemisphere3d as h3
 		vp = self.viewer.getViewportRegion()
 		size = tuple(vp.getViewportSizePixels())
+		# Clipping planes around the plot: the viewer's auto-clipping sets them only for drawing,
+		# and a pick ray ends at the far plane.
+		cam = self.camera
+		dist, R = N.linalg.norm(cam.position.getValue().getValue()), 2.*getattr(self, '_radius', 1.)
+		cam.nearDistance = max(dist - R, 1e-3*dist)
+		cam.farDistance = dist + R
 		ratio = size[0]/max(self.glarea.width(), 1)
 		pa = coin.SoRayPickAction(vp)
 		pa.setPoint(coin.SbVec2s(int(x*ratio), int(size[1] - 1 - y*ratio)))
@@ -1624,6 +1670,8 @@ class Hemisphere3D(QtWidgets.QWidget):
 		"""A left click without drag picks a bin; everything goes on to the viewer (rotation...)."""
 		E = QtCore.QEvent
 		t = ev.type()
+		if t in (E.MouseButtonPress, E.MouseButtonRelease, E.MouseButtonDblClick) and ev.button() == QtCore.Qt.MiddleButton:
+			return True # no panning: the origin stays put
 		if t == E.MouseButtonPress and ev.button() == QtCore.Qt.LeftButton:
 			self._down = ev.pos()
 		elif t == E.MouseButtonRelease and ev.button() == QtCore.Qt.LeftButton and self._down is not None:
@@ -1775,7 +1823,7 @@ class DirectionPanel(QtWidgets.QWidget):
 		self.plot_mode.addItem('3D (radius: value)', '3d')
 		self.plot_mode.setToolTip('Map: equal-area projection of the hemisphere (drag a bin or a box of bins to '
 			'select them). 3D (Coin3D): each direction at a distance from the centre equal to its value, coloured '
-			'by it; drag to rotate, wheel to zoom, click a bin to select it (Shift: add or remove, Ctrl: spectrum '
+			'by it; drag to rotate, wheel to zoom (about the origin, which stays in place), click a bin to select it (Shift: add or remove, Ctrl: spectrum '
 			'curve)')
 		self.plot_mode.currentIndexChanged.connect(lambda i: self.refresh(force=True))
 		row.addWidget(self.plot_mode, 1)
