@@ -5,6 +5,131 @@
 
 import numpy as N
 
+class Nodes(object):
+	"""
+	Distribution of the mesh nodes along one direction of a geometry's mesh and fluxmap: n
+	bins, spaced by law:
+	- 'uniform': equal bins;
+	- 'cosine': finer towards both ends ((1 - cos(pi u))/2);
+	- 'start' / 'end': finer towards the start / end of the direction, the bins growing
+	  geometrically, the largest ratio times the smallest;
+	- 'custom': fractions, the n + 1 node positions from 0 to 1 (increasing).
+	Wherever a resolution takes a number of bins along a direction, a Nodes can be given
+	instead (int(nodes) is its number of bins).
+	"""
+	LAWS = ('uniform', 'cosine', 'start', 'end', 'custom')
+
+	def __init__(self, n=None, law='uniform', ratio=4., fractions=None):
+		if law not in self.LAWS:
+			raise ValueError('node law: one of %s, not %r' % (', '.join(self.LAWS), law))
+		if law == 'custom':
+			if fractions is None:
+				raise ValueError('custom nodes need their fractions')
+			f = N.asarray(fractions, dtype=float).ravel()
+			if len(f) < 2 or abs(f[0]) > 1e-12 or abs(f[-1] - 1.) > 1e-12 or (N.diff(f) <= 0.).any():
+				raise ValueError('custom node fractions increase from 0 to 1')
+			self.fractions_ = f
+			n = len(f) - 1
+		else:
+			self.fractions_ = None
+		if law in ('start', 'end') and not ratio > 0.:
+			raise ValueError('the ratio of the largest to the smallest bin is positive')
+		self.n = None if n is None else int(n)
+		self.law, self.ratio = law, float(ratio)
+
+	def __int__(self):
+		return 40 if self.n is None else self.n
+	__index__ = __int__
+
+	def with_count(self, n):
+		"""The same law with n bins (custom nodes: their fractions resampled)."""
+		if self.law == 'custom':
+			f = N.interp(N.linspace(0., 1., int(n) + 1), N.linspace(0., 1., len(self.fractions_)), self.fractions_)
+			return Nodes(law='custom', fractions=f)
+		return Nodes(n, self.law, self.ratio)
+
+	def fractions(self):
+		"""The n + 1 node positions from 0 to 1."""
+		n = int(self)
+		u = N.linspace(0., 1., n + 1)
+		if self.law == 'uniform':
+			return u
+		if self.law == 'cosine':
+			return (1. - N.cos(N.pi*u))/2.
+		if self.law in ('start', 'end'):
+			if n < 2 or self.ratio == 1.:
+				return u
+			sizes = self.ratio**(N.arange(n)/(n - 1.))
+			f = N.r_[0., N.cumsum(sizes)]/sizes.sum()
+			return f if self.law == 'start' else (1. - f)[::-1]
+		return self.fractions_.copy()
+
+	def edges(self, lo, hi):
+		"""The node positions from lo to hi."""
+		if self.law == 'uniform':
+			return N.linspace(lo, hi, int(self) + 1) # as before Nodes, to the last bit
+		return lo + (hi - lo)*self.fractions()
+
+	def text(self):
+		if self.law == 'start':
+			return 'finer at start x%g' % self.ratio
+		if self.law == 'end':
+			return 'finer at end x%g' % self.ratio
+		return self.law
+
+	def __eq__(self, other):
+		if not isinstance(other, Nodes):
+			return False
+		return (self.n, self.law, self.ratio if self.law in ('start', 'end') else None) == \
+			(other.n, other.law, other.ratio if other.law in ('start', 'end') else None) and \
+			(self.law != 'custom' or N.array_equal(self.fractions_, other.fractions_))
+
+	def __ne__(self, other):
+		return not self == other
+
+	def __hash__(self):
+		return hash((self.n, self.law, self.ratio if self.law in ('start', 'end') else None,
+			None if self.fractions_ is None else tuple(self.fractions_)))
+
+	def __repr__(self):
+		if self.law == 'custom':
+			return 'Nodes(law=%r, fractions=%r)' % (self.law, self.fractions_.tolist())
+		if self.law in ('start', 'end'):
+			return 'Nodes(%r, %r, ratio=%g)' % (self.n, self.law, self.ratio)
+		return 'Nodes(%r, %r)' % (self.n, self.law)
+
+def resolution_nodes(resolution, default=40, factors=(1, 1), minimum=1, laws=('uniform', 'uniform')):
+	"""
+	Nodes along the two directions of a mesh: the counts of resolution_pair(), spaced by the
+	Nodes given in resolution (a Nodes, or a pair holding numbers or Nodes), else by laws.
+	"""
+	n = resolution_pair(resolution, default, factors, minimum)
+	if resolution is None or isinstance(resolution, Nodes) or N.ndim(resolution) == 0:
+		specs = (resolution, resolution)
+	else:
+		specs = tuple(resolution)
+	out = []
+	for spec, k, law in zip(specs, n, laws):
+		out.append(spec.with_count(k) if isinstance(spec, Nodes) else Nodes(k, law))
+	return tuple(out)
+
+def resolution_pair(resolution, default=40, factors=(1, 1), minimum=1):
+	"""
+	Bin counts (n1, n2) along the two directions of a mesh. A number r gives
+	(r*factors[0], r*factors[1]); a pair is taken as it is; None means the default number.
+	Each count is at least minimum.
+	"""
+	if resolution is None:
+		resolution = default
+	if isinstance(resolution, Nodes) or N.ndim(resolution) == 0:
+		r = int(resolution)
+		n = (r*factors[0], r*factors[1])
+	else:
+		n = tuple(int(v) for v in resolution)
+		if len(n) != 2:
+			raise ValueError('a resolution is a number or a pair of numbers, not %r' % (resolution,))
+	return max(n[0], minimum), max(n[1], minimum)
+
 class GeometryManager(object):
 	"""
 	Base class of all geometry managers. It owns the coordinate handling of the
@@ -141,8 +266,33 @@ class GeometryManager(object):
 		"""
 		if not hasattr(self, 'mesh'):
 			return []
-		if resolution is not None:
-			resolution = int(resolution)
-		return self.mesh(resolution)
+		return self.mesh(self.normal_resolution(resolution))
+
+	# Names of the two mesh directions when the resolution can be a pair (n1, n2) of bin
+	# counts along them, e.g. ('height', 'angle'); None when it is one number only.
+	resolution_axes = None
+
+	def normal_resolution(self, resolution):
+		"""
+		The resolution as this geometry takes it: None, an int, or for geometries with
+		resolution_axes a pair of ints. A pair given to a geometry without them becomes its
+		larger value.
+		"""
+		if resolution is None:
+			return None
+		if isinstance(resolution, Nodes) or N.ndim(resolution) == 0:
+			return resolution if isinstance(resolution, Nodes) and self.resolution_axes else int(resolution)
+		pair = tuple(v if isinstance(v, Nodes) else int(v) for v in resolution)
+		if len(pair) != 2:
+			raise ValueError('a resolution is a number or a pair of numbers, not %r' % (resolution,))
+		return pair if self.resolution_axes else max(int(v) for v in pair)
+
+	# resolution_nodes() arguments of the geometry's two directions (see axis_nodes()).
+	node_defaults = {}
+
+	def axis_nodes(self, resolution):
+		"""The Nodes along the geometry's two resolution directions for resolution."""
+		return resolution_nodes(resolution, **self.node_defaults)
+
 
 
