@@ -1,14 +1,14 @@
 """
-Figures of the polychromatic ray tracing tests (tests/test_polychromatic.py), for the test guide:
+Figures of the hyperspectral ray tracing tests (tests/test_hyperspectral.py), for the test guide:
 the periodic absorbing layer of TestTrace.test_periodic_absorbing_layer.
 
-	python -m tests.polychromatic_figures [output_directory]
+	python -m tests.hyperspectral_figures [output_directory]
 
-Writes (default directory: tests/data/polychromatic):
-- polychromatic_layer.png: the medium's spectral attenuation, and for three ray angles, per
-  wavelength, the power absorbed by the bottom and lost in the medium, traced with polychromatic
+Writes (default directory: tests/data/hyperspectral):
+- hyperspectral_layer.png: the medium's spectral attenuation, and for three ray angles, per
+  wavelength, the power absorbed by the bottom and lost in the medium, traced with hyperspectral
   rays against Beer-Lambert on the slanted path.
-- polychromatic_layer_3d.png: 3D view of one cell of the layer and of the traced rays, drawn by
+- hyperspectral_layer_3d.png: 3D view of one cell of the layer and of the traced rays, drawn by
   Tracer's Coin3D renderer (tracer.CoIn_rendering.rendering). Needs pivy with a GUI binding
   (e.g. SoQt) and a display; skipped with a message otherwise. If pivy is not importable from
   the environment, the system packages directory (PIVY_PATH, default
@@ -26,7 +26,7 @@ import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 from matplotlib.patches import Patch
 
-from tests.test_polychromatic import PeriodicAbsorbingLayer, LAYER_ORIENTATIONS
+from tests.test_hyperspectral import PeriodicAbsorbingLayer, LAYER_ORIENTATIONS
 
 # Categorical slots 1-3 of the default validated palette (pass all-pairs CVD checks), text inks, grid.
 C1, C2, C3 = '#257de0', '#f47230', '#00b894'
@@ -41,7 +41,7 @@ def spectra_plot(out, n_rays=20):
 	"""
 	The periodic absorbing layer at the three ray angles of LAYER_ORIENTATIONS: the medium's
 	spectral attenuation, then per wavelength the power absorbed by the bottom and lost in the
-	medium, traced with polychromatic rays against Beer-Lambert on the slanted path.
+	medium, traced with hyperspectral rays against Beer-Lambert on the slanted path.
 	"""
 	colors = (C1, C2, C3)
 	fig, (a0, a1, a2) = plt.subplots(1, 3, figsize=(13, 4.2), gridspec_kw={'width_ratios': [.8, 1, 1]})
@@ -73,16 +73,16 @@ def spectra_plot(out, n_rays=20):
 	a2.set_title('Lost in the medium: S (1 − e^(−αs))', loc='left', color=TEXT)
 	handles, labels = a1.get_legend_handles_labels()
 	handles += [Line2D([], [], color=TEXT2, label='exact'),
-		Line2D([], [], ls='', marker='o', color=TEXT2, mfc='white', mew=1.5, label='Tracer, PolychromaticAbsorber (bottom)'),
-		Line2D([], [], ls='', marker='s', color=TEXT2, mfc='white', mew=1.5, label='Tracer, PolychromaticAttenuators (walls + bottom)'),
+		Line2D([], [], ls='', marker='o', color=TEXT2, mfc='white', mew=1.5, label='Tracer, HyperspectralAbsorber (bottom)'),
+		Line2D([], [], ls='', marker='s', color=TEXT2, mfc='white', mew=1.5, label='Tracer, HyperspectralAttenuators (walls + bottom)'),
 		Line2D([], [], color=TEXT2, lw=1.2, ls='--', label='incident spectrum (5800 K Planck shape)')]
 	fig.legend(handles=handles, loc='lower center', bbox_to_anchor=(.5, .045), ncol=4, fontsize=7.5)
 	fig.text(.01, .01, 'Layer d = %.0f mm, period %.0f mm, %d rays per angle, %d-wavelength grid. Largest difference between Tracer and exact: %.0e of the peak.'
 		% (layer.d*1e3, layer.period*1e3, n_rays, len(layer.grid), worst), fontsize=7.5, color=TEXT2)
 	fig.tight_layout(rect=(0, .17, 1, 1))
-	fig.savefig(os.path.join(out, 'polychromatic_layer.png'))
+	fig.savefig(os.path.join(out, 'hyperspectral_layer.png'))
 	plt.close(fig)
-	print('polychromatic_layer.png: largest difference %.1e of the peak' % worst)
+	print('hyperspectral_layer.png: largest difference %.1e of the peak' % worst)
 
 def view(center, distance, azim, elev):
 	"""Camera position looking at center from the given azimuth and elevation (degrees)."""
@@ -102,7 +102,7 @@ def render_3d(out, n_rays=9):
 	try:
 		from tracer.CoIn_rendering.rendering import Renderer
 	except ImportError as e:
-		print('polychromatic_layer_3d.png skipped: pivy not available (%s)' % e)
+		print('hyperspectral_layer_3d.png skipped: pivy not available (%s)' % e)
 		return
 	color = N.r_[0xf4, 0x72, 0x30]/255.
 	layer = PeriodicAbsorbingLayer()
@@ -118,7 +118,7 @@ def render_3d(out, n_rays=9):
 	ax.imshow(image)
 	ax.set_axis_off()
 	ax.grid(False)
-	ax.set_title('Periodic absorbing layer, polychromatic rays: d = 10 mm, index 1 + 1.5×10⁻⁶ i, period 10 mm\n'
+	ax.set_title('Periodic absorbing layer, hyperspectral rays: d = 10 mm, index 1 + 1.5×10⁻⁶ i, period 10 mm\n'
 		'%d rays at %.1f° from the normal, each crossing a periodic wall 3 times before the black bottom (z = −10 mm).\n'
 		'One 10 × 10 mm cell drawn; the rays start along y at the top centre, spread for clarity.' % (n_rays, N.degrees(layer.theta)),
 		loc='left', fontsize=9, color=TEXT)
@@ -127,12 +127,12 @@ def render_3d(out, n_rays=9):
 	fig.legend(handles=legend, loc='lower center', ncol=2, frameon=False, fontsize=8)
 	fig.text(.99, .985, "Rendered with Tracer's Coin3D Renderer; z axis up", ha='right', va='top', fontsize=7, color=TEXT2)
 	fig.subplots_adjust(left=.01, right=.99, top=.9, bottom=.06)
-	fig.savefig(os.path.join(out, 'polychromatic_layer_3d.png'))
+	fig.savefig(os.path.join(out, 'hyperspectral_layer_3d.png'))
 	plt.close(fig)
-	print('polychromatic_layer_3d.png written')
+	print('hyperspectral_layer_3d.png written')
 
 if __name__ == '__main__':
-	out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'polychromatic')
+	out = sys.argv[1] if len(sys.argv) > 1 else os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data', 'hyperspectral')
 	os.makedirs(out, exist_ok=True)
 	logging.disable(logging.CRITICAL)
 	spectra_plot(out)

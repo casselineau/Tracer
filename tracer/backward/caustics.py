@@ -216,7 +216,7 @@ class CausticTracer(object):
 				n = bundle.get_num_rays()
 				medium = e.ref_index if e.ref_index is not None else self.camera.ref_index
 				if medium is not None:
-					grid = bundle.spectral_grid if spectral.is_polychromatic(bundle) else None
+					grid = bundle.spectral_grid if spectral.is_hyperspectral(bundle) else None
 					bundle.set_ref_index(N.full(n, dispersion.start_tag(medium, grid)))
 				s_c = e.scat_coeff if e.scat_coeff is not None else getattr(self.camera, 'scat_coeff', None)
 				if s_c is not None or self.scattering:

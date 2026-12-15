@@ -17,11 +17,11 @@ the source at azimuth 0):
 - value(theta_i, o, wavelength=None): the BRDF traced (1/sr), 0 below the surface (BSDFTable: the
   transmission below). wavelength broadcasts with the angles (a column of grid wavelengths gives
   (n_wl, n)); ignored by grey BRDFs.
-- pdf(theta_i, o, wavelength=None, polychromatic=False): the density per solid angle with which
+- pdf(theta_i, o, wavelength=None, hyperspectral=False): the density per solid angle with which
   sample() draws o, so that its weight is value*|cos(theta_o)|/pdf. wavelength - each ray's for rays
-  with one wavelength each, the grid for polychromatic ones (polychromatic=True).
+  with one wavelength each, the grid for hyperspectral ones (hyperspectral=True).
 
-Wavelengths: rays with one wavelength each are weighted at their wavelength. Polychromatic rays (see
+Wavelengths: rays with one wavelength each are weighted at their wavelength. Hyperspectral rays (see
 tracer.spectral) get a single direction for their whole spectrum, sampled from a wavelength
 independent density, and a weight per node of their wavelength grid, (n_wl, n).
 """
@@ -164,13 +164,13 @@ class CookTorranceBRDF(object):
 		f = self.evaluate(theta_i, theta_r, N.arctan2(o[1], o[0]), wavelength if self.spectral else None)
 		return N.where(o[2] > 0., f, 0.)
 
-	def pdf(self, theta_i, o, wavelength=None, polychromatic=False):
+	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""
 		Density per solid angle of the sampled local direction o (3 by n): visible normals of the
 		specular lobe mixed with the cosine Lambertian lobe (the lobe choice uses the ray's wavelength,
-		or the middle node of the grid of polychromatic rays, for a spectral BRDF).
+		or the middle node of the grid of hyperspectral rays, for a spectral BRDF).
 		"""
-		if self.spectral and polychromatic:
+		if self.spectral and hyperspectral:
 			wavelength = wavelength[len(wavelength)//2]
 		theta_i = N.asarray(theta_i, dtype=float)
 		alpha = self.alphas(theta_i)
@@ -191,11 +191,11 @@ class CookTorranceBRDF(object):
 		alpha = self.alphas(theta_i)
 		nr = hit.n
 		w_i = N.array([N.sin(theta_i), N.zeros(nr), cos_i])
-		poly = hit.polychromatic and self.spectral
+		poly = hit.hyperspectral and self.spectral
 		lambdas = None if not self.spectral else (hit.grid[:,None] if poly else hit.wavelengths())
 
 		# Lobe selection: probability of the Lambertian lobe ~ R_lam/(R_lam + F(theta_i)), F at the middle of
-		# the grid for polychromatic rays (any positive probability is unbiased, this one balances the weights).
+		# the grid for hyperspectral rays (any positive probability is unbiased, this one balances the weights).
 		if self.R_lam > 0.:
 			F_est = self.fresnel(cos_i, hit.grid[len(hit.grid)//2] if poly else lambdas)
 			p_d = self.R_lam/(self.R_lam + F_est)
@@ -299,7 +299,7 @@ class BRDFTable(object):
 		by safeguarded Newton iterations: the weight is exactly the DHR of the (interpolated) table
 		for grey rays, useful to check a table or the sampler to rounding (see
 		tests/theta_sampling_benchmark.py).
-	proxy - polychromatic rays only: the wavelength-independent BRDF the directions are sampled from;
+	proxy - hyperspectral rays only: the wavelength-independent BRDF the directions are sampled from;
 		the weight at each wavelength is f(lambda)/f_proxy times the DHR of the proxy. 'mean' (the only
 		option): spectral mean of the table (trapezoidal over the table's wavelengths). Other proxies
 		(the ray's own spectrum, source spectra, source-mean mixtures, bounce exponents) were studied
@@ -311,7 +311,7 @@ class BRDFTable(object):
 		or a vectorised function f(theta_i, theta_r, phi[, wavelength]) returning the BRDF in 1/sr
 		(arguments as for this class: radians, phi from the direction towards the source, wavelength
 		in m). It gets wavelengths if it is spectral: an object whose attribute spectral is true, or a
-		function with a parameter named wavelength (grid wavelengths for polychromatic rays, the ray's
+		function with a parameter named wavelength (grid wavelengths for hyperspectral rays, the ray's
 		own otherwise). Unbiased wherever the table is positive where f_exact is; the table's
 		resolution then sets only the spread of the weights ('newton' brings nothing here).
 	"""
@@ -484,7 +484,7 @@ class BRDFTable(object):
 		nr = hit.n
 		exact = self.interpolation == 'exact'
 		spectral_table = self.wavelengths is not None
-		poly = hit.polychromatic and spectral_table
+		poly = hit.hyperspectral and spectral_table
 		ki, ci = self._axis_mixture(theta_i, self.thetas_i, exact)
 		if poly:
 			tab = self.proxy_tables
@@ -500,7 +500,7 @@ class BRDFTable(object):
 		coef = (ci[:,:,None]*cl[:,None,:]).reshape(nr, -1)
 		return tab, idx, coef, ki, ci, poly
 
-	def _node_coefficients(self, theta_i, wavelength=None, polychromatic=False):
+	def _node_coefficients(self, theta_i, wavelength=None, hyperspectral=False):
 		"""
 		Deterministic node mixture of the sampled tables (tab, idx, coef), each (n, K): the blend of
 		interpolation='exact', the probabilities of the node picked with 'nodes'.
@@ -508,7 +508,7 @@ class BRDFTable(object):
 		theta_i = N.atleast_1d(N.asarray(theta_i, dtype=float))
 		nr = len(theta_i)
 		ki, ci = self._axis_mixture(theta_i, self.thetas_i, True)
-		if polychromatic and self.wavelengths is not None:
+		if hyperspectral and self.wavelengths is not None:
 			tab = self.proxy_tables
 			kl, cl = N.zeros((nr, 1), dtype=int), N.ones((nr, 1))
 		elif self.wavelengths is not None:
@@ -524,19 +524,19 @@ class BRDFTable(object):
 		coef = (ci[:,:,None]*cl[:,None,:]).reshape(nr, -1)
 		return tab, idx, coef
 
-	def sampled_total(self, theta_i, wavelength=None, polychromatic=False):
+	def sampled_total(self, theta_i, wavelength=None, hyperspectral=False):
 		"""Expected sampled_DHR (deterministic node mixture), (n,)."""
-		tab, idx, coef = self._node_coefficients(theta_i, wavelength, polychromatic)
+		tab, idx, coef = self._node_coefficients(theta_i, wavelength, hyperspectral)
 		return N.sum(coef*tab['C'][idx, len(self.thetas_r) - 1], axis=1)
 
-	def pdf(self, theta_i, o, wavelength=None, polychromatic=False):
+	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""
 		Density per solid angle of the sampled local direction o (3 by n), for the sampling options of
 		the table: exact with interpolation='exact' (blend of the node tables) and with 'nodes' (mixture
 		of the nodes' densities). wavelength - the rays' (one each) for a spectral table;
-		polychromatic - rays sampled from the proxy table.
+		hyperspectral - rays sampled from the proxy table.
 		"""
-		tab, idx, coef = self._node_coefficients(theta_i, wavelength, polychromatic)
+		tab, idx, coef = self._node_coefficients(theta_i, wavelength, hyperspectral)
 		cos_o = N.clip(o[2], -1., 1.)
 		above = cos_o > 0.
 		theta = N.arccos(N.clip(cos_o, 0., 1.))
@@ -592,7 +592,7 @@ class BRDFTable(object):
 	def sampled_DHR(self, hit, theta_i):
 		"""
 		DHR of the table the rays are sampled from (the interpolated table for grey rays and rays with
-		one wavelength each, the proxy for polychromatic rays), (n,).
+		one wavelength each, the proxy for hyperspectral rays), (n,).
 		"""
 		tab, idx, coef = self._mixture(hit, theta_i)[:3]
 		return N.sum(coef*tab['C'][idx, len(self.thetas_r) - 1], axis=1)
@@ -903,18 +903,18 @@ class BSDFTable(object):
 		return N.where(o[2] > 0., self.reflection.value(theta_i, o, wavelength),
 			self.transmission.value(theta_i, self._far(o), wavelength))
 
-	def pdf(self, theta_i, o, wavelength=None, polychromatic=False):
+	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""
 		Density of the sampled direction: the choice between the tables (expected over the node
 		picked with interpolation='nodes') times the density of the table.
 		"""
-		mono = None if polychromatic else wavelength
-		R = self.reflection.sampled_total(theta_i, mono, polychromatic)
-		T = self.transmission.sampled_total(theta_i, mono, polychromatic)
+		mono = None if hyperspectral else wavelength
+		R = self.reflection.sampled_total(theta_i, mono, hyperspectral)
+		T = self.transmission.sampled_total(theta_i, mono, hyperspectral)
 		total = R + T
 		p_t = N.where(total > 0., T/N.where(total > 0., total, 1.), 0.)
-		return N.where(o[2] > 0., (1. - p_t)*self.reflection.pdf(theta_i, o, mono, polychromatic),
-			p_t*self.transmission.pdf(theta_i, self._far(o), mono, polychromatic))
+		return N.where(o[2] > 0., (1. - p_t)*self.reflection.pdf(theta_i, o, mono, hyperspectral),
+			p_t*self.transmission.pdf(theta_i, self._far(o), mono, hyperspectral))
 
 	def DHT(self, theta_i, wavelength=None):
 		return self.transmission.DHR(theta_i, wavelength)
@@ -927,7 +927,7 @@ class BSDFTable(object):
 		total = R + T
 		p_t = N.where(total > 0., T/N.where(total > 0., total, 1.), 0.)
 		trans = N.random.uniform(size=hit.n) < p_t
-		poly = hit.polychromatic and self.wavelengths is not None
+		poly = hit.hyperspectral and self.wavelengths is not None
 		directions = N.zeros((3, hit.n))
 		weight = N.zeros((len(hit.grid), hit.n)) if poly else N.zeros(hit.n)
 		for table, sel, p in ((self.reflection, ~trans, 1. - p_t), (self.transmission, trans, p_t)):
@@ -1124,7 +1124,7 @@ class MERLSampler(object):
 		weight = N.where(ok & (p_o > 0.), f*N.clip(o[2], 0., None)/N.where(p_o > 0., p_o, 1.), 0.)
 		return rf.to_global(t, b, n, o), weight
 
-	def pdf(self, theta_i, o, wavelength=None, polychromatic=False):
+	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""Density per solid angle of the sampled local direction o (3 by n) (mixture of the two nodes)."""
 		theta_i = N.atleast_1d(N.asarray(theta_i, dtype=float))
 		k, s = self._node_mixture(theta_i)

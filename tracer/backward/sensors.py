@@ -15,7 +15,7 @@ from tracer.ray_bundle import RayBundle
 from tracer.flat_surface import RectPlateGM, RoundPlateGM
 from tracer.cylinder import FiniteCylinder
 from tracer.backward._vectors import cosine_hemisphere
-from tracer.sources import make_polychromatic
+from tracer.sources import make_hyperspectral
 from tracer import dispersion
 from tracer.backward.tally import Tally
 from tracer.backward.wrappers import bare_optics
@@ -99,7 +99,7 @@ def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None,
 		bundle._create_property('bsdf_pdf', bsdf_pdf)
 	if spectral_grid is not None:
 		# Flat throughput spectra: the spectral density of the weight over the sensor band.
-		make_polychromatic(bundle, spectral_grid, N.ones(len(spectral_grid)), spectra_dtype)
+		make_hyperspectral(bundle, spectral_grid, N.ones(len(spectral_grid)), spectra_dtype)
 	return bundle
 
 class SurfaceSensor(object):
@@ -125,7 +125,7 @@ class SurfaceSensor(object):
 	scat_coeff - scattering coefficient of the medium the rays start in, for scenes with scattering
 		media (optics_callables.Scattering): backward_trace gives the rays 0 (a clear medium) if
 		it is not set.
-	spectral_grid - wavelength grid: polychromatic rays, and spectral results on this grid
+	spectral_grid - wavelength grid: hyperspectral rays, and spectral results on this grid
 		(see Batch.spectral). Emitters with a spectrum are then weighted by it.
 	wavelength - instead of spectral_grid, a single wavelength (m): monochromatic rays (property
 		wavelengths, used by wavelength-dependent optics, including dispersive refraction), and

@@ -1002,7 +1002,7 @@ class TestCaustics(unittest.TestCase):
 class TestDispersion(unittest.TestCase):
 	"""
 	Dispersive glass sphere (indices from material callables, see tracer.dispersion) on a lit floor:
-	one polychromatic camera against monochromatic cameras at each node of its grid.
+	one hyperspectral camera against monochromatic cameras at each node of its grid.
 	"""
 	GRID = N.linspace(400e-9, 700e-9, 4)
 
@@ -1085,11 +1085,11 @@ class TestDispersion(unittest.TestCase):
 		opt = oc.RoughRefractive(self.Air(), self.Glass(), alpha=.3)
 		a = bsdf.adapter_for(opt)
 		self.assertIsInstance(a, bsdf.DispersiveRoughAdapter)
-		from tracer.sources import make_polychromatic
+		from tracer.sources import make_hyperspectral
 		n = 200000
 		d = N.tile(N.c_[[N.sin(.5), 0., -N.cos(.5)]], (1, n))
 		b = RayBundle(N.tile(N.c_[[0., 0., 1.]], (1, n)), d, energy=N.ones(n), ref_index=N.ones(n, dtype=complex))
-		make_polychromatic(b, self.GRID, N.r_[1., 2., 1.5, .5])
+		make_hyperspectral(b, self.GRID, N.r_[1., 2., 1.5, .5])
 		from tracer.flat_surface import FlatGeometryManager
 		gm = FlatGeometryManager()
 		gm.find_intersections(N.eye(4), b)
@@ -1182,7 +1182,7 @@ class TestMonochromatic(unittest.TestCase):
 
 	def test_spectral_brdf(self):
 		"""
-		Spectral Cook-Torrance floor with NEE: polychromatic and monochromatic sensors agree with a
+		Spectral Cook-Torrance floor with NEE: hyperspectral and monochromatic sensors agree with a
 		grey Cook-Torrance floor with the refractive index of the wavelength.
 		"""
 		class Material(object):
@@ -1294,7 +1294,7 @@ class TestMedia(unittest.TestCase):
 		agree(self, f, cf, b, cb)
 
 	def test_dispersive_scattering_slab(self):
-		"""Scattering slab of dispersive glass: polychromatic sensor vs monochromatic ones per node."""
+		"""Scattering slab of dispersive glass: hyperspectral sensor vs monochromatic ones per node."""
 		engine, lamp, receiver = self.slab(lambda: oc.RefractiveScattering(self.Air(), self.Glass(), 0., 5., 0., .5))
 		em = SurfaceEmitter(lamp, exitance=1000., side='back', spectrum=(self.GRID, N.ones(len(self.GRID))))
 		N.random.seed(12)
@@ -1333,7 +1333,7 @@ class TestMedia(unittest.TestCase):
 	def test_emitter_in_dispersive_glass(self):
 		"""
 		Lamp inside dispersive glass under a rough interface (RoughRefractive keeps the whole spectrum,
-		so the rays reaching the lamp are not collapsed): polychromatic vs monochromatic sensors per
+		so the rays reaching the lamp are not collapsed): hyperspectral vs monochromatic sensors per
 		node, which needs the rays' medium index per node (dispersion.Media).
 		"""
 		N.random.seed(14)

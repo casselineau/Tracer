@@ -24,18 +24,18 @@ Reflective optics are composed with Reflector(absorptance, distribution, normals
 parts of tracer.reflectance (absorptance models, direction distributions, slope errors) and the BRDFs
 of tracer.brdf (CookTorranceBRDF, BRDFTable). The historical reflective classes (Reflective,
 Lambertian, RealReflective, LambertianSpecular, ...) are presets of Reflector with their usual
-arguments. All parts handle rays with one wavelength each and polychromatic rays (tracer.spectral).
+arguments. All parts handle rays with one wavelength each and hyperspectral rays (tracer.spectral).
 
 Accountants: at import, a class is generated for each optics class of this module and each compatible
 combination of accountants, named optics name + accountant shorthands (e.g. LambertianReceiver,
-ReflectorPolychromaticAbsorber, CookTorranceDetector); get_all_hits() returns the accountants' data in
+ReflectorHyperspectralAbsorber, CookTorranceDetector); get_all_hits() returns the accountants' data in
 the order energy, spectral, location, directions. Aliases: Receiver = Location + Absorber, Detector =
 Directional + Location + Absorber, Transmitter = Location + Scatterer.
 
 Not done yet: refractive optics and volume (absorbing, scattering) media in the same part-based form;
 spectrally dependent scattering (mu_s(lambda), g(lambda)). Refractive, RoughRefractive and the
 scattering media (wavelength dependent materials, wavelength independent scattering) take
-polychromatic rays: see tracer.dispersion.
+hyperspectral rays: see tracer.dispersion.
 """
 def copy_optical_manager(opt):
 	'''
@@ -48,7 +48,7 @@ def copy_optical_manager(opt):
 
 def scale_spectra(outg, factor):
 	"""
-	Keep the spectra of a polychromatic bundle consistent with its energy (see tracer.spectral).
+	Keep the spectra of a hyperspectral bundle consistent with its energy (see tracer.spectral).
 
 	Arguments:
 	outg - outgoing bundle; nothing is done if it carries no spectra.
@@ -66,7 +66,7 @@ def scale_spectra(outg, factor):
 
 def spectra_on_refined_grid(rays, selector, wavelengths):
 	"""
-	Grid of a polychromatic bundle refined with the wavelengths an optics property is tabulated
+	Grid of a hyperspectral bundle refined with the wavelengths an optics property is tabulated
 	on (within the bundle's range), and the spectra of the selected rays resampled on it
 	(lossless). The incoming bundle is not modified.
 
@@ -76,10 +76,10 @@ def spectra_on_refined_grid(rays, selector, wavelengths):
 	new = spectral.merge_grids(grid, wavelengths, within=(grid[0], grid[-1]))
 	return new, spectral.resample(rays.get_spectra(selector), grid, new)
 
-def reject_polychromatic(optics_manager, rays, reason):
-	"""Raise a ValueError if rays are polychromatic: the optics manager does not support them."""
-	if spectral.is_polychromatic(rays):
-		raise ValueError('%s does not support polychromatic rays: %s' % (type(optics_manager).__name__, reason))
+def reject_hyperspectral(optics_manager, rays, reason):
+	"""Raise a ValueError if rays are hyperspectral: the optics manager does not support them."""
+	if spectral.is_hyperspectral(rays):
+		raise ValueError('%s does not support hyperspectral rays: %s' % (type(optics_manager).__name__, reason))
 
 class Transparent(object):
 	"""
@@ -120,7 +120,7 @@ class Reflector(object):
 	one_sided - if True, rays coming from the back side (along the surface's up direction) are
 		absorbed.
 
-	All parts handle rays with one wavelength each and polychromatic rays (see tracer.spectral).
+	All parts handle rays with one wavelength each and hyperspectral rays (see tracer.spectral).
 	The accountant factory makes Reflector + accountants classes, e.g.:
 		ReflectorReceiver(absorptance=0.1, distribution=SpecularDiffuse(0.8), normals=SlopeError(2e-3))
 	"""
@@ -256,7 +256,7 @@ class Lambertian_directional_axisymmetric_piecewise_spectral(Reflector):
 	def __init__(self, thetas, absorptance, wavelengths, ang_range=N.pi/2.):
 		Reflector.__init__(self, rf.AngularSpectral(thetas, wavelengths, absorptance), rf.Diffuse(ang_range))
 
-# Former name of the polychromatic version, now handled by the same class.
+# Former name (master) of the hyperspectral version, now handled by the same class.
 Lambertian_directional_axisymmetric_piecewise_Polychromatic = Lambertian_directional_axisymmetric_piecewise_spectral
 
 perfect_mirror = Reflective(0)
@@ -351,7 +351,7 @@ class RoughRefractiveHomogenous(object):
 	n1, n2 - refractive indices (rays must carry one of them as ref_index).
 	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
 	normals - optional SlopeError of the macro-surface.
-	Polychromatic rays are accepted: with constant indices the paths do not depend on wavelength.
+	Hyperspectral rays are accepted: with constant indices the paths do not depend on wavelength.
 	"""
 	def __init__(self, n1, n2, alpha=0.1, G='separable', normals=None):
 		self.model = brdf.RoughDielectricBSDF(n1, n2, alpha, G)
@@ -380,7 +380,7 @@ class RoughRefractive(object):
 	Refractive): GGX microfacet reflection and refraction as RoughRefractiveHomogenous, with refractive
 	indices depending on wavelength (dispersion).
 
-	Monochromatic rays use the indices at their wavelength. Polychromatic rays stay polychromatic:
+	Monochromatic rays use the indices at their wavelength. Hyperspectral rays stay hyperspectral:
 	one direction is sampled for the whole spectrum with the indices of a node drawn in proportion
 	to its share of the ray energy, and each node k is weighted f_k |cos theta_o| / p_mix, where
 	f_k is the BSDF with the indices of node k and p_mix the mixture of the nodes' sampling densities
@@ -388,7 +388,7 @@ class RoughRefractive(object):
 	wavelength (by a smooth dispersive interface) are sampled exactly for it.
 
 	Absorption in the media is not modelled (real parts of the indices). The rays' ref_index follows
-	the convention of tracer.dispersion for polychromatic rays.
+	the convention of tracer.dispersion for hyperspectral rays.
 
 	material_1, material_2 - objects with m(wavelengths) (complex refractive index).
 	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
@@ -402,10 +402,10 @@ class RoughRefractive(object):
 	def indices(self, rays, selector):
 		"""
 		Indices of the incident and the other media: (n_wl, n) arrays at the grid nodes for
-		polychromatic rays, (n,) at the rays' wavelengths otherwise; and the incident media (0 or 1).
+		hyperspectral rays, (n,) at the rays' wavelengths otherwise; and the incident media (0 or 1).
 		"""
 		mats = self._materials
-		if spectral.is_polychromatic(rays):
+		if spectral.is_hyperspectral(rays):
 			grid = rays.spectral_grid
 			side = dispersion.media(mats, rays.get_ref_index(selector), rays.get_spectra(selector), grid)
 			return dispersion.node_indices(mats, side, grid), dispersion.node_indices(mats, 1 - side, grid), side
@@ -439,7 +439,7 @@ class RoughRefractive(object):
 		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
 		eta_i, eta_o, side = self.indices(rays, selector)
 		mats = self._materials
-		if not hit.polychromatic:
+		if not hit.hyperspectral:
 			w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
 			wl = rays.get_wavelengths(selector)
 			out_side = N.where(trans, 1 - side, side)
@@ -481,7 +481,7 @@ class PeriodicBoundary(object):
 			energy=N.zeros(len(selector)),
 			direction=rays.get_directions(selector),
 			parents=selector)
-		# If the bundle is polychromatic, also get and cancel the spectra
+		# If the bundle is hyperspectral, also get and cancel the spectra
 		if rays.has_property('spectra'):
 			spectra = rays.get_spectra(selector)
 			outg._spectra = N.zeros(spectra.shape)
@@ -502,10 +502,10 @@ class Refractive(object):
 	Represents the optics of a surface bordering media with refractive indices defined by a material callable form the optical_constants module on each side. The specific index in which a
 	refracted ray moves is determined by toggling between the two possible materials.
 
-	Polychromatic rays: reflected (keeping their spectrum, the reflected direction being the same
+	Hyperspectral rays: reflected (keeping their spectrum, the reflected direction being the same
 	for every wavelength) or refracted, then collapsed to one wavelength of their grid (drawn in
-	proportion to its share of the transmitted energy, unbiased): see _polychromatic_refraction and
-	tracer.dispersion (also for the ref_index of polychromatic rays in dispersive media).
+	proportion to its share of the transmitted energy, unbiased): see _hyperspectral_refraction and
+	tracer.dispersion (also for the ref_index of hyperspectral rays in dispersive media).
 	"""
 
 	def __init__(self, material_1, material_2, single_ray=True, sigma=None):
@@ -537,10 +537,10 @@ class Refractive(object):
 	def _get_ray_data(self, rays, selector):
 		"""
 		Directions, wavelengths, refractive index of the medium the rays are in, and energies.
-		Polychromatic rays: placeholders for the wavelengths and indices, which are per node; they are
-		reflected or refracted by _polychromatic_refraction (see _make_refraction_bundle).
+		Hyperspectral rays: placeholders for the wavelengths and indices, which are per node; they are
+		reflected or refracted by _hyperspectral_refraction (see _make_refraction_bundle).
 		"""
-		self._poly = spectral.is_polychromatic(rays)
+		self._poly = spectral.is_hyperspectral(rays)
 		if self._poly:
 			n = len(selector)
 			return rays.get_directions(selector), N.full(n, N.nan), N.zeros(n, dtype=complex), rays.get_energy(selector)
@@ -583,8 +583,8 @@ class Refractive(object):
 			if len(sel_refr)>0:
 				refracted_rays = rays.inherit(sel_refr, vertices=inters[:, ~refl],
 					direction=dirs_refr, parents=selector[~refl], energy=energy[~refl], ref_index=m2[~refl], **kw(~refl, False))
-			# R independent of wavelength here (polychromatic rays in dispersive media: see
-			# _polychromatic_refraction): the chosen branch carries the whole spectrum unchanged.
+			# R independent of wavelength here (hyperspectral rays in dispersive media: see
+			# _hyperspectral_refraction): the chosen branch carries the whole spectrum unchanged.
 		else:
 			reflected_rays = rays.inherit(selector, vertices=inters,
 				direction=optics.reflections(directions, normals), energy=energy*R, parents=selector, **kw(allr, True))
@@ -594,9 +594,9 @@ class Refractive(object):
 			scale_spectra(refracted_rays, 1. - R[refr])
 		return reflected_rays, refracted_rays
 
-	def _polychromatic_refraction(self, normals, inters, rays, directions, selector):
+	def _hyperspectral_refraction(self, normals, inters, rays, directions, selector):
 		"""
-		Polychromatic rays at a dispersive interface (unbiased, see tracer.dispersion). The Fresnel
+		Hyperspectral rays at a dispersive interface (unbiased, see tracer.dispersion). The Fresnel
 		reflectance R_k is computed at every node k (1 where node k is totally reflected). The
 		reflected direction is the same for every wavelength, so reflected rays keep their spectrum;
 		only the refracted ones are collapsed to one node.
@@ -653,7 +653,7 @@ class Refractive(object):
 
 	def _make_refraction_bundle(self, geometry, normals, inters, rays, directions, wavelengths, m1, energy, selector):
 		if getattr(self, '_poly', False):
-			return self._polychromatic_refraction(normals, inters, rays, directions, selector)
+			return self._hyperspectral_refraction(normals, inters, rays, directions, selector)
 		# Compute refraction directions
 		refr, out_dirs, m2, normals = self._refract_dirs(normals, m1, wavelengths, directions)
 		R = N.ones(len(wavelengths))
@@ -706,10 +706,10 @@ class Absorbant(object):
 		'''
 		Attenuate the energy of new_bundle along the path travelled from the vertex of each
 		parent ray in previous_bundle to path_ends (default: the new vertices). Stores the
-		energy lost by each new ray in self.attenuations, and for polychromatic rays the
+		energy lost by each new ray in self.attenuations, and for hyperspectral rays the
 		spectral power lost in self.spectral_attenuations (None otherwise).
 		'''
-		poly = spectral.is_polychromatic(new_bundle)
+		poly = spectral.is_hyperspectral(new_bundle)
 		spectra_before = new_bundle.get_spectra() if poly else None
 		self._attenuate(previous_bundle, new_bundle, path_ends)
 		self.spectral_attenuations = spectra_before - new_bundle.get_spectra() if poly else None
@@ -719,7 +719,7 @@ class Absorbant(object):
 		return getattr(self, '_materials', None) is not None and not hasattr(self, '_ref_idxs')
 
 	def _parent_media(self, previous_bundle, parents, grid=None):
-		"""Material (0 or 1) of the medium the parent polychromatic rays travelled through."""
+		"""Material (0 or 1) of the medium the parent hyperspectral rays travelled through."""
 		# the parents' own grid: their ref_index follows the convention on it
 		return dispersion.media(self._materials, previous_bundle.get_ref_index(parents),
 			previous_bundle.get_spectra(parents), previous_bundle.spectral_grid)
@@ -731,7 +731,7 @@ class Absorbant(object):
 		path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
 		if self._scaling != 1.:
 			path_lengths *= self._scaling
-		if self.a_c is None and spectral.is_polychromatic(new_bundle):
+		if self.a_c is None and spectral.is_hyperspectral(new_bundle):
 			# Per wavelength: the medium's absorption index k gives exp(-4 pi k s / lambda) at
 			# each node of the spectral grid.
 			grid = new_bundle.spectral_grid
@@ -753,7 +753,7 @@ class Absorbant(object):
 			if len(self.a_c)>1:
 				if hasattr(self, '_ref_idxs'):
 					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==self._ref_idxs[1], dtype=int)
-				elif spectral.is_polychromatic(previous_bundle):
+				elif spectral.is_hyperspectral(previous_bundle):
 					which = self._parent_media(previous_bundle, parents, new_bundle.spectral_grid)
 				else:
 					ref_1 = self._materials[1].m(new_bundle.get_wavelengths())
@@ -947,7 +947,7 @@ class ScatteringPeriodicBoundary(PeriodicBoundary, Scattering):
 								direction=directions[:,nonscat],
 								parents=sel,
 								scat_coeff=new_s_cs)
-			# If the bundle is polychromatic, also get and cancel the spectra
+			# If the bundle is hyperspectral, also get and cancel the spectra
 			if rays.has_property('spectra'):
 				outg._spectra = N.zeros(rays.get_spectra(sel).shape)
 			# Create new bundle with the updated positions and all remaining properties identical:
@@ -1026,7 +1026,7 @@ class RefractiveScattering(Refractive, Scattering):
 		directions, wavelengths, m1, energy = self._get_ray_data(rays, selector)
 		# make scattering bundle:
 		scattered_rays, nonscat = self._make_scattering_bundle(rays, selector, inters, directions)
-		# Polychromatic rays: the scattered rays keep their spectra (the scattering coefficient and
+		# Hyperspectral rays: the scattered rays keep their spectra (the scattering coefficient and
 		# phase function do not depend on wavelength); the others are reflected or refracted below.
 
 		hits = nonscat.any()
@@ -1468,20 +1468,20 @@ class SpectralAccountant(Accountant):
 
 		return N.hstack(self._wavelengths)
 
-class PolychromaticAbsorptionAccountant(Accountant):
+class HyperspectralAbsorptionAccountant(Accountant):
 	"""
-	Records the spectrum absorbed by the surface at each hit of polychromatic rays (see
+	Records the spectrum absorbed by the surface at each hit of hyperspectral rays (see
 	tracer.spectral): incident spectrum minus outgoing spectrum, minus the spectral power lost
 	in the medium before the hit (volume attenuation, see Absorbant). Like the
 	AbsorptionAccountant, it pairs each hit with one outgoing ray, so it is not available for
 	refractive and periodic boundary optics (see _blocked_accountant_classes). Hits of rays that
-	are not polychromatic are not recorded.
+	are not hyperspectral are not recorded.
 	"""
 	extra = ('spectral_attenuations',)
 
 	def __init__(self):
 		super().__init__()
-		self.shorthand = 'PolychromaticAbsorber'
+		self.shorthand = 'HyperspectralAbsorber'
 
 	def reset(self):
 		"""Clear the memory of hits (best done before a new trace)."""
@@ -1489,7 +1489,7 @@ class PolychromaticAbsorptionAccountant(Accountant):
 		self._spectra = []
 	
 	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
-		if not (spectral.is_polychromatic(rays) and spectral.is_polychromatic(new_bundle)):
+		if not (spectral.is_hyperspectral(rays) and spectral.is_hyperspectral(new_bundle)):
 			return
 		# The optics may have refined the grid: incident spectra on the outgoing grid (lossless).
 		grid = new_bundle.spectral_grid
@@ -1514,18 +1514,18 @@ class PolychromaticAbsorptionAccountant(Accountant):
 		grid = spectral.union_grid(self._grids)
 		return grid, N.hstack([spectral.resample(s, g, grid) for g, s in zip(self._grids, self._spectra)])
 
-class PolychromaticAttenuationAccountant(Accountant):
+class HyperspectralAttenuationAccountant(Accountant):
 	"""
-	Records, for polychromatic rays (see tracer.spectral), the spectral power lost in the medium
+	Records, for hyperspectral rays (see tracer.spectral), the spectral power lost in the medium
 	(volume attenuation, see Absorbant) by each outgoing ray of an attenuating optics, including
 	periodic boundaries. One entry per outgoing ray, like the AttenuationAccountant; nothing is
-	recorded for optics without volume attenuation or rays that are not polychromatic.
+	recorded for optics without volume attenuation or rays that are not hyperspectral.
 	"""
 	extra = ('spectral_attenuations',)
 
 	def __init__(self):
 		super().__init__()
-		self.shorthand = 'PolychromaticAttenuator'
+		self.shorthand = 'HyperspectralAttenuator'
 
 	def reset(self):
 		"""Clear the memory of hits (best done before a new trace)."""
@@ -1533,7 +1533,7 @@ class PolychromaticAttenuationAccountant(Accountant):
 		self._spectra = []
 
 	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
-		if spectral_attenuations is None or not spectral.is_polychromatic(new_bundle):
+		if spectral_attenuations is None or not spectral.is_hyperspectral(new_bundle):
 			return
 		self._grids.append(new_bundle.spectral_grid)
 		self._spectra.append(spectral_attenuations)
@@ -1655,10 +1655,10 @@ def make_accountant_classes(optical_class):
 		accountant_name = ''.join(names[::-1])
 		newclass = optical_class.__name__ + accountant_name
 		make = make_mixed_accountant_class
-		if block_absorption and (AbsorptionAccountant in accs or PolychromaticAbsorptionAccountant in accs):
+		if block_absorption and (AbsorptionAccountant in accs or HyperspectralAbsorptionAccountant in accs):
 			make = lambda name, accs, optics: _blocked_accountant_classes.__setitem__(name, optics.__name__)
 		make(newclass, accs, optical_class)
-		# Aliases match whole shorthands (Absorber is not PolychromaticAbsorber).
+		# Aliases match whole shorthands (Absorber is not HyperspectralAbsorber).
 		alias_check = [k for k in aliases.keys() if all(ak in names for ak in aliases[k])]
 		for k in alias_check:
 			kept = [n for n in names[::-1] if n not in aliases[k]]
@@ -1669,7 +1669,7 @@ def __getattr__(name):
 	"""Explain why an accountant class of a refractive or periodic boundary optics with an absorber does not exist."""
 	if name in _blocked_accountant_classes:
 		raise AttributeError(f"{name} is not available: {_blocked_accountant_classes[name]} surfaces do not absorb energy "
-			"and produce several or reordered rays per hit, which the absorption accountants (Absorber, Receiver, Detector, PolychromaticAbsorber) "
+			"and produce several or reordered rays per hit, which the absorption accountants (Absorber, Receiver, Detector, HyperspectralAbsorber) "
 			"cannot handle. Use an Attenuator for the absorption in the volume, or the Location, Transmitter "
 			"(Location and Scatterer) or Directional accountants.")
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -1680,16 +1680,16 @@ def __getattr__(name):
 # opposite order of the output because it reads better when declaring
 accountants_raw = Accountant.__subclasses__()
 accountants = []
-# TODO: decide this, split spectral and polychromatic, associate polychromatic with energy processing and change order decided so far.
+# TODO: decide this, split spectral and hyperspectral, associate hyperspectral with energy processing and change order decided so far.
 # Current order: accountants to respect get_all_hits() output convention: energy (absorbed, attenuated, received or scattered), wavelengths or spectra, hits, directions, normals
 ener_accs = ['Absorption', 'Attenuation', 'Reception', 'Scattering']
-spectral_acccs = ['PolychromaticAbsorption', 'PolychromaticAttenuation', 'Spectral']
+spectral_acccs = ['HyperspectralAbsorption', 'HyperspectralAttenuation', 'Spectral']
 location_accs = ['Location']
 directions_accs = ['Direction', 'Normal']
 accountant_types = [ener_accs, spectral_acccs, location_accs, directions_accs]
 for at in accountant_types:
 	for a in at:
-		# Exact names: e.g. PolychromaticAbsorptionAccountant is not an AbsorptionAccountant.
+		# Exact names: e.g. HyperspectralAbsorptionAccountant is not an AbsorptionAccountant.
 		accountants.extend([ax for ax in accountants_raw if ax.__name__ == a + 'Accountant'])
 # Aliases to make declaration easier for common accountants and ensure backward compatibility
 # TODO: Deal with output order. mostly done but needs checking. Alias is always at the end in order of alias.
@@ -1697,11 +1697,11 @@ aliases = {'Receiver':['Location', 'Absorber'], 'Detector':['Directional','Locat
 mixed_accountants = []
 for i in range(1, len(accountants)):
 	mix = (list(tup) for tup in combinations(accountants, i))
-	# Polychromatic and spectral should be mutually exclusive
+	# Hyperspectral and spectral should be mutually exclusive
 	for acc in mix:
 		names = [a.__name__ for a in acc]
 		# One wavelength per ray and spectra are different ray models.
-		if ('SpectralAccountant' in names) and any(n.startswith('Polychromatic') for n in names):
+		if ('SpectralAccountant' in names) and any(n.startswith('Hyperspectral') for n in names):
 			continue
 		mixed_accountants.append(acc)
 

@@ -32,7 +32,7 @@ class RayBundle:
 	# _energy - 1D array with the energy carried by each ray.
 	# _parent - 1D array with the index of the parent ray within the previous ray bundle
 	# _ref_index - a 1D array with the refraction index of the material a ray is traveling through
-	# spectral_grid - (polychromatic bundles only, see tracer.spectral) 1D wavelength grid shared by
+	# spectral_grid - (hyperspectral bundles only, see tracer.spectral) 1D wavelength grid shared by
 	#	 all rays, on which the per-ray property spectra, shape (len(spectral_grid), n), is given.
 	
 	def __init__(self, vertices=None, directions=None, energy=None,
@@ -51,7 +51,7 @@ class RayBundle:
 			bundle.
 		ref_index - each cell has the refractive index of the medium in which
 			the corresponding ray travels.
-		spectral_grid - for polychromatic bundles, the 1D wavelength grid of the
+		spectral_grid - for hyperspectral bundles, the 1D wavelength grid of the
 			spectra property (see tracer.spectral). Not a per-ray property.
 		kwds - more ray properties, each property named by the keyword, with a
 			value whose shape[-1] == n.
@@ -257,7 +257,7 @@ def _stack(bundles, attr, grid):
 
 def _keep_dtype(old, new):
 	"""
-	Spectra in single precision (float32, see tracer.sources.make_polychromatic) stay so when
+	Spectra in single precision (float32, see tracer.sources.make_hyperspectral) stay so when
 	replaced or inherited (optics compute their factors in double precision).
 	"""
 	if new is not None and getattr(old, 'dtype', None) == N.float32 and getattr(new, 'dtype', None) != N.float32:

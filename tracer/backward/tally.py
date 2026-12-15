@@ -73,13 +73,13 @@ class Tally(object):
 	Arguments:
 	bin_of_sample - bin index of each sample (sensor ray), 1D integer array of length N.
 	n_bins - number of bins.
-	grid - wavelength grid of a spectral sensor (polychromatic rays): the spectral densities of
+	grid - wavelength grid of a spectral sensor (hyperspectral rays): the spectral densities of
 		the contributions are also accumulated per bin at these nodes.
 	ref_index - refractive index of the medium the sensor rays start in, or None; or a material
 		callable (m(wavelengths)) for a sensor in a dispersive medium. Radiance divided by the
 		square of the refractive index is what is conserved along rays: an emitter reached in a
 		medium of index n contributes its radiance times (n_sensor/n)**2 (e.g. light entering glass
-		is concentrated in the narrower refracted cone). Per wavelength node for polychromatic rays
+		is concentrated in the narrower refracted cone). Per wavelength node for hyperspectral rays
 		when the sensor's medium or the rays' medium is dispersive (see media).
 	monochromatic - the rays carry one wavelength each (property wavelengths): emitters score
 		their spectral radiance at it, L*s(lambda), and must have a spectrum.
@@ -121,8 +121,8 @@ class Tally(object):
 		"""
 		Score the rays selector reaching an emitter: their throughput times factor (the radiance,
 		possibly with geometric and MIS factors), times the emitter's relative spectrum for
-		polychromatic rays of spectral sensors. factor: per ray, or per node of the rays' grid and
-		ray (e.g. a spectral reflectance, for polychromatic rays).
+		hyperspectral rays of spectral sensors. factor: per ray, or per node of the rays' grid and
+		ray (e.g. a spectral reflectance, for hyperspectral rays).
 		"""
 		if not len(selector):
 			return
@@ -137,9 +137,9 @@ class Tally(object):
 				factor, spectral_factor = factor[None,:]*g, True
 			else:
 				factor = factor*g
-		if not spectral.is_polychromatic(rays):
+		if not spectral.is_hyperspectral(rays):
 			if spectral_factor:
-				raise ValueError('Spectral factors need polychromatic rays')
+				raise ValueError('Spectral factors need hyperspectral rays')
 			if self.monochromatic:
 				if spectrum is None:
 					raise ValueError('A monochromatic sensor (wavelength=) measures spectral densities: '
@@ -175,7 +175,7 @@ class Tally(object):
 		"""
 		(n_sensor/n)**2 for the rays selector scored where they are (n: their medium's index), None
 		if the sensor has no medium or the rays no ref_index. Per node of the rays' grid, shape
-		(n_wl, n), for polychromatic rays when the sensor's medium is dispersive or the scene has
+		(n_wl, n), for hyperspectral rays when the sensor's medium is dispersive or the scene has
 		dispersive media; per ray otherwise.
 		"""
 		if self.ref_index is None:
@@ -183,7 +183,7 @@ class Tally(object):
 		n = _ref_index(rays, selector)
 		if n is None:
 			return None
-		poly = spectral.is_polychromatic(rays)
+		poly = spectral.is_hyperspectral(rays)
 		if poly and (self.medium is not None or self.media is not None):
 			grid = rays.spectral_grid
 			if self.media is not None:
@@ -194,7 +194,7 @@ class Tally(object):
 			return (ns/nn)**2
 		if self.medium is not None:
 			if not rays.has_property('wavelengths'):
-				raise ValueError('A sensor in a dispersive medium needs monochromatic or polychromatic rays')
+				raise ValueError('A sensor in a dispersive medium needs monochromatic or hyperspectral rays')
 			ns = self._sensor_index(rays.get_wavelengths(selector))
 		else:
 			ns = self.ref_index

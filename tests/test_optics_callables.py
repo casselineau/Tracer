@@ -1,5 +1,5 @@
 # Tests for the optical managers of tracer.optics_callables that are not covered by
-# tests/test_opt_callable.py. Polychromatic rays are covered in tests/test_polychromatic.py.
+# tests/test_opt_callable.py. Hyperspectral rays are covered in tests/test_hyperspectral.py.
 #
 # Every test uses a flat surface (local Z up) in the identity frame. Rays come from
 # above (z=1) or below (z=-1) in the XZ plane at a given incidence angle, so the
@@ -783,7 +783,7 @@ class TestAccountants(OpticsTestCase):
 			'ReflectiveDetector': ['AbsorptionAccountant', 'LocationAccountant', 'DirectionAccountant'],
 			'ReflectiveDirectionalTransmitter': ['ScatteringAccountant', 'LocationAccountant', 'DirectionAccountant'],
 			'ReflectiveAbsorberTransmitter': ['AbsorptionAccountant', 'ScatteringAccountant', 'LocationAccountant'],
-			'ReflectivePolychromaticAbsorberReceiver': ['AbsorptionAccountant', 'PolychromaticAbsorptionAccountant', 'LocationAccountant']}
+			'ReflectiveHyperspectralAbsorberReceiver': ['AbsorptionAccountant', 'HyperspectralAbsorptionAccountant', 'LocationAccountant']}
 		for name, accs in expected.items():
 			with self.subTest(name=name):
 				self.assertEqual([type(a).__name__ for a in getattr(oc, name)().accountants], accs)

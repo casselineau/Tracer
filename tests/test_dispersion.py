@@ -1,4 +1,4 @@
-# Tests for dispersion with polychromatic rays (tracer.dispersion): wavelength collapse at smooth
+# Tests for dispersion with hyperspectral rays (tracer.dispersion): wavelength collapse at smooth
 # dispersive interfaces (optics_callables.Refractive) and mixture proxy sampling at rough ones
 # (optics_callables.RoughRefractive), against monochromatic rays at each node of the grid.
 
@@ -8,7 +8,7 @@ import numpy as N
 from tracer import spectral, dispersion, optics
 from tracer import optics_callables as oc
 from tracer.ray_bundle import RayBundle
-from tracer.sources import make_polychromatic
+from tracer.sources import make_hyperspectral
 
 from tests.test_optics_callables import incoming, hit
 
@@ -29,7 +29,7 @@ class Air(object):
 
 def poly(n, theta, from_below=False, ref_index=1.+0j):
 	bund, L, normal = incoming(N.full(n, theta), from_below, ref_index=N.full(n, ref_index, dtype=complex))
-	make_polychromatic(bund, GRID, SHAPE)
+	make_hyperspectral(bund, GRID, SHAPE)
 	return bund
 
 def mono(n, theta, wavelength, from_below=False, ref_index=1.+0j):
@@ -143,7 +143,7 @@ class TestSmooth(unittest.TestCase):
 		lam = GRID[dispersion.single_node(spectra)]
 		n = N.sum(inside)
 		bund, L, normal = incoming(N.full(n, theta), True, ref_index=out.get_ref_index()[inside])
-		make_polychromatic(bund, GRID, SHAPE)
+		make_hyperspectral(bund, GRID, SHAPE)
 		bund.set_spectra(spectra)
 		bund.set_energy(out.get_energy()[inside])
 		back = run(oc.Refractive(Air(), Glass()), bund)
@@ -157,13 +157,13 @@ class TestSmooth(unittest.TestCase):
 
 	def test_absorbing(self):
 		"""
-		Polychromatic rays not collapsed in absorbing dispersive glass (ref_index at the grid's first
+		Hyperspectral rays not collapsed in absorbing dispersive glass (ref_index at the grid's first
 		node): leaving it, each collapsed ray is attenuated with the absorption index at its wavelength.
 		"""
 		glass = Glass(k=2e-7)
 		n = 2000
 		bund, L, normal = incoming(N.zeros(n), True, ref_index=N.full(n, glass.m(GRID[0])))
-		make_polychromatic(bund, GRID, SHAPE)
+		make_hyperspectral(bund, GRID, SHAPE)
 		E = bund.get_energy()
 		out = run(oc.RefractiveAbsorbant(Air(), glass, single_ray=True), bund)
 		trans = out.get_directions()[2] > 0. # out of the glass (the rays come from below)
@@ -223,7 +223,7 @@ class TestRough(unittest.TestCase):
 		N.random.seed(7)
 
 	def compare(self, alpha, theta, from_below=False):
-		"""Angular distribution of the power at each node: polychromatic rays vs monochromatic ones."""
+		"""Angular distribution of the power at each node: hyperspectral rays vs monochromatic ones."""
 		n = 200000
 		glass = Glass()
 		ri = glass.m(GRID[0]) if from_below else 1.+0j

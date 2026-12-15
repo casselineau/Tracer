@@ -1,4 +1,4 @@
-# Tests for polychromatic rays (tracer.spectral): rays carrying a piecewise linear spectrum on a
+# Tests for hyperspectral rays (tracer.spectral): rays carrying a piecewise linear spectrum on a
 # wavelength grid shared by their bundle, through non-dispersive optics.
 
 import unittest
@@ -7,7 +7,7 @@ import numpy as N
 from tracer import spectral
 from tracer import optics_callables as oc
 from tracer.ray_bundle import RayBundle, concatenate_rays
-from tracer.sources import make_polychromatic
+from tracer.sources import make_hyperspectral
 from tracer.surface import Surface
 from tracer.flat_surface import FlatGeometryManager
 from tracer.object import AssembledObject
@@ -21,11 +21,11 @@ GRID = N.r_[400., 500., 700., 1000.]*1e-9
 SHAPE = N.r_[0., 2., 1., .5] # spectral power shape on GRID
 
 def poly(thetas, from_below=False, energy=None, grid=GRID, shape=SHAPE, **props):
-	"""Polychromatic version of tests.test_optics_callables.incoming."""
+	"""Hyperspectral version of tests.test_optics_callables.incoming."""
 	bund, L, normal = incoming(thetas, from_below, **props)
 	if energy is not None:
 		bund.set_energy(N.asarray(energy, dtype=float))
-	make_polychromatic(bund, grid, shape)
+	make_hyperspectral(bund, grid, shape)
 	return bund, L, normal
 
 # Ray angles to the normal used with PeriodicAbsorbingLayer (10 mm deep, 10 mm period), with the
@@ -34,10 +34,10 @@ LAYER_ORIENTATIONS = ((N.radians(30.), 1), (N.radians(60.), 2), (N.arctan(2.7), 
 
 class PeriodicAbsorbingLayer(object):
 	"""
-	Scene of TestTrace.test_periodic_absorbing_layer, also drawn by tests/polychromatic_figures.py:
+	Scene of TestTrace.test_periodic_absorbing_layer, also drawn by tests/hyperspectral_figures.py:
 	a laterally infinite absorbing layer, modelled as one cell of width `period` between two
 	periodic boundaries (planes x = -period/2 and x = +period/2, AbsorbantPeriodicBoundary), above
-	a black Lambertian bottom at z = -d. Polychromatic rays start at the top centre (z = 0) going
+	a black Lambertian bottom at z = -d. Hyperspectral rays start at the top centre (z = 0) going
 	down at `theta` to the normal in the XZ plane, so they cross the periodic walls several times
 	before reaching the bottom.
 
@@ -58,8 +58,8 @@ class PeriodicAbsorbingLayer(object):
 		# Spectral shape of the source: Planck's law at T_source (sunlight-like for 5800 K).
 		h, c, kB = 6.62607015e-34, 2.99792458e8, 1.380649e-23
 		self.shape = 1./self.grid**5/(N.exp(h*c/(self.grid*kB*T_source)) - 1.)
-		self.walls = [oc.AbsorbantPeriodicBoundaryPolychromaticAttenuator(period) for x in (-.5, .5)]
-		self.bottom = oc.LambertianAbsorbantPolychromaticAttenuatorPolychromaticAbsorber(absorptivity=1., attenuation_coefficient=None)
+		self.walls = [oc.AbsorbantPeriodicBoundaryHyperspectralAttenuator(period) for x in (-.5, .5)]
+		self.bottom = oc.LambertianAbsorbantHyperspectralAttenuatorHyperspectralAbsorber(absorptivity=1., attenuation_coefficient=None)
 		# Wall normals along x. The walls are infinite planes: placing their origin at mid-depth only
 		# centres their drawing on the layer.
 		surfs = [Surface(FlatGeometryManager(), w, location=N.r_[x*period, 0., -d/2.], rotation=roty(N.pi/2.)[:3,:3],
@@ -86,7 +86,7 @@ class PeriodicAbsorbingLayer(object):
 
 	def trace_engine(self, num_rays=20, reps=20, width=0.):
 		"""
-		Trace num_rays polychromatic rays of unit energy; returns the TracerEngine.
+		Trace num_rays hyperspectral rays of unit energy; returns the TracerEngine.
 		width - the rays start spread over this width along y (for drawing only: the layer is
 			invariant along y, so the results do not depend on it).
 		"""
@@ -98,7 +98,7 @@ class PeriodicAbsorbingLayer(object):
 			vertices[1] = N.linspace(-width/2., width/2., num_rays)
 		bund = RayBundle(vertices=vertices, directions=N.tile(direction, (1, num_rays)),
 			energy=N.ones(num_rays), ref_index=N.full(num_rays, 1. + self.k*1j))
-		make_polychromatic(bund, self.grid, self.shape)
+		make_hyperspectral(bund, self.grid, self.shape)
 		engine = TracerEngine(self.assembly)
 		engine.ray_tracer(bund, reps=reps, min_energy=1e-12, tree=True)
 		return engine
@@ -121,7 +121,7 @@ class PeriodicAbsorbingLayer(object):
 		return {'absorbed': spectral.resample(absorbed, g, self.grid).sum(axis=1)/num_rays,
 			'attenuated': attenuated/num_rays, 'crossings': crossings/num_rays, 'hits': absorbed.shape[1]}
 
-class PolychromaticTestCase(unittest.TestCase):
+class HyperspectralTestCase(unittest.TestCase):
 	def setUp(self):
 		N.random.seed(1234)
 
@@ -129,7 +129,7 @@ class PolychromaticTestCase(unittest.TestCase):
 		"""Energy is the integral of the spectra."""
 		N.testing.assert_allclose(bund.get_energy(), spectral.integrate(bund.get_spectra(), bund.spectral_grid), rtol=1e-12, atol=1e-30)
 
-class TestSpectral(PolychromaticTestCase):
+class TestSpectral(HyperspectralTestCase):
 	def test_resample_refinement_is_lossless(self):
 		spectra = N.random.uniform(size=(len(GRID), 5))
 		fine = spectral.merge_grids(GRID, N.linspace(350e-9, 1100e-9, 17), within=(GRID[0], GRID[-1]))
@@ -145,13 +145,13 @@ class TestSpectral(PolychromaticTestCase):
 		g = spectral.merge_grids(N.r_[1., 2., 3.], N.r_[2.+1e-12, 2.5])
 		N.testing.assert_array_equal(g, N.r_[1., 2., 2.5, 3.])
 
-	def test_make_polychromatic(self):
+	def test_make_hyperspectral(self):
 		bund, L, normal = poly(N.r_[0., .2, .4], energy=N.r_[1., 2., 3.])
 		N.testing.assert_allclose(bund.get_energy(), N.r_[1., 2., 3.])
 		self.assert_consistent(bund)
 		# One spectrum per ray: energy set to its integral.
 		spectra = N.outer(SHAPE, N.r_[1., 3., 0.])
-		make_polychromatic(bund, GRID, spectra)
+		make_hyperspectral(bund, GRID, spectra)
 		N.testing.assert_allclose(bund.get_energy(), spectral.integrate(SHAPE, GRID)*N.r_[1., 3., 0.])
 
 	def test_bundle_operations_keep_grid(self):
@@ -178,7 +178,7 @@ class TestSpectral(PolychromaticTestCase):
 		a, L, normal = poly(N.r_[0., .2])
 		for joined in (a + RayBundle.empty_bund(), RayBundle.empty_bund() + a,
 				concatenate_rays([RayBundle.empty_bund(), a])):
-			self.assertTrue(spectral.is_polychromatic(joined))
+			self.assertTrue(spectral.is_hyperspectral(joined))
 			self.assert_consistent(joined)
 
 	def test_join_different_ranges_raises(self):
@@ -187,7 +187,7 @@ class TestSpectral(PolychromaticTestCase):
 		with self.assertRaisesRegex(ValueError, 'different wavelength ranges'):
 			a + b
 
-class TestGreyOptics(PolychromaticTestCase):
+class TestGreyOptics(HyperspectralTestCase):
 	def test_grey_optics_scale_spectra_like_energy(self):
 		thetas = N.r_[0., .4, 1.]
 		optics = {'Reflective': oc.Reflective(.3),
@@ -220,7 +220,7 @@ class TestGreyOptics(PolychromaticTestCase):
 				self.assert_consistent(out)
 				N.testing.assert_allclose(out.get_energy(), N.r_[.8, .8, 0.])
 
-class TestSpectralTables(PolychromaticTestCase):
+class TestSpectralTables(HyperspectralTestCase):
 	WL = N.r_[450e-9, 600e-9, 900e-9]
 	ABS = N.r_[.1, .9, .5]
 
@@ -262,7 +262,7 @@ class TestSpectralTables(PolychromaticTestCase):
 		self.assert_consistent(out)
 		self.assertTrue((N.dot(normal, out.get_directions()) >= 0.).all())
 
-class TestFresnel(PolychromaticTestCase):
+class TestFresnel(HyperspectralTestCase):
 	def test_split_scales_spectra(self):
 		bund, L, normal = poly(N.r_[0., .6], ref_index=N.r_[1., 1.])
 		gm, sel = hit(bund)
@@ -295,7 +295,7 @@ class TestFresnel(PolychromaticTestCase):
 			N.testing.assert_allclose(out.get_spectra()[i], bund.get_spectra()[i]*(R_p + R_s)/2.)
 
 	def test_dispersive_refraction_collapses(self):
-		"""Refractive optics with materials take polychromatic rays, collapsed to one node each (tests/test_dispersion.py)."""
+		"""Refractive optics with materials take hyperspectral rays, collapsed to one node each (tests/test_dispersion.py)."""
 		from tracer import dispersion
 		bund, L, normal = poly(N.r_[0., .3, .6], ref_index=N.full(3, 1.+0j))
 		gm, sel = hit(bund)
@@ -307,7 +307,7 @@ class TestFresnel(PolychromaticTestCase):
 				self.assertTrue(N.all(dispersion.single_node(out.get_spectra()) >= 0))
 				N.testing.assert_allclose(out.get_energy(), bund.get_energy()[out.get_parents()])
 
-class TestAttenuation(PolychromaticTestCase):
+class TestAttenuation(HyperspectralTestCase):
 	def test_per_wavelength_from_absorption_index(self):
 		"""Rays travel 1/cos(theta) in a medium of absorption index k: exp(-4 pi k s / lambda) per node."""
 		k = 1e-7
@@ -338,9 +338,9 @@ class TestAttenuation(PolychromaticTestCase):
 		N.testing.assert_allclose(out.get_spectra(), bund.get_spectra()*N.exp(-.7*L)*.6)
 		self.assert_consistent(out)
 
-class TestAccountant(PolychromaticTestCase):
+class TestAccountant(HyperspectralTestCase):
 	def test_absorbed_spectra(self):
-		acc = oc.PolychromaticAbsorptionAccountant()
+		acc = oc.HyperspectralAbsorptionAccountant()
 		acc.reset()
 		N.testing.assert_array_equal(acc.get_data()[1].shape, (0, 0))
 		opt = oc.Reflective_spectral(N.r_[.1, .9], N.r_[450e-9, 900e-9])
@@ -358,7 +358,7 @@ class TestAccountant(PolychromaticTestCase):
 			N.r_[bund.get_energy() - out.get_energy(), .25*bund.get_energy()])
 
 	def test_attenuation_not_counted_as_absorbed(self):
-		opt = oc.LambertianAbsorbantPolychromaticAbsorber(absorptivity=.4, attenuation_coefficient=.7)
+		opt = oc.LambertianAbsorbantHyperspectralAbsorber(absorptivity=.4, attenuation_coefficient=.7)
 		bund, L, normal = poly(N.r_[0., .5], ref_index=N.ones(2))
 		gm, sel = hit(bund)
 		opt.reset()
@@ -367,12 +367,12 @@ class TestAccountant(PolychromaticTestCase):
 		N.testing.assert_allclose(absorbed, bund.get_spectra()*N.exp(-.7*L)*.4)
 
 	def test_blocked_on_refractive_and_periodic(self):
-		for name in ('RefractiveHomogenousPolychromaticAbsorber', 'PeriodicBoundaryPolychromaticAbsorber'):
+		for name in ('RefractiveHomogenousHyperspectralAbsorber', 'PeriodicBoundaryHyperspectralAbsorber'):
 			with self.subTest(name=name):
 				with self.assertRaisesRegex(AttributeError, 'do not absorb energy'):
 					getattr(oc, name)
 
-class TestPeriodicBoundaries(PolychromaticTestCase):
+class TestPeriodicBoundaries(HyperspectralTestCase):
 	"""Periodic boundaries in non-dispersive media keep the spectra of the rays they translate."""
 	def test_periodic_boundary(self):
 		bund, L, normal = poly(N.r_[0., .3, .6], energy=N.r_[1., 2., 3.])
@@ -424,11 +424,11 @@ class TestPeriodicBoundaries(PolychromaticTestCase):
 					T = 1.
 				N.testing.assert_allclose(spectra, bund.get_spectra()[:, parents]*T, rtol=1e-9)
 
-	def test_polychromatic_attenuation_accountant(self):
+	def test_hyperspectral_attenuation_accountant(self):
 		k = 1e-7
 		bund, L, normal = poly(N.r_[0., .3], ref_index=N.full(2, 1.+k*1j))
 		gm, sel = hit(bund)
-		opt = oc.AbsorbantPeriodicBoundaryPolychromaticAttenuator(2.5)
+		opt = oc.AbsorbantPeriodicBoundaryHyperspectralAttenuator(2.5)
 		opt.reset()
 		self.assertEqual(opt.get_all_hits()[0][1].shape, (0, 0))
 		out = opt(gm, bund, sel)
@@ -436,12 +436,12 @@ class TestPeriodicBoundaries(PolychromaticTestCase):
 		N.testing.assert_array_equal(grid, GRID)
 		N.testing.assert_allclose(attenuated, opt.get_optics().spectral_attenuations)
 		# Nothing recorded for optics without volume attenuation:
-		mirror = oc.ReflectivePolychromaticAttenuator(.2)
+		mirror = oc.ReflectiveHyperspectralAttenuator(.2)
 		mirror.reset()
 		mirror(gm, bund, sel)
 		self.assertEqual(mirror.get_all_hits()[0][1].shape, (0, 0))
 
-class TestTrace(PolychromaticTestCase):
+class TestTrace(HyperspectralTestCase):
 	def test_spectral_receiver_energy_balance(self):
 		"""
 		Rays go down from z=.5 onto a spectrally selective diffuse receiver at z=0; what it
@@ -452,8 +452,8 @@ class TestTrace(PolychromaticTestCase):
 		thetas = N.r_[0., N.pi/2.]
 		WL = N.r_[450e-9, 600e-9, 900e-9]
 		table = N.array([[.1, .7, .4], [.1, .7, .4]])
-		receiver = oc.Lambertian_directional_axisymmetric_piecewise_spectralPolychromaticAbsorber(thetas, table, WL)
-		plate = oc.ReflectivePolychromaticAbsorber(1.)
+		receiver = oc.Lambertian_directional_axisymmetric_piecewise_spectralHyperspectralAbsorber(thetas, table, WL)
+		plate = oc.ReflectiveHyperspectralAbsorber(1.)
 		obj = AssembledObject(surfs=[Surface(FlatGeometryManager(), receiver),
 			Surface(FlatGeometryManager(), plate, location=N.r_[0., 0., 1.])])
 		engine = TracerEngine(Assembly(objects=[obj]))
@@ -461,7 +461,7 @@ class TestTrace(PolychromaticTestCase):
 		n = 50
 		bund = RayBundle(vertices=N.tile(N.c_[[0., 0., .5]], (1, n)), directions=N.tile(N.c_[[0., 0., -1.]], (1, n)),
 			energy=N.ones(n))
-		make_polychromatic(bund, GRID, SHAPE)
+		make_hyperspectral(bund, GRID, SHAPE)
 		engine.ray_tracer(bund, reps=5, min_energy=1e-12)
 
 		grid_r, abs_r = receiver.get_all_hits()[0]

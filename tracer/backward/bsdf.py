@@ -15,7 +15,7 @@ geometry.get_normals()):
 - nee: False if the optics has no non-delta part (no next-event estimation there).
 
 Spectral optics: prepare(rays, selector) is called first with the incoming rays; f_cos then
-returns values per node of the rays' grid and ray (n_wl, n) for polychromatic rays, and
+returns values per node of the rays' grid and ray (n_wl, n) for hyperspectral rays, and
 adjoint_ratio(d, w, n, outg) factors on the outgoing bundle's grid.
 
 Reflective optics (optics_callables.Reflector and its presets) are seen through ReflectorAdapter,
@@ -121,7 +121,7 @@ class ReflectorAdapter(DeltaAdapter):
 	  backward rays the outgoing one (adjoint). Angle-dependent absorptances (Angular,
 	  AngularSpectral, FresnelConductor) make the optics' own weight, computed with the backward
 	  incident direction, need the correction adjoint_ratio; wavelength-dependent ones (Spectral,
-	  AngularSpectral, FresnelConductor with a material) give spectral f_cos for polychromatic rays.
+	  AngularSpectral, FresnelConductor with a material) give spectral f_cos for hyperspectral rays.
 	- Perturbed normals (SlopeError) on a diffuse distribution: no next-event estimation (the
 	  density about the perturbed normal is not known here).
 	"""
@@ -165,21 +165,21 @@ class ReflectorAdapter(DeltaAdapter):
 			self._front = N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis=0) <= 0.
 		if not self._spectral:
 			return
-		if spectral.is_polychromatic(rays):
+		if spectral.is_hyperspectral(rays):
 			self._wl = ('grid', rays.spectral_grid)
 		else:
 			self._wl = ('mono', rays.get_wavelengths(selector))
 
 	@staticmethod
 	def _wavelengths_of(outg):
-		if spectral.is_polychromatic(outg):
+		if spectral.is_hyperspectral(outg):
 			return ('grid', outg.spectral_grid)
 		return ('mono', outg.get_wavelengths())
 
 	def _reflectance(self, directions, n, wl):
 		"""
 		Reflectance for incident directions: scalar or (n,) for grey or monochromatic rays,
-		(len(grid), n) for polychromatic ones (wl: ('grid', grid) or ('mono', wavelengths)).
+		(len(grid), n) for hyperspectral ones (wl: ('grid', grid) or ('mono', wavelengths)).
 		"""
 		a = self.absorptance
 		cos = N.abs(N.sum(directions*n, axis=0))
@@ -358,19 +358,19 @@ register(oc.RoughRefractiveHomogenous, RoughRefractiveAdapter)
 class DispersiveRoughAdapter(RoughRefractiveAdapter):
 	"""
 	Rough interface between dispersive media (optics_callables.RoughRefractive): as
-	RoughRefractiveAdapter with the indices at the rays' wavelengths. For polychromatic rays, f_cos
+	RoughRefractiveAdapter with the indices at the rays' wavelengths. For hyperspectral rays, f_cos
 	is per node of the grid, with each node's indices, and pdf is the density of the mixture the
 	optics samples from (wavelength-independent, so that the MIS weights are scalar).
 
 	The index ratio of f_cos is taken from the incident medium's index n_a (per node for
-	polychromatic rays: the index the tally uses for the shadow ray's light, see Tally.index_factor)
+	hyperspectral rays: the index the tally uses for the shadow ray's light, see Tally.index_factor)
 	to the index of the medium the light is in at each node: the tally's (n_sensor/n_a)**2 then
 	gives (n_sensor/n_light)**2 per node.
 	"""
 	def prepare(self, rays, selector, geometry=None):
 		self._eta, self._eta_o, side = self.optics.indices(rays, selector)
 		self._c = dispersion.node_probabilities(rays.get_spectra(selector), rays.spectral_grid) \
-			if spectral.is_polychromatic(rays) else None
+			if spectral.is_hyperspectral(rays) else None
 
 	def pdf(self, d, w, n):
 		theta_i, o = _local(d, w, n)

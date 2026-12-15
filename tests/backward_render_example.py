@@ -1,6 +1,6 @@
 """
 Colour rendering with backward tracing: a closed room with red and green side walls lit by a
-ceiling lamp, traced with polychromatic rays and converted to sRGB at the end.
+ceiling lamp, traced with hyperspectral rays and converted to sRGB at the end.
 
 Each batch gives a linear RGB image (Batch.rgb); the batches are averaged by an Estimator,
 which also gives the uncertainty of each pixel and channel. Only the final mean is encoded for

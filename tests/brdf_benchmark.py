@@ -2,7 +2,7 @@
 """
 Benchmark of the BRDF sampling options: accuracy and speed of the analytic Cook-Torrance BRDF and of
 tabulated BRDFs (tracer.brdf.BRDFTable with its sampling options, and the per-ray
-ray_trace_utils.sampling.BDRF_distribution), for grey, one-wavelength-per-ray and polychromatic rays.
+ray_trace_utils.sampling.BDRF_distribution), for grey, one-wavelength-per-ray and hyperspectral rays.
 
 Not a unit test (not collected by pytest). Run from the repository root:
 	python -m tests.brdf_benchmark [output directory]
@@ -16,7 +16,7 @@ from tracer import optics_callables as oc, spectral
 from tracer.brdf import CookTorranceBRDF, BRDFTable
 from ray_trace_utils.sampling import BDRF_distribution
 from tests.test_optics_callables import incoming, hit
-from tests.test_polychromatic import make_polychromatic
+from tests.test_hyperspectral import make_hyperspectral
 
 N_RAYS = 200000
 N_LEGACY = 300
@@ -144,7 +144,7 @@ def mixed_lobe_model(wavelengths):
 	return Mixed()
 
 def spectral_benchmark(results):
-	"""Polychromatic and one-wavelength-per-ray rays: proxies, interpolation, analytic Cook-Torrance."""
+	"""Hyperspectral and one-wavelength-per-ray rays: proxies, interpolation, analytic Cook-Torrance."""
 	wl_table = N.linspace(400e-9, 1000e-9, 7)
 	grid = N.linspace(400e-9, 1000e-9, 25)
 	shape = N.interp(grid, [400e-9, 550e-9, 1000e-9], [.3, 1., .4]) # incident spectrum shape
@@ -161,7 +161,7 @@ def spectral_benchmark(results):
 		# Reference: reflectance of the interpolated table at each grid wavelength, and reflected energy.
 		ref = N.array([base.DHR(th_i, wl) for wl in grid])
 		bund = incoming(N.full(N_RAYS, th_i))[0]
-		make_polychromatic(bund, grid, shape)
+		make_hyperspectral(bund, grid, shape)
 		incident = bund.get_spectra()[:,0]
 		ref_energy = spectral.integrate((ref*incident)[:,None], grid)[0]
 		methods = [('table proxy=mean', dict(proxy='mean')), ('table proxy=mean, nodes/linear', dict(proxy='mean', interpolation='nodes', theta_sampling='linear'))]
@@ -173,7 +173,7 @@ def spectral_benchmark(results):
 			R = out.get_spectra()/inc # reflectance weight per wavelength and ray
 			R_ref = N.interp(out.spectral_grid, grid, ref)
 			e = out.get_energy()
-			rows.append(dict(case=cname, method=mname, spectral='polychromatic',
+			rows.append(dict(case=cname, method=mname, spectral='hyperspectral',
 				max_err_R=float(N.max(N.abs(R.mean(axis=1)/R_ref - 1.))),
 				max_se_R=float(N.max(R.std(axis=1)/N.sqrt(N_RAYS)/R_ref)),
 				mean_rel_std_R=float(N.mean(R.std(axis=1)/R.mean(axis=1))),
@@ -187,7 +187,7 @@ def spectral_benchmark(results):
 			R_ref = N.array([model.DHR(th_i, wl) for wl in out.spectral_grid])
 			e = out.get_energy()
 			ref_e = spectral.integrate((R_ref*inc[:,0])[:,None], out.spectral_grid)[0]
-			rows.append(dict(case=cname, method='analytic VNDF', spectral='polychromatic',
+			rows.append(dict(case=cname, method='analytic VNDF', spectral='hyperspectral',
 				max_err_R=float(N.max(N.abs(R.mean(axis=1)/R_ref - 1.))),
 				max_se_R=float(N.max(R.std(axis=1)/N.sqrt(N_RAYS)/R_ref)),
 				mean_rel_std_R=float(N.mean(R.std(axis=1)/R.mean(axis=1))),

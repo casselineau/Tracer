@@ -1,9 +1,9 @@
 """
-Dispersion with polychromatic rays: optics whose ray paths depend on wavelength (refractive indices
+Dispersion with hyperspectral rays: optics whose ray paths depend on wavelength (refractive indices
 from material callables, see optics_callables.Refractive and RoughRefractive).
 
-A polychromatic ray carries a spectrum on a grid (tracer.spectral) along one path. Where the path
-depends on wavelength, two unbiased estimators keep the rays polychromatic:
+A hyperspectral ray carries a spectrum on a grid (tracer.spectral) along one path. Where the path
+depends on wavelength, two unbiased estimators keep the rays hyperspectral:
 
 - Smooth (delta) interfaces: wavelength collapse. Each wavelength leaves in its own direction, so
   only one can follow the ray. Node j of the grid is drawn with probability p_j = w_j S_j / E
@@ -25,7 +25,7 @@ spectral.refine), a collapsed spectrum is interpolated onto the new nodes like a
 later collapse may pick one of them: give the rays a grid containing those wavelengths to keep the
 paths exactly per node.
 
-Medium of a polychromatic ray (its ref_index, which the optics use to tell the sides of an
+Medium of a hyperspectral ray (its ref_index, which the optics use to tell the sides of an
 interface): for a collapsed ray, the index of its medium at its wavelength; for other rays, the
 index at the first node of the grid (grid refinements keep the grid's range). Rays starting in a
 dispersive medium must follow this convention. Monochromatic rays carry the index at their
@@ -99,7 +99,7 @@ def tag_wavelengths(spectra, grid):
 
 def media(materials, ref_index, spectra, grid):
 	"""
-	Which of the two materials (0 or 1) each polychromatic ray is in, from its ref_index (either
+	Which of the two materials (0 or 1) each hyperspectral ray is in, from its ref_index (either
 	convention: at its own node or at grid[0]). Raises ValueError for rays in neither.
 	"""
 	n = len(ref_index)
@@ -110,7 +110,7 @@ def media(materials, ref_index, spectra, grid):
 			m = N.asarray(materials[k].m(lam_t))*N.ones(n)
 			side = N.where((side == -1) & N.isclose(ref_index, m, rtol=1e-12, atol=0.), k, side)
 	if N.any(side == -1):
-		raise ValueError('Polychromatic rays with a ref_index matching neither material of a dispersive '
+		raise ValueError('Hyperspectral rays with a ref_index matching neither material of a dispersive '
 			'interface (see tracer.dispersion for the convention in dispersive media): %s'
 			% N.unique(ref_index[side == -1])[:5])
 	return side
@@ -120,7 +120,7 @@ def mono_media(materials, ref_index, wavelengths):
 	return N.where(ref_index == materials[0].m(wavelengths), 0, 1)
 
 def tags(materials, side, spectra, grid):
-	"""ref_index of polychromatic rays in the materials side (0 or 1), per the convention."""
+	"""ref_index of hyperspectral rays in the materials side (0 or 1), per the convention."""
 	lam = tag_wavelengths(spectra, grid)
 	m0, m1 = (N.asarray(materials[k].m(lam))*N.ones(len(side)) for k in (0, 1))
 	return N.where(side == 0, m0, m1)
@@ -137,7 +137,7 @@ def is_material(medium):
 def start_tag(medium, grid=None, wavelength=None):
 	"""
 	ref_index of rays starting in medium (a scalar index or a material callable): the material's
-	index at the rays' wavelength, or for polychromatic rays (grid) at grid[0], per the convention.
+	index at the rays' wavelength, or for hyperspectral rays (grid) at grid[0], per the convention.
 	"""
 	if not is_material(medium):
 		return medium
@@ -149,7 +149,7 @@ def start_tag(medium, grid=None, wavelength=None):
 
 class Media(object):
 	"""
-	Refractive index per node of the medium polychromatic rays are in, from their ref_index: the
+	Refractive index per node of the medium hyperspectral rays are in, from their ref_index: the
 	dispersive materials of a scene are recognised by their index at the rays' tag wavelength (see
 	the convention above); any other ref_index is a non-dispersive medium, the same at every node.
 

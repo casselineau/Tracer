@@ -21,7 +21,7 @@ import numpy as N
 from tracer import optics_callables as oc
 from tracer.brdf import CookTorranceBRDF, BRDFTable
 from tests.test_optics_callables import incoming, hit
-from tracer.sources import make_polychromatic
+from tracer.sources import make_hyperspectral
 
 r = N.radians
 M = .4 + 2.5j
@@ -42,7 +42,7 @@ def run(opt, theta_i, n=N_RAYS, seed=0, poly=False):
 		N.random.seed(seed + k)
 		bund = incoming(N.full(n, theta_i))[0]
 		if poly:
-			make_polychromatic(bund, N.linspace(400e-9, 1000e-9, 13), N.ones(13))
+			make_hyperspectral(bund, N.linspace(400e-9, 1000e-9, 13), N.ones(13))
 		gm, sel = hit(bund)
 		t0 = time.perf_counter()
 		o = opt(gm, bund, sel)
@@ -92,7 +92,7 @@ class Gold(object):
 		return (1.5 - 1.3*x) + 1j*(1.9 + 4.6*x)
 
 def spectral():
-	"""Polychromatic rays, dispersive metal: the table of the model at one wavelength as the grey proposal."""
+	"""Hyperspectral rays, dispersive metal: the table of the model at one wavelength as the grey proposal."""
 	out = []
 	wl = N.linspace(400e-9, 1000e-9, 13)
 	for alpha in (.15,):

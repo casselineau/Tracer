@@ -1,8 +1,8 @@
 """
-Polychromatic rays: each ray carries a spectrum instead of a single wavelength.
+Hyperspectral rays: each ray carries a spectrum instead of a single wavelength.
 
 Model:
-- A polychromatic RayBundle has one wavelength grid for all its rays, the bundle attribute
+- A hyperspectral RayBundle has one wavelength grid for all its rays, the bundle attribute
   ``spectral_grid`` (1D, increasing), and a per-ray property ``spectra`` of shape
   (len(spectral_grid), n_rays): the spectral power of each ray at the grid nodes.
 - Spectra are piecewise linear in wavelength between the grid nodes, and the ray energy is their
@@ -11,14 +11,14 @@ Model:
   linear spectra, so the energy is unchanged: grids can be refined on the fly, e.g. when an optics
   whose property is tabulated on its own wavelengths is met (see refine()), or when bundles with
   different grids are concatenated.
-- Polychromatic rays share one path: at non-dispersive optics only the spectral power changes at
+- Hyperspectral rays share one path: at non-dispersive optics only the spectral power changes at
   each interaction. Dispersive optics (refractive indices depending on wavelength) collapse the
   rays to one wavelength (smooth interfaces) or weight each node for a shared sampled direction
   (rough interfaces): see tracer.dispersion.
 """
 import numpy as N
 
-def is_polychromatic(bundle):
+def is_hyperspectral(bundle):
 	"""True if the bundle carries spectra on a spectral grid."""
 	return getattr(bundle, 'spectral_grid', None) is not None and bundle.has_property('spectra')
 
@@ -76,7 +76,7 @@ def integrate(spectra, grid):
 
 def common_grid(bundles):
 	"""
-	Merged grid of polychromatic bundles (None if none is polychromatic), see union_grid().
+	Merged grid of hyperspectral bundles (None if none is hyperspectral), see union_grid().
 	"""
 	grids = [b.spectral_grid for b in bundles if getattr(b, 'spectral_grid', None) is not None]
 	return union_grid(grids) if grids else None
@@ -91,14 +91,14 @@ def union_grid(grids):
 	tol = 1e-9*(hi - lo)
 	for g in grids[1:]:
 		if abs(g[0] - lo) > tol or abs(g[-1] - hi) > tol:
-			raise ValueError('Polychromatic bundles with different wavelength ranges ([%g, %g] and [%g, %g]) '
+			raise ValueError('Hyperspectral bundles with different wavelength ranges ([%g, %g] and [%g, %g]) '
 				'cannot be joined; give them a common grid.' % (lo, hi, g[0], g[-1]))
 	return merge_grids(*grids, within=(lo, hi))
 
 def refine(bundle, wavelengths):
 	"""
 	Add the given wavelengths (e.g. those an optics property is tabulated on) to the grid of a
-	polychromatic bundle, within its range, and resample its spectra in place. Lossless.
+	hyperspectral bundle, within its range, and resample its spectra in place. Lossless.
 
 	Returns the bundle's (new) grid.
 	"""

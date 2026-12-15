@@ -97,7 +97,7 @@ class NEE(object):
 		f_cos(w), pdf_bsdf(w) - for directions w (3 by n) towards the lights: the (adjoint) BSDF
 			times |cos| of the hits, relative to the throughput of the rays (their energy), and the
 			density with which the optics would have sampled w. f_cos may be spectral: shape
-			(len(rays.spectral_grid), n) for polychromatic rays.
+			(len(rays.spectral_grid), n) for hyperspectral rays.
 		"""
 		n = len(selector)
 		if not n:

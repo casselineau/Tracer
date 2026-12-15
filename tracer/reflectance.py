@@ -10,9 +10,9 @@ A reflection is decomposed into three independent parts:
 - a normal model: the normals used for the reflection (None for the ideal normals, or SlopeError).
 
 Spectral convention: a "factor" applied to the incident energy is a scalar, an array (n,) (one value
-per ray: grey, or at the wavelength of each ray) or, for polychromatic rays (see tracer.spectral), an
+per ray: grey, or at the wavelength of each ray) or, for hyperspectral rays (see tracer.spectral), an
 array (n_wl, n) on the wavelength grid of the hit (Hit.grid). Parts depending on wavelength declare the
-wavelengths they are tabulated on (attribute wavelengths), with which the grid of polychromatic rays is
+wavelengths they are tabulated on (attribute wavelengths), with which the grid of hyperspectral rays is
 refined (lossless) before evaluation.
 """
 import copy
@@ -30,7 +30,7 @@ class Hit(object):
 	rays, selector - the incoming bundle and the indices of the hitting rays.
 	directions, normals - 3 by n incident directions and (ideal) surface normals.
 	energy - incident energy of the hitting rays.
-	polychromatic - True if the rays carry spectra; grid and spectra are then the (possibly refined)
+	hyperspectral - True if the rays carry spectra; grid and spectra are then the (possibly refined)
 		wavelength grid and the incident spectra on it, (len(grid), n).
 	"""
 	def __init__(self, geometry, rays, selector):
@@ -41,14 +41,14 @@ class Hit(object):
 		self.directions = rays.get_directions(selector)
 		self.normals = geometry.get_normals()
 		self.energy = rays.get_energy(selector)
-		self.polychromatic = spectral.is_polychromatic(rays)
-		self.grid = rays.spectral_grid if self.polychromatic else None
-		self.spectra = rays.get_spectra(selector) if self.polychromatic else None
+		self.hyperspectral = spectral.is_hyperspectral(rays)
+		self.grid = rays.spectral_grid if self.hyperspectral else None
+		self.spectra = rays.get_spectra(selector) if self.hyperspectral else None
 		self.refined = False
 
 	def refine(self, wavelengths):
-		"""Refine the grid of polychromatic rays with tabulated wavelengths (within the grid's range)."""
-		if not self.polychromatic or wavelengths is None or not len(wavelengths):
+		"""Refine the grid of hyperspectral rays with tabulated wavelengths (within the grid's range)."""
+		if not self.hyperspectral or wavelengths is None or not len(wavelengths):
 			return
 		grid = self.grid
 		new = spectral.merge_grids(grid, wavelengths, within=(grid[0], grid[-1]))
@@ -65,7 +65,7 @@ class Hit(object):
 		sub.directions = self.directions[:,mask]
 		sub.normals = self.normals[:,mask] if N.ndim(self.normals) == 2 and self.normals.shape[1] == self.n else self.normals
 		sub.energy = self.energy[mask]
-		if self.polychromatic:
+		if self.hyperspectral:
 			sub.spectra = self.spectra[:,mask]
 		return sub
 
@@ -86,10 +86,10 @@ class Hit(object):
 	def evaluate(self, func, *per_ray):
 		"""
 		Evaluate a spectral property func(wavelengths, *per_ray) with flat array arguments:
-		on the grid for polychromatic rays, returned as (len(grid), n), or at the wavelength of each
+		on the grid for hyperspectral rays, returned as (len(grid), n), or at the wavelength of each
 		ray, returned as (n,). per_ray - arrays (n,) of other arguments (e.g. incidence angles).
 		"""
-		if self.polychromatic:
+		if self.hyperspectral:
 			n_wl = len(self.grid)
 			lambdas = N.repeat(self.grid, self.n)
 			args = [N.tile(a, n_wl) for a in per_ray]
@@ -246,7 +246,7 @@ class AngularSpectral(object):
 
 	def reflected_fraction(self, hit):
 		thetas = hit.incidence_angles()
-		if hit.polychromatic:
+		if hit.hyperspectral:
 			return 1. - self.absorptance_grid(thetas, hit.grid)
 		return 1. - self.absorptance(thetas, hit.wavelengths())
 
@@ -525,7 +525,7 @@ def outgoing(hit, factor, **props):
 	"""
 	factor = N.asarray(factor, dtype=float)
 	rays, selector = hit.rays, hit.selector
-	if hit.polychromatic and (factor.ndim == 2 or hit.refined):
+	if hit.hyperspectral and (factor.ndim == 2 or hit.refined):
 		spectra = hit.spectra*(factor if factor.ndim == 2 else N.broadcast_to(factor, (hit.n,)))
 		return rays.inherit(selector, energy=spectral.integrate(spectra, hit.grid), spectra=spectra,
 			spectral_grid=hit.grid, parents=selector, **props)

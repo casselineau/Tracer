@@ -29,7 +29,7 @@ then save_image(encode(mean_rgb), filename). See tracer.backward.color. For rend
 color_only=True keeps only the XYZ per pixel instead of the spectra (len(grid)/3 times less
 memory for the result); keep the spectra for radiative transfer studies.
 
-Spectral sensors (spectral_grid=) carry polychromatic throughputs (see tracer.spectral) and weight
+Spectral sensors (spectral_grid=) carry hyperspectral throughputs (see tracer.spectral) and weight
 emitters with a spectrum by it: Batch.spectral holds the spectral densities per bin. Monochromatic
 sensors (wavelength=) give the spectral densities at one wavelength, with wavelength-dependent
 optics evaluated there. Dispersive refraction also works with spectral sensors, in one pass:
@@ -57,7 +57,7 @@ the periodic boundaries): the rays carry the scattering coefficient of their med
 sensors take a scat_coeff argument, 0 (a clear medium) by default. The scattering events are
 reciprocal (wavelength-independent coefficient, symmetric Henyey-Greenstein phase function) and are
 traced as delta interactions: no next-event estimation at them, and the caustic split counts them as
-delta on both sides. Polychromatic rays scatter with their whole spectrum.
+delta on both sides. Hyperspectral rays scatter with their whole spectrum.
 
 Limitations: NEE shadow rays treat any surface as opaque (light through transparent or refractive
 surfaces is still found by the paths, or light traced with the caustic split), so there is no

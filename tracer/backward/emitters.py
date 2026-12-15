@@ -13,7 +13,7 @@ An emitter can be
 
 Spectra: spectrum=(wavelengths, values) gives the relative spectral distribution of the
 radiance (normalised internally to a unit integral): the spectral radiance is radiance*s(lambda).
-Without spectrum the emitter is grey: it scores the energy of polychromatic rays, and its forward
+Without spectrum the emitter is grey: it scores the energy of hyperspectral rays, and its forward
 rays have no wavelength information.
 
 Emitters at infinity (at_infinity = True: directional, environment) are scored on the rays
@@ -67,15 +67,15 @@ class Emitter(object):
 		raise NotImplementedError("%s has no forward source" % type(self).__name__)
 
 	def _with_spectrum(self, bundle, spectral_grid):
-		"""Polychromatic forward rays: the emitter spectrum on spectral_grid (refined with it)."""
+		"""Hyperspectral forward rays: the emitter spectrum on spectral_grid (refined with it)."""
 		if spectral_grid is None:
 			return bundle
 		if self.spectrum is None:
-			raise ValueError('A grey emitter has no spectrum to give polychromatic rays')
-		from tracer.sources import make_polychromatic
+			raise ValueError('A grey emitter has no spectrum to give hyperspectral rays')
+		from tracer.sources import make_hyperspectral
 		wl, s = self.spectrum
 		grid = spectral.merge_grids(spectral_grid, wl, within=(spectral_grid[0], spectral_grid[-1]))
-		return make_polychromatic(bundle, grid, N.interp(grid, wl, s, left=0., right=0.))
+		return make_hyperspectral(bundle, grid, N.interp(grid, wl, s, left=0., right=0.))
 
 class SurfaceSampler(object):
 	"""
@@ -185,7 +185,7 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 	def forward_bundle(self, num_rays, spectral_grid=None):
 		"""
 		Emitted rays: uniform on the surface, directions following the radiance profile.
-		spectral_grid - for an emitter with a spectrum: polychromatic rays on this grid.
+		spectral_grid - for an emitter with a spectrum: hyperspectral rays on this grid.
 		"""
 		positions, normals, area = self.surface.sample(num_rays)
 		if self.side == 'back':

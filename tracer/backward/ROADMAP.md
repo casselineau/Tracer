@@ -1,7 +1,7 @@
 # Backward tracing: rendering roadmap
 
 What still needs doing for better rendering with `tracer.backward`. Updated 2026-12-12 (second pass: most items done), after
-merging `reflectance-brdf` (composable reflective optics, BRDFs/BSDFs, polychromatic proxies) into
+merging `reflectance-brdf` (composable reflective optics, BRDFs/BSDFs, hyperspectral proxies) into
 `backward-tracing`. Both branches already contained `polychromatic-spectra`.
 
 Doc with renders and measurements: "Backward tracing in Tracer"
@@ -20,7 +20,7 @@ Doc with renders and measurements: "Backward tracing in Tracer"
   0.014 forward, 0.281 ± 0.083 backward), so the delta fallback is correct for reciprocal BRDFs.
 - [x] **NEE for the BRDFs (2026-12-12).** `CookTorranceBRDF`, `BRDFTable` (including MERL tables
   with exact weights), `MERLSampler` and `BSDFTable` now have `value(theta_i, o, wavelength)` and
-  `pdf(theta_i, o, wavelength, polychromatic)`. `ReflectorAdapter` uses them for NEE with MIS.
+  `pdf(theta_i, o, wavelength, hyperspectral)`. `ReflectorAdapter` uses them for NEE with MIS.
   - The densities are exact for the tables, MERL and BSDF tables: each sampled ray's weight is
     value·cos/pdf to rounding (`TestDensities`). For `interpolation='nodes'` they are the expected
     mixture over the nodes. For Cook-Torrance with a Lambertian lobe they are the mixture of the two
@@ -32,7 +32,7 @@ Doc with renders and measurements: "Backward tracing in Tracer"
     remaining weight off BSDF-sampled paths.
   - Lamp-floor scene, 8 × 20 000 rays: backward agrees with forward for all of them, with an
     interval 2.6–85× narrower than BSDF sampling alone (`test_brdf_nee`,
-    `test_brdf_nee_reduces_variance`). Polychromatic and monochromatic sensors agree with a grey
+    `test_brdf_nee_reduces_variance`). Hyperspectral and monochromatic sensors agree with a grey
     Cook-Torrance at each wavelength's index (`test_spectral_brdf`). Spectral tables use the
     'mean' proxy density, as their sampling does.
 - [x] **`RoughRefractiveHomogenous` (2026-12-12):** `RoughRefractiveAdapter`, NEE on both sides.
@@ -82,14 +82,14 @@ Doc with renders and measurements: "Backward tracing in Tracer"
 
 ## Spectral and colour
 
-- [x] **Dispersion with polychromatic rays (2026-12-14).** Unbiased, allowed in exact mode
+- [x] **Dispersion with hyperspectral rays (2026-12-14).** Unbiased, allowed in exact mode
   (`tracer/dispersion.py`). It replaces hero-wavelength sampling: proxy sampling with a mixture
   proxy is its full-spectrum form.
   1. Smooth dispersive glass (`Refractive`, `RefractiveAbsorbant` with material callables):
      wavelength collapse. Node j is drawn with probability w_j S_j/E, and the spectrum becomes
      E/w_j at node j only. Energy is kept exactly, E[S'] = S, and a collapsed ray keeps its node at
      later interfaces. Absorption is computed per node in dispersive media. Scattering media still
-     refuse polychromatic rays.
+     refuse hyperspectral rays.
   2. Rough dispersive glass: new `RoughRefractive(material_1, material_2, alpha)`. One direction
      is sampled per ray, with the indices of a node drawn ∝ w_k S_k. Node k is weighted
      f_k|cos|/p_mix, with p_mix = Σ c_m p_m (balance heuristic over wavelengths). Wrong-side
@@ -100,7 +100,7 @@ Doc with renders and measurements: "Backward tracing in Tracer"
      - Snell directions and tags per node, exact.
      - Fresnel transmittance per node within 1.6σ.
      - Rough angular distributions per node match monochromatic rays (|z| ≤ 2.1).
-     - Glass ball over striped lamps: polychromatic vs one monochromatic camera per node, for smooth,
+     - Glass ball over striped lamps: hyperspectral vs one monochromatic camera per node, for smooth,
        rough and rough + caustic split, all agree. A non-dispersive mutant fails the test (12
        pixels over 3.5σ at the first node).
      - Prism 480 × 270, about equal time (295 s vs 254 s): colour means agree within 0.3 %, but the
@@ -130,7 +130,7 @@ Doc with renders and measurements: "Backward tracing in Tracer"
   31-pass reference: mean −0.05, sd 1.09, as without stratification. Single-wavelength tracing stays
   about 3× more efficient inside the glass (was 5.8×). Ball test, spp 120, 4 nodes: per-node
   variance 2.4× lower (`test_smooth_stratified`, `TestCollapse.test_stratified`).
-- [x] **Reflect before collapse (2026-12-15), `Refractive._polychromatic_refraction`.** The
+- [x] **Reflect before collapse (2026-12-15), `Refractive._hyperspectral_refraction`.** The
   reflected direction is the same for every wavelength, so only refracted rays are collapsed.
   Fresnel R_k at every node; reflection with probability P = the ray's reflected energy share,
   reflected spectrum S R/P (whole spectrum), refracted S (1 - R)/(1 - P) then collapsed (stratified
@@ -155,10 +155,10 @@ Doc with renders and measurements: "Backward tracing in Tracer"
   both sides. Checks: scattering glass slab (optical depth 1, g = 0.5), forward = backward
   (`test_scattering_slab`); scattering ball with and without the caustic split (8 % of the image
   light traced) agree (`test_scattering_caustic_split`).
-- [x] **Polychromatic rays in scattering media with dispersive interfaces.** No longer refused:
+- [x] **Hyperspectral rays in scattering media with dispersive interfaces.** No longer refused:
   scattered rays keep their spectrum, the rays reaching the interface are collapsed. Fixed the
   indexing of the collapsed spectra when only part of the rays reach the interface
-  (`test_scattering_medium` in tests/test_dispersion.py; polychromatic vs per-node monochromatic
+  (`test_scattering_medium` in tests/test_dispersion.py; hyperspectral vs per-node monochromatic
   slab, `test_dispersive_scattering_slab`).
 - [ ] NEE inside media: shadow rays through the medium's boundary (index-matched boundaries,
   transmittance exp(-mu_s d) along the shadow ray) and phase-function NEE at scattering vertices.

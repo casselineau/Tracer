@@ -1,6 +1,6 @@
 # Tests of the composable reflective optics (tracer.reflectance, optics_callables.Reflector) and of the
 # BRDFs/BSDFs of tracer.brdf (Cook-Torrance, rough dielectric, tables, MERL files), for rays with one wavelength each and
-# polychromatic rays. Uses the flat-surface helpers of test_optics_callables.
+# hyperspectral rays. Uses the flat-surface helpers of test_optics_callables.
 
 import unittest
 import numpy as N
@@ -13,7 +13,7 @@ import os, tempfile
 from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable, fresnel_dielectric, read_merl, merl_lookup, MERLBRDF, MERLSampler
 from ray_trace_utils.sampling import BDRF_distribution
 from tests.test_optics_callables import incoming, hit, StubMaterial
-from tests.test_polychromatic import poly
+from tests.test_hyperspectral import poly
 
 class LinearDispersion(object):
 	"""Material with a refractive index varying linearly with wavelength, absorbing beyond 700 nm."""
@@ -60,8 +60,8 @@ class TestReflector(BRDFTestCase):
 				N.testing.assert_array_equal(outs[0].get_energy(), outs[1].get_energy())
 
 	def test_accountant_classes(self):
-		for name in ('ReflectorReceiver', 'ReflectorPolychromaticAbsorber', 'CookTorranceDetector',
-				'CookTorrancePolychromaticAbsorber', 'TabulatedBRDFReceiver', 'LambertianReceiver'):
+		for name in ('ReflectorReceiver', 'ReflectorHyperspectralAbsorber', 'CookTorranceDetector',
+				'CookTorranceHyperspectralAbsorber', 'TabulatedBRDFReceiver', 'LambertianReceiver'):
 			self.assertTrue(hasattr(oc, name), name)
 
 	def test_one_sided(self):
@@ -127,11 +127,11 @@ class TestCookTorrance(BRDFTestCase):
 			bund, out = run(oc.Reflector(distribution=ct), N.full(self.n, .5), wavelengths=N.full(self.n, wl))
 			self.assert_mean(out.get_energy(), ct.DHR(.5, wl))
 
-	def test_polychromatic(self):
+	def test_hyperspectral(self):
 		ct = CookTorranceBRDF(material=LinearDispersion(), alpha=.3, R_lam=.02)
 		bund = poly(N.full(self.n, .5), grid=N.linspace(400e-9, 1000e-9, 7), shape=N.ones(7))[0]
 		gm, sel = hit(bund)
-		out = oc.CookTorrancePolychromaticAbsorber(material=LinearDispersion(), alpha=.3, R_lam=.02)
+		out = oc.CookTorranceHyperspectralAbsorber(material=LinearDispersion(), alpha=.3, R_lam=.02)
 		outg = out(gm, bund, sel)
 		N.testing.assert_allclose(outg.get_energy(), spectral.integrate(outg.get_spectra(), outg.spectral_grid))
 		incident = spectral.resample(bund.get_spectra(), bund.spectral_grid, outg.spectral_grid)
@@ -181,7 +181,7 @@ class TestBRDFTable(BRDFTestCase):
 			bund, out = run(oc.TabulatedBRDF(table=tab), N.full(100000, th))
 			self.assert_mean(out.get_energy(), ct.DHR(th, n_theta=1000, n_phi=1000))
 
-	def test_exact_weights_polychromatic(self):
+	def test_exact_weights_hyperspectral(self):
 		"""Grey proposal, dispersive target: each grid wavelength gets the model's own DHR."""
 		gold = CookTorranceBRDF(material=LinearDispersion(), alpha=.3)
 		grey = CookTorranceBRDF(m=1.6 + .2j, alpha=.3)
@@ -216,7 +216,7 @@ class TestBRDFTable(BRDFTestCase):
 			self.assert_mean(out.get_energy(), self.quadrature_DHR(self.lobe, th))
 
 	def test_exact_weights_spectral_function(self):
-		"""A function with a wavelength parameter gets each grid wavelength (polychromatic rays)."""
+		"""A function with a wavelength parameter gets each grid wavelength (hyperspectral rays)."""
 		rho = lambda wl: .3 + .5*(wl - 400e-9)/600e-9
 		spectral = lambda theta_i, theta_r, phi, wavelength: rho(wavelength)*self.lobe(theta_i, theta_r, phi)
 		grid = N.linspace(0., 1.4, 8), N.linspace(0., N.pi/2., 31), N.linspace(0., N.pi, 31)
@@ -278,8 +278,8 @@ class TestBRDFTable(BRDFTestCase):
 					if interp == 'exact':
 						N.testing.assert_allclose(out.get_energy(), tab.DHR(.55, wl))
 
-	def test_polychromatic_mean(self):
-		"""Polychromatic rays, sampled from the spectral mean of the table: unbiased at every wavelength."""
+	def test_hyperspectral_mean(self):
+		"""Hyperspectral rays, sampled from the spectral mean of the table: unbiased at every wavelength."""
 		grid = N.linspace(400e-9, 1000e-9, 13)
 		tab = self.spectral_table(proxy='mean')
 		bund = poly(N.full(self.n, .55), grid=grid, shape=N.ones(13))[0]
@@ -351,7 +351,7 @@ class TestRoughDielectric(BRDFTestCase):
 		self.assertGreater(N.mean(N.abs(sin_t - N.sin(.7)/1.5) < 1e-3), .99)
 		self.assertAlmostEqual(refr.mean(), 1. - fresnel_dielectric(N.cos(.7), 1., 1.5), delta=.01)
 
-	def test_polychromatic(self):
+	def test_hyperspectral(self):
 		bund = poly(N.full(20000, .5), ref_index=N.ones(20000))[0]
 		gm, sel = hit(bund)
 		out = oc.RoughRefractiveHomogenous(1., 1.5, alpha=.2)(gm, bund, sel)
@@ -501,8 +501,8 @@ class TestDensities(BRDFTestCase):
 		t, b, n, cos_i = rf.local_frames(h.directions, h.normals)
 		o = N.array([N.sum(dirs*t, 0), N.sum(dirs*b, 0), N.sum(dirs*n, 0)])
 		th = N.arccos(cos_i)
-		wl, column = (h.grid, h.grid[:,None]) if h.polychromatic else ((h.wavelengths(),)*2 if dist.spectral else (None, None))
-		p = dist.pdf(th, o, wl, h.polychromatic)
+		wl, column = (h.grid, h.grid[:,None]) if h.hyperspectral else ((h.wavelengths(),)*2 if dist.spectral else (None, None))
+		p = dist.pdf(th, o, wl, h.hyperspectral)
 		est = N.where(p > 0., dist.value(th, o, column)*N.abs(o[2])/N.where(p > 0., p, 1.), 0.)
 		if exact:
 			N.testing.assert_allclose(est, w, rtol=1e-9, atol=1e-12)
@@ -515,7 +515,7 @@ class TestDensities(BRDFTestCase):
 		S = N.sqrt(1. - CZ**2)
 		oq = N.array([S*N.cos(PQ), S*N.sin(PQ), CZ]).reshape(3, -1)
 		W = (wx[:,None]*wx[None,:]*N.pi).ravel()
-		pol = h.polychromatic
+		pol = h.hyperspectral
 		total = N.sum(dist.pdf(N.full(oq.shape[1], .6), oq, h.grid if pol else N.full(oq.shape[1], 550e-9), pol)*W)
 		return total
 
