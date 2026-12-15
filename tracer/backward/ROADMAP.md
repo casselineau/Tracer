@@ -141,10 +141,6 @@ Doc with renders and measurements: "Backward tracing in Tracer"
 - [ ] Colour-weighted collapse: draw the node in proportion to S_k times the colour matching
   functions for colour renders. Unbiased (any p_k > 0 where S_k > 0), but the rays no longer keep
   their energy, so a rendering option.
-- [ ] Spectral splatting at the camera (discussed 2026-12-15): follow one colour through the glass to
-  the first non-delta point, then give the other colours to the pixels that see that point. Exact
-  only with the per-colour solve of the specular chain and the sample-count (Jacobian) weight; a
-  locally flat version would be a rendering option.
 - [x] `color_only=True`: XYZ per pixel for renders (74bc3c2). Keep full spectra as the default
   for radiative transfer studies.
 
