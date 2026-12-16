@@ -44,35 +44,30 @@ for sources, terms and citations.
 
 Installation
 ------------
-LINUX:
-Tested under Ubuntu 22 (running as WSL)
+LINUX (tested under Ubuntu 24.04, also running as WSL):
 
-1) Prepare Linux: sudo apt update && sudo apt upgrade
-2) Setup python environment
-2.1) sudo apt install python3-venv
-2.2) Create virtual environment: python3 -m venv .venv
-2.3) Activate virtual environment: source ./.venv/bin/activate
+1) Get Tracer: git clone https://github.com/casselineau/Tracer && cd Tracer
+2) Run the installer, which creates a virtual environment in .venv and installs Tracer in it:
+   - Headless: ./install.sh
+   - With the 3D viewer (installs Coin3D/pivy and PySide2 from apt, asks for sudo): ./install.sh --viz
+   - For development (code changes apply without reinstalling): add --dev
+   ./install.sh --help lists the other options.
+3) Activate the environment: source .venv/bin/activate
 
-3) (Optional) Install visualisation-dependencies (not required if running headless)
-3.1) Install build dependencies: sudo apt install build-essential cmake
-3.2) Install coin3d dependencies: sudo apt install libboost-all-dev xorg-dev libglu1-mesa-dev
-3.3) Install coin3d
-3.3.1) git clone --recurse-submodules https://github.com/coin3d/coin coin
-3.3.2) sudo cmake -Hcoin -Bcoin_build -DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_BUILD_TYPE=Release -DCOIN_BUILD_DOCUMENTATION=OFF
-3.3.3) sudo cmake --build coin_build --target all --config Release -- -j4
-3.3.4) sudo cmake --build coin_build --target install --config Release -- -j4
-3.4) Install pivy: sudo apt install python3-pivy
-3.5) Allow access to global pivy package:
-3.5.1) nano ./.venv/pyvenv.cfg
-3.5.2) Change: 'include-system-site-packages = false' to 'include-system-site-packages = true'
+Do not also put the Tracer folder on PYTHONPATH: Python would import the source tree there
+instead of the installed package (the installer warns about this).
 
-4) Clone Tracer repository
-git clone https://github.com/casselineau/Tracer
-cd Tracer
+pip only (no viewer):
+   pip install .                 core: numpy, scipy, shapely
+   pip install ".[all]"          adds matplotlib (plots), pathos (multiprocessing) and
+                                 PyYAML (refractiveindex.info importer)
+The 3D viewer's pivy and PySide2 are not on PyPI: use install.sh --viz or your distribution's
+packages (python3-pivy, python3-pyside2.*).
 
-5) Install python requirements from Tracer
-5.1) Headless: pip install -r requirements_headless.txt
-5.2) With visualisation: pip install -r requirements.txt
+Materials from refractiveindex.info (downloaded once, then cached):
+   from ray_trace_utils.refractiveindex_info import get_from_refractiveindex
+   silver = get_from_refractiveindex('main', 'Ag', 'Johnson')
+   m = silver.m(wavelengths)   # wavelengths in m, m = n + ik
 
 
 WINDOWS:
