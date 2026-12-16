@@ -36,6 +36,12 @@ Current capablilities:
 
 Open-source python magic happens: if you want to do something, you can do it.
 
+Material data
+-------------
+The optical constants in ray_trace_utils/ come from third parties (Sopra N&K database,
+refractiveindex.info) and are not under Tracer's GPL license: see ray_trace_utils/DATA_NOTICE.md
+for sources, terms and citations.
+
 Installation
 ------------
 LINUX:
