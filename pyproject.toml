@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "Tracer"
+version = "0.2"
+description = "General ray-tracing library in Python"
+readme = {file = "README", content-type = "text/plain"}
+authors = [{name = "The Tracer developers"}]
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "scipy",
+    "shapely>=2.0",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+
+[project.optional-dependencies]
+# 3D viewer (pivy/Coin3D, PySide2) is not on PyPI: install.sh --viz sets it up from apt.
+plot = ["matplotlib"]
+mp = ["pathos"]
+materials = ["pyyaml"]
+all = ["matplotlib", "pathos", "pyyaml"]
+test = ["pytest", "matplotlib", "pyyaml"]
+
+[project.urls]
+Homepage = "https://github.com/casselineau/Tracer"
+
+[tool.setuptools.packages.find]
+include = ["tracer", "tracer.*", "ray_trace_utils", "ray_trace_utils.*"]
+
+[tool.setuptools.package-data]
+ray_trace_utils = [
+    "Sopra_Data/*.txt",
+    "Sopra_Data/README.TXT",
+    "other_material_data/*.csv",
+    "DATA_NOTICE.md",
+]
