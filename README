@@ -59,8 +59,7 @@ instead of the installed package (the installer warns about this).
 
 pip only (no viewer):
    pip install .                 core: numpy, scipy, shapely
-   pip install ".[all]"          adds matplotlib (plots), pathos (multiprocessing) and
-                                 PyYAML (refractiveindex.info importer)
+   pip install ".[all]"          adds matplotlib (plots) and PyYAML (refractiveindex.info importer)
 The 3D viewer's pivy and PySide2 are not on PyPI: use install.sh --viz or your distribution's
 packages (python3-pivy, python3-pyside2.*).
 

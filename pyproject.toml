@@ -25,9 +25,8 @@ classifiers = [
 [project.optional-dependencies]
 # 3D viewer (pivy/Coin3D, PySide2) is not on PyPI: install.sh --viz sets it up from apt.
 plot = ["matplotlib"]
-mp = ["pathos"]
 materials = ["pyyaml"]
-all = ["matplotlib", "pathos", "pyyaml"]
+all = ["matplotlib", "pyyaml"]
 test = ["pytest", "matplotlib", "pyyaml"]
 
 [project.urls]
