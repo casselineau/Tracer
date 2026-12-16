@@ -115,6 +115,10 @@ class TestPages(unittest.TestCase):
 		self.assertFalse(N.isnan(m[0]))
 		self.assertTrue(N.isnan(m[1]))
 
+	def test_out_of_range_keeps_k(self):
+		mat = RefractiveIndexInfoMaterial(yaml.safe_load(TABULATED_NK))
+		N.testing.assert_allclose(mat.m(N.array([0.6e-6, 1e-6]))[0], 1.5+3j)
+
 
 @unittest.skipIf(yaml is None, 'PyYAML not installed')
 class TestDownloadAndCache(unittest.TestCase):
