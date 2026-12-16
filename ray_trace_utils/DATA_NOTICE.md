@@ -18,13 +18,19 @@ cite the original measurements.
   (sopra-sa.com, sspectra.com) are no longer online. The data is included
   here as freely distributed reference data. The rights holders may ask
   for it to be removed.
-- **Quality:** the original provenance of each file is not documented.
-  Check against primary sources before relying on a value.
+- **Index:** `Sopra_Data/README.TXT` lists each file's material, formula,
+  wavelength range and description. Some entries are compilations from
+  published handbooks: `AL2O3P`, for example, is marked as Palik data.
+- **Quality:** the original provenance of each file is not documented, and
+  the index flags inconsistencies in a few entries (marked `*`). Check
+  against primary sources before relying on a value.
 
 ## `other_material_data/`
 
 These files come from the refractiveindex.info database, which is in the
-public domain (CC0 1.0 Universal, M. N. Polyanskiy).
+public domain (CC0 1.0 Universal, M. N. Polyanskiy). Its `permission.txt`
+states: "You can copy, modify and distribute refractiveindex.info
+database, even for commercial purposes, all without asking permission."
 
 - **Database citation:** M. N. Polyanskiy, "Refractiveindex.info database
   of optical constants", *Sci. Data* 11, 94 (2024),
@@ -49,6 +55,13 @@ These are published model coefficients, taken from refractiveindex.info
   (1965).
 - `Cu`, `Al`, `Ti` Lorentz-Drude: A. D. Rakic, A. B. Djurisic,
   J. M. Elazar, M. L. Majewski, *Appl. Opt.* 37, 5271-5283 (1998).
+
+## Downloaded on demand
+
+`ray_trace_utils/refractiveindex_info.py` downloads pages from the
+refractiveindex.info database (CC0) at run time and caches them locally.
+No data from it is distributed with Tracer. Each material's references
+are kept in its `references` attribute.
 
 ## Not distributed
 
