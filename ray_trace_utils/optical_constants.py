@@ -52,7 +52,7 @@ class optical_material(object):
 				print (self.l_min, self.l_max)
 				print (l_low, l_high)
 				valid = N.logical_and(lambdas>=self.l_min, lambdas<=self.l_max)
-				data = N.ones(len(lambdas))*N.nan
+				data = N.full(len(lambdas), N.nan, dtype=complex)
 				data[valid] = prop(self, lambdas[valid])
 				return data
 			return prop(self, lambdas)

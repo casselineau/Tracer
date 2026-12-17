@@ -1,3 +1,3 @@
-recursive-include docs *.txt *.rst
+include LICENSE README pyproject.toml install.sh
+include ray_trace_utils/DATA_NOTICE.md
 recursive-include examples *.py
-include LICENSE
