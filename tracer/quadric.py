@@ -30,8 +30,12 @@ class QuadricGM(GeometryManager):
 
     _prm_tol - candidate intersections closer than this to the ray vertex
         are discarded.
+    _root_rtol - candidate intersections whose relative error, from the rounding
+        of the local ray vertices and directions, may exceed this are discarded
+        (see _well_conditioned()). Unit-free: it depends on angles and ratios only.
     """
     _prm_tol = 1e-6
+    _root_rtol = 1e-6
     _inside_local = None # no clipping
 
     def _on_surface(self, points):
@@ -61,7 +65,10 @@ class QuadricGM(GeometryManager):
         # Gets the relevant A, B, C from whichever quadric surface, see [1]
         A, B, C = self.get_ABC(v, d)
         delta = B**2 - 4.*A*C
-        inters = N.flatnonzero(delta >= 1e-6)
+        # Real roots. (An absolute threshold here depends on the length unit: delta >= 1e-6
+        # dropped a quarter of the rays hitting a 1 mm sphere in a scene in metres.) Roots
+        # that the rounded inputs do not determine are discarded below.
+        inters = N.flatnonzero(delta >= 0.)
         if len(inters) == 0:
             return params
         A = A[inters]
@@ -88,15 +95,47 @@ class QuadricGM(GeometryManager):
         hits[1,quad] = C[quad]/q
 
         valid = hits > self._prm_tol
+        # Local coordinates of both candidates, 2 by 3 by k
+        vi, di = v[:,inters], d[:,inters]
         if self._inside_local is not None:
-            # Local coordinates of both candidates, 2 by 3 by k
-            coords = v[:,inters] + d[:,inters]*hits[:,None,:]
+            coords = vi + di*hits[:,None,:]
             valid &= self._inside_local(coords)
+        # Only the candidate that would be used is checked: the second where valid, then
+        # the first where the second is not (see _well_conditioned()).
+        for k in (1, 0):
+            c = N.flatnonzero(valid[k] if k == 1 else (valid[0] & ~valid[1]))
+            if len(c):
+                vc, dc, tc = vi[:,c], di[:,c], hits[k,c]
+                valid[k,c] = self._well_conditioned(vc, dc, tc, vc + dc*tc)
 
         # Use the second candidate if valid, otherwise the first one if valid.
         hit = valid[0] | valid[1]
         second = valid[1][hit]
         params[inters[hit]] = N.where(second, hits[1,hit], hits[0,hit])
         return params
+
+    def _well_conditioned(self, v, d, t, pts):
+        """
+        Candidates whose parametric position is determined by the local rays to a relative
+        precision _root_rtol. With F the quadric's implicit function, A t**2 + B t + C =
+        F(v + t d): rounding errors of v and d (relative eps) move a root t by about
+        eps |grad F| (|v| + |t| |d|) / |grad F . d|, that is, relative to t,
+        eps (1 + |v|/(|t| |d|)) / cos(angle between the ray and the normal).
+        This discards rays grazing the surface within ~eps/_root_rtol radians, and roots
+        that only exist through rounding (e.g. a ray parallel to a cylinder's axis, whose A
+        is then of order eps**2, hit at ~1/eps**2).
+
+        Arguments: v, d - local vertices and directions (3 by k); t - candidate parameters
+        (k); pts - candidate points (3 by k).
+        Returns: a boolean array (k).
+        """
+        eps = N.finfo(float).eps
+        dot = lambda a, b: a[0]*b[0] + a[1]*b[1] + a[2]*b[2] # faster than N.sum(a*b, axis=0)
+        dd = dot(d, d)
+        n = self._normals_local(pts, d)
+        with N.errstate(divide='ignore', invalid='ignore'):
+            # rel <= tol, squared: eps**2 (1 + |v|/(t|d|))**2 |n|**2 |d|**2 <= tol**2 (n.d)**2
+            lhs = (eps*(1. + N.sqrt(dot(v, v)/dd)/N.abs(t)))**2*dot(n, n)*dd
+            return lhs <= self._root_rtol**2*dot(n, d)**2
 
 # vim: et:ts=4
