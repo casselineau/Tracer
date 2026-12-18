@@ -130,6 +130,15 @@ def resolution_pair(resolution, default=40, factors=(1, 1), minimum=1):
 			raise ValueError('a resolution is a number or a pair of numbers, not %r' % (resolution,))
 	return max(n[0], minimum), max(n[1], minimum)
 
+def _mul_transposed(R, x):
+	"""
+	R.T x for a 3 by 3 R and 3 by n x, each component summed left to right, element by element.
+	Not N.dot(): BLAS sums in an order (and with fused multiply-adds) that depends on n and on
+	the build, so a ray's local coordinates would depend on the other rays of its bundle. Compiled
+	kernels (tracer.warp_backend) use the same order.
+	"""
+	return N.stack([R[0,j]*x[0] + R[1,j]*x[1] + R[2,j]*x[2] for j in range(3)])
+
 class GeometryManager(object):
 	"""
 	Base class of all geometry managers. It owns the coordinate handling of the
@@ -180,9 +189,7 @@ class GeometryManager(object):
 		Transform global vertices and directions (3 by n) to the working frame.
 		"""
 		R = self._working_frame[:3,:3]
-		v_l = N.dot(R.T, v - self._working_frame[:3,3][:,None])
-		d_l = N.dot(R.T, d)
-		return v_l, d_l
+		return _mul_transposed(R, v - self._working_frame[:3,3][:,None]), _mul_transposed(R, d)
 
 	def _to_global(self, points):
 		"""
