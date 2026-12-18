@@ -179,10 +179,17 @@ class GeometryManager(object):
 		"""
 		if type(self) is GeometryManager:
 			raise TypeError("Find intersections must be extended by a base class")
-		self._working_frame = frame
-		self._working_bundle = ray_bundle
+		self.set_working_bundle(frame, ray_bundle)
 		v, d = self._to_local(ray_bundle.get_vertices(), ray_bundle.get_directions())
 		return self._intersect_local(v, d)
+
+	def set_working_bundle(self, frame, ray_bundle):
+		"""
+		find_intersections() without computing the intersections, for hits found elsewhere
+		(e.g. by a compiled closest-hit kernel): select_rays() must then be given prm.
+		"""
+		self._working_frame = frame
+		self._working_bundle = ray_bundle
 
 	def _to_local(self, v, d):
 		"""

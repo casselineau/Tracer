@@ -1,0 +1,79 @@
+"""
+Usage: python benchmarks/speed/warp_engine.py [n_rays]  (with this repository first on PYTHONPATH)
+
+Whole traces with TracerEngine.ray_tracer(accel=True), backend='numpy' against backend='warp' on
+the CPU and the GPU, on the Stage 0 plates and heliostat field scenes. The same seed is used for
+each run, so stochastic optics draw the same numbers: the ray trees must be identical.
+The Kd tree is built once per scene, and its build time is reported apart.
+"""
+import sys, os, time, logging, importlib.util
+import numpy as N
+from scipy.constants import degree
+
+spec = importlib.util.spec_from_file_location('stage0', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stage0_profile.py'))
+s0 = importlib.util.module_from_spec(spec); spec.loader.exec_module(s0)
+from tracer.assembly import Assembly
+from tracer.tracer_engine import TracerEngine
+from tracer.accel_tree import KdTree
+from tracer.sources import buie_sunshape, disk_bundle
+from tracer.spatial_geometry import rotx
+from tracer.models.heliostat_field import HeliostatField, solar_vector
+from tracer.models.one_sided_mirror import one_sided_receiver
+
+def plates(nrays):
+	asm = s0.plates_scene()
+	N.random.seed(0)
+	bund = disk_bundle(nrays, N.c_[[0., 0., 20.]], N.r_[0.3, 0.2, -1.]/N.linalg.norm([0.3, 0.2, -1.]), 6., 4.65e-3, 1000.)
+	return asm, bund
+
+def field(nrays):
+	pos = N.loadtxt(os.path.join(s0.REPO, 'examples', 'sandia_hstat_coordinates.csv'), delimiter=',')
+	pos[:, 1] -= 4.
+	fld = HeliostatField(pos, 6.1, 6.1, 0.04, 1e-3)
+	th = 60.
+	fld.set_aim_height(th)
+	fld.track_sun(0., 35.05*degree, aim_points=N.tile(N.r_[0., 0., th], (len(pos), 1)))
+	rec = one_sided_receiver(11., 11.)
+	tr = rotx(N.pi/-2); tr[2, 3] = th
+	rec.set_transform(tr)
+	plant = Assembly(objects=[rec], subassemblies=[fld])
+	sv = solar_vector(0., 35.05*degree)
+	t = pos.T
+	cent = N.r_[(t[0].min()+t[0].max())/2, (t[1].min()+t[1].max())/2, 0.]
+	radius = 1.1*N.sqrt(((t[0].max()-t[0].min())/2)**2 + ((t[1].max()-t[1].min())/2)**2)
+	N.random.seed(0)
+	bund = buie_sunshape(nrays, N.c_[300*sv + cent], N.array(-sv), radius, CSR=0.01, flux=1000., pre_process_CSR=False)
+	return plant, bund
+
+def trace(asm, bund, kd, **kw):
+	e = TracerEngine(asm, loglevel=logging.NOTSET)
+	N.random.seed(1)
+	t0 = time.perf_counter()
+	e.ray_tracer(bund, reps=100, min_energy=1e-6, tree=True, accel=True, Kd_Tree=kd, **kw)
+	return time.perf_counter() - t0, e.tree
+
+def same(a, b):
+	if a.num_bunds() != b.num_bunds():
+		return False
+	return all(N.array_equal(getattr(a[l], g)(), getattr(b[l], g)()) for l in range(a.num_bunds())
+		for g in ('get_vertices', 'get_directions', 'get_energy') + (('get_parents',) if l else ()))
+
+if __name__ == '__main__':
+	import warp as wp
+	nrays = int(sys.argv[1]) if len(sys.argv) > 1 else 100000
+	devices = ['cpu'] + (['cuda:0'] if wp.is_cuda_available() else [])
+	for name, make in (('plates', plates), ('field', field)):
+		asm, bund = make(nrays)
+		t0 = time.perf_counter()
+		n = len(asm.get_surfaces())
+		kd = KdTree(asm, 8 + 1.3*N.log(n), loglevel=logging.NOTSET, min_leaf=1)
+		t_kd = time.perf_counter() - t0
+		from tracer.warp_backend import WarpClosestHit
+		unsup = len(WarpClosestHit(asm.get_surfaces(), kd, 'cpu').unsupported)
+		print(f'{name}: {n} surfaces ({unsup} intersected with NumPy), {nrays} rays, Kd tree build {t_kd:.2f}s')
+		t_np, ref = trace(asm, bund, kd)
+		print(f'  numpy        {t_np:7.3f}s  ({ref.num_bunds()} bundles)')
+		for dev in devices:
+			trace(asm, bund, kd, backend='warp', device=dev) # compile / load, warm-up
+			t_w, tr = trace(asm, bund, kd, backend='warp', device=dev)
+			print(f'  warp {dev:7s} {t_w:7.3f}s  ({t_np/t_w:.1f}x), identical tree: {same(ref, tr)}')

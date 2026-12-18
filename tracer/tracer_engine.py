@@ -86,8 +86,43 @@ class TracerEngine():
 				earliest_surf[hit_idx] = surf_num
 		return earliest_surf, surf_relevancy, rays_mins
 
+	def _compiled_intersect_ray(self, bundle, surfaces, closest):
+		"""
+		_intersect_ray() with a compiled closest-hit search (closest: a
+		warp_backend.WarpClosestHit). Surfaces it does not support are intersected here, with
+		every ray, and merged in surface order. Each surface hit is registered with exactly
+		the rays that hit it, in ray order.
+
+		Returns: earliest_surf, surf_relevancy (per surface: the rays registered, None for
+		the whole bundle), rays_mins, as _intersect_ray(); and any_inter, False if no ray
+		can hit anything (nothing was registered then).
+		"""
+		earliest_surf, rays_mins, any_inter = closest.closest_hit(bundle)
+		nsurfs = len(surfaces)
+		relevancy = [None]*nsurfs
+		if not any_inter:
+			return earliest_surf, relevancy, rays_mins, False
+		for s in closest.unsupported:
+			surf_stack = surfaces[s].register_incoming(bundle)
+			surf_stack[surf_stack==0.] = N.inf
+			# Same outcome as the sequential loop: an equal hit goes to the lower index.
+			earlier = (surf_stack < rays_mins) | ((surf_stack == rays_mins) & (s < earliest_surf))
+			rays_mins[earlier] = surf_stack[earlier]
+			earliest_surf[earlier] = s
+		order = N.argsort(earliest_surf, kind='stable') # rays of each surface in increasing order
+		starts = N.concatenate(([0], N.cumsum(N.bincount(earliest_surf + 1, minlength=nsurfs + 1))))
+		unsupported = set(closest.unsupported.tolist())
+		for s in range(nsurfs):
+			if s in unsupported:
+				continue # registered with the whole bundle
+			rel = order[starts[s+1]:starts[s+2]]
+			relevancy[s] = rel
+			if len(rel):
+				surfaces[s].register_hits(RayBundleView(bundle, rel))
+		return earliest_surf, relevancy, rays_mins, True
+
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None,
-			keep_last=True, **kwargs):
+			keep_last=True, backend='numpy', device=None, **kwargs):
 		"""
 		Creates a ray bundle or uses a reflected ray bundle, and intersects it
 		with all objects, uses intersect_ray(). Based on the intersections,
@@ -117,7 +152,11 @@ class TracerEngine():
 		keep_last - with tree=False, register the last bundle in self.tree (default). False
 			registers an empty bundle instead, and saves memory: the last bundle is otherwise
 			kept alive, beside the next one, during each iteration.
-
+		backend - 'numpy' (default), or 'warp' for the closest-hit search compiled with NVIDIA
+			Warp (tracer.warp_backend; needs accel). Flat surfaces are intersected in the
+			kernel, with the same hits as with 'numpy'; other surfaces with NumPy.
+		device - for backend='warp': 'cpu', 'cuda', 'cuda:0'... Default: a GPU if any.
+		
 		Returns: 
 		A tuple containing an array of vertices and an array of the the direcitons
 		of the last outgoing raybundle (note that the vertices of the new bundle are the 
@@ -129,6 +168,10 @@ class TracerEngine():
 
 		if accel not in (False, True, 'fast'):
 			raise ValueError(f"accel must be False, True or 'fast', got {accel!r}")
+		if backend not in ('numpy', 'warp'):
+			raise ValueError(f"backend must be 'numpy' or 'warp', got {backend!r}")
+		if backend == 'warp' and not accel:
+			raise ValueError("backend='warp' needs accel=True or 'fast': the kernel walks the Kd tree")
 		self.reps = reps
 		self.minener = min_energy
 		self.tree = RayTree()
@@ -160,6 +203,12 @@ class TracerEngine():
 					self.Kd_Tree = KdTree(self._asm, max_depth, loglevel = self.loglevel, fast = fast, min_leaf = 1, **kwargs)
 			else:
 				self.Kd_Tree = Kd_Tree
+			compiled = None
+			if backend == 'warp':
+				from tracer.warp_backend import WarpClosestHit
+				compiled = WarpClosestHit(surfaces, self.Kd_Tree, device)
+				logging.log(self.loglevel, f'Warp closest hit on {compiled.device}; '
+					f'{len(compiled.unsupported)} of {num_surfs} surfaces intersected with NumPy')
 		else: # these are legacy arrays from the original code from Y. Meller. The objective is that the objects, through their own_rays and surface_for_next_iteration methods, drive the next bundle restrictions. It requires object-specific interaction managementm which is less relevant if we use a generic binary tree type acceleration.
 			surfs_per_obj = [len(obj.get_surfaces()) for obj in objects]
 			surfs_until_obj = N.hstack((N.r_[0], N.add.accumulate(surfs_per_obj)))
@@ -171,7 +220,10 @@ class TracerEngine():
 		for i in range(reps):
 			t0 = time.time()
 			if accel:
-				any_inter, surfs_relevancy = self.Kd_Tree.traversal(bund)
+				if compiled is not None:
+					front_surf, owned_rays, rays_mins, any_inter = self._compiled_intersect_ray(bund, surfaces, compiled)
+				else:
+					any_inter, surfs_relevancy = self.Kd_Tree.traversal(bund)
 				t0 = time.time()
 				if not any_inter:
 					# No ray can hit anything: all rays escape, same outcome as an empty outgoing bundle.
@@ -180,7 +232,8 @@ class TracerEngine():
 					bund = concatenate_rays([])
 					logging.log(self.loglevel, 'Ray bundle depleted')
 					break
-			front_surf, owned_rays, rays_mins = self._intersect_ray(bund, surfaces, surfs_relevancy)
+			if not accel or compiled is None:
+				front_surf, owned_rays, rays_mins = self._intersect_ray(bund, surfaces, surfs_relevancy)
 			if escape is not None:
 				escaping = N.flatnonzero(front_surf == -1)
 				if len(escaping):

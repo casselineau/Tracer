@@ -26,6 +26,8 @@ classifiers = [
 # 3D viewer (pivy/Coin3D, PySide2) is not on PyPI: install.sh --viz sets it up from apt.
 plot = ["matplotlib"]
 materials = ["pyyaml"]
+# Compiled closest-hit search, CPU and NVIDIA GPU: TracerEngine.ray_tracer(backend='warp')
+warp = ["warp-lang"]
 all = ["matplotlib", "pyyaml"]
 test = ["pytest", "matplotlib", "pyyaml"]
 

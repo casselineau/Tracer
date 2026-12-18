@@ -75,6 +75,15 @@ class Surface(HasFrame):
 		"""	
 		self._current_bundle = ray_bundle
 		return self._geom.find_intersections(self._temp_frame, ray_bundle)
+
+	def register_hits(self, ray_bundle):
+		"""
+		register_incoming() for rays whose hits on this surface were found elsewhere (e.g. by
+		a compiled closest-hit kernel): nothing is intersected, and select_rays() must then be
+		given the parametric distances.
+		"""
+		self._current_bundle = ray_bundle
+		self._geom.set_working_bundle(self._temp_frame, ray_bundle)
 	
 	def select_rays(self, idxs, prm=None):
 		"""
