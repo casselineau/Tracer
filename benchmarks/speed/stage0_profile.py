@@ -1,7 +1,8 @@
 """
 Stage 0 baseline: profile three forward scenes (Kd-tree plates, Sandia field, scattering slab).
 Usage: python benchmarks/speed/stage0_profile.py [plates] [field] [slab]
-The slab scene needs tests/rt_benchmarks.py from the main checkout (MAIN below).
+The slab scene needs tests/rt_benchmarks.py (not tracked yet): taken from this repository if present,
+else from the directory in the RT_BENCHMARKS_DIR environment variable.
 """
 import cProfile, pstats, time, sys, logging, importlib.util, json
 import numpy as N
@@ -20,7 +21,9 @@ from tracer.spatial_geometry import rotx
 from tracer.models.heliostat_field import HeliostatField, solar_vector
 from tracer.models.one_sided_mirror import one_sided_receiver
 
-MAIN = '/home/ael/Tracer'
+import os
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+RT_DIR = os.path.join(REPO, 'tests') if os.path.exists(os.path.join(REPO, 'tests', 'rt_benchmarks.py')) else os.environ.get('RT_BENCHMARKS_DIR', '')
 
 def plates_scene(n=10):
 	objs = []
@@ -47,7 +50,7 @@ def run_plates(nrays):
 	return len(asm.get_surfaces())
 
 def run_field(nrays):
-	pos = N.loadtxt(MAIN + '/examples/sandia_hstat_coordinates.csv', delimiter=',')
+	pos = N.loadtxt(os.path.join(REPO, 'examples', 'sandia_hstat_coordinates.csv'), delimiter=',')
 	pos[:, 1] -= 4.
 	field = HeliostatField(pos, 6.1, 6.1, 0.04, 1e-3)
 	th = 60.
@@ -67,7 +70,7 @@ def run_field(nrays):
 	return len(plant.get_surfaces())
 
 def run_slab(nrays):
-	spec = importlib.util.spec_from_file_location('rt_benchmarks', MAIN + '/tests/rt_benchmarks.py')
+	spec = importlib.util.spec_from_file_location('rt_benchmarks', os.path.join(RT_DIR, 'rt_benchmarks.py'))
 	rb = importlib.util.module_from_spec(spec); spec.loader.exec_module(rb)
 	slab = rb.Slab(1., mu_a=0.1, mu_s=5., g=0.8, n=1.5)
 	slab.trace_engine(nrays, incidence='diffuse', min_energy=1e-9, reps=5000)
