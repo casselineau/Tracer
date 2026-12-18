@@ -153,8 +153,9 @@ class TracerEngine():
 			registers an empty bundle instead, and saves memory: the last bundle is otherwise
 			kept alive, beside the next one, during each iteration.
 		backend - 'numpy' (default), or 'warp' for the closest-hit search compiled with NVIDIA
-			Warp (tracer.warp_backend; needs accel). Flat surfaces are intersected in the
-			kernel, with the same hits as with 'numpy'; other surfaces with NumPy.
+			Warp (tracer.warp_backend; needs accel). Flat and quadric surfaces are intersected
+			in the kernel, with the same hits as with 'numpy'; the few types it does not
+			support (see tracer.warp_backend), with NumPy.
 		device - for backend='warp': 'cpu', 'cuda', 'cuda:0'... Default: a GPU if any.
 		
 		Returns: 

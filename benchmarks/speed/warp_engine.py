@@ -1,8 +1,9 @@
 """
-Usage: python benchmarks/speed/warp_engine.py [n_rays]  (with this repository first on PYTHONPATH)
+Usage: python benchmarks/speed/warp_engine.py [n_rays [plates|field|tubes ...]]  (with this repository first on PYTHONPATH)
 
 Whole traces with TracerEngine.ray_tracer(accel=True), backend='numpy' against backend='warp' on
-the CPU and the GPU, on the Stage 0 plates and heliostat field scenes. The same seed is used for
+the CPU and the GPU, on the Stage 0 plates and heliostat field scenes, and on a quadric scene
+(tubes: 400 finite cylinders under 400 spheres). The same seed is used for
 each run, so stochastic optics draw the same numbers: the ray trees must be identical.
 The Kd tree is built once per scene, and its build time is reported apart.
 """
@@ -24,6 +25,33 @@ def plates(nrays):
 	asm = s0.plates_scene()
 	N.random.seed(0)
 	bund = disk_bundle(nrays, N.c_[[0., 0., 20.]], N.r_[0.3, 0.2, -1.]/N.linalg.norm([0.3, 0.2, -1.]), 6., 4.65e-3, 1000.)
+	return asm, bund
+
+def tubes(nrays, n=20):
+	from tracer.surface import Surface
+	from tracer.object import AssembledObject
+	from tracer.boundary_shape import BoundaryBox
+	from tracer.cylinder import FiniteCylinder
+	from tracer.sphere_surface import SphericalGM
+	from tracer.flat_surface import RectPlateGM
+	from tracer.optics_callables import LambertianReceiver
+	from tracer.spatial_geometry import generate_transform
+	objs = []
+	floor = AssembledObject(Surface(RectPlateGM(n + 2., n + 2.), LambertianReceiver(0.5)),
+		bounds=BoundaryBox([[-n/2. - 1, -n/2. - 1, -1e-3], [n/2. + 1, n/2. + 1, 1e-3]]))
+	objs.append(floor)
+	for i in range(n):
+		for j in range(n):
+			x, y = i + .5 - n/2., j + .5 - n/2.
+			tube = AssembledObject(Surface(FiniteCylinder(.6, 1.), LambertianReceiver(0.7)),
+				bounds=BoundaryBox([[-.3, -.3, -.5], [.3, .3, .5]]),
+				transform=generate_transform(N.r_[1., 0., 0.], N.pi/2., N.c_[[x, y, 1.]]))
+			ball = AssembledObject(Surface(SphericalGM(.35), LambertianReceiver(0.7)),
+				bounds=BoundaryBox([[-.35]*3, [.35]*3]), transform=generate_transform(N.r_[0., 0., 1.], 0., N.c_[[x + .5, y + .5, 2.5]]))
+			objs += [tube, ball]
+	asm = Assembly(objects=objs)
+	N.random.seed(0)
+	bund = disk_bundle(nrays, N.c_[[0., 0., 20.]], N.r_[0.3, 0.2, -1.]/N.linalg.norm([0.3, 0.2, -1.]), n/2., 4.65e-3, 1000.)
 	return asm, bund
 
 def field(nrays):
@@ -62,7 +90,9 @@ if __name__ == '__main__':
 	import warp as wp
 	nrays = int(sys.argv[1]) if len(sys.argv) > 1 else 100000
 	devices = ['cpu'] + (['cuda:0'] if wp.is_cuda_available() else [])
-	for name, make in (('plates', plates), ('field', field)):
+	scenes = {'plates': plates, 'field': field, 'tubes': tubes}
+	names = sys.argv[2:] or list(scenes)
+	for name, make in ((k, scenes[k]) for k in names):
 		asm, bund = make(nrays)
 		t0 = time.perf_counter()
 		n = len(asm.get_surfaces())

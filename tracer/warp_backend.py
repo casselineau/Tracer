@@ -3,14 +3,15 @@ Compiled closest-hit search for TracerEngine.ray_tracer(backend='warp'), with NV
 (https://github.com/NVIDIA/warp), on the CPU or a CUDA GPU.
 
 One kernel thread per ray walks the Kd tree (accel_tree.KdTree) front to back and intersects
-the flat surfaces of its leaves, keeping the nearest hit (ties: the lowest surface index, as in
+the flat and quadric surfaces of its leaves, keeping the nearest hit (ties: the lowest surface index, as in
 the sequential NumPy loop). The arithmetic follows the NumPy geometry managers step by step,
 in float64 and without fused multiply-adds, so the hits are bitwise those of the NumPy path.
 Only the closest-hit search moves to the kernel: optics, sources and the ray tree are
 unchanged, and get the same rays in the same order.
 
-Surfaces of other types (curved surfaces, subclasses that redefine their aperture) are
-intersected by their NumPy geometry managers, against every ray, and merged with the
+Surfaces of other types (subclasses that redefine their geometry, quadrics clipped other than
+by an axis-aligned box: angular ranges, hexagons, bounding volumes) are intersected by their
+NumPy geometry managers, against every ray, and merged with the
 kernel's result in surface order.
 """
 import numpy as N
@@ -20,12 +21,21 @@ from tracer.flat_surface import FlatGeometryManager, FiniteFlatGM, RectPlateGM, 
 	StraightCutRoundPlateGM, PerforatedRectPlateGM, ExtrudedRectPlateGM
 from tracer.triangular_face import TriangularFace
 from tracer.polygon import FlatSimplePolygonGM, PerforatedPolygonGM
+from tracer.sphere_surface import SphericalGM, HemisphereGM, SphericalRectFacet
+from tracer.cylinder import InfiniteCylinder, FiniteCylinder, RectCutCylinder
+from tracer.cone import InfiniteCone, FiniteCone, RectCutCone, ConicalFrustum, RectCutConicalFrustum
+from tracer.paraboloid import Paraboloid, ParabolicDishGM, RectangularParabolicDishGM, ParabolicCylinder, \
+	ParabolicTroughGM
+from tracer.ellipsoid import Ellipsoid, EllipsoidGM
 
 wp.config.quiet = True
 # Without contraction, a*b + c rounds a*b first, as NumPy does (CUDA fuses by default).
 wp.set_module_options({'fuse_fp': False})
 
 UNSUPPORTED, PLANE, RECT, ROUND, TRIANGLE, POLYGON = -1, 0, 1, 2, 3, 4
+# Quadrics: kind >= SPHERE, one per get_ABC() formula
+SPHERE, CYLINDER, CONE, PARABOLOID, PARABOLIC_CYLINDER, ELLIPSOID = 10, 11, 12, 13, 14, 15
+EPS = float(N.finfo(float).eps)
 EXCL_CIRCLE, EXCL_RECT = 0, 1
 STACK = 64 # Kd traversal stack; KdTree depths are far below this
 prm8 = wp.types.vector(length=8, dtype=wp.float64)
@@ -33,7 +43,7 @@ stack_i = wp.types.vector(length=STACK, dtype=wp.int32)
 stack_f = wp.types.vector(length=STACK, dtype=wp.float64)
 
 @wp.struct
-class FlatSurfaces:
+class Surfaces:
 	rot: wp.array(dtype=wp.mat33d) # surface frame rotation (columns: local axes)
 	pos: wp.array(dtype=wp.vec3d) # surface frame origin
 	kind: wp.array(dtype=wp.int32) # aperture kind, UNSUPPORTED: not tested here
@@ -43,6 +53,11 @@ class FlatSurfaces:
 	excl_ptr: wp.array(dtype=wp.int32) # holes of surface s: excl[excl_ptr[s]:excl_ptr[s+1]]
 	excl_kind: wp.array(dtype=wp.int32)
 	excl: wp.array(dtype=wp.vec4d) # circle: cx, cy, r**2; rectangle: cx, cy, half width, half height
+	# Quadrics: candidates kept within clip (x min, x max, y min, ..., z max; infinite: no test)
+	# if has_clip; tol: QuadricGM._prm_tol, _root_rtol**2
+	clip: wp.array(dtype=prm8)
+	has_clip: wp.array(dtype=wp.int32)
+	tol: wp.array(dtype=wp.vec2d)
 
 @wp.struct
 class KdArrays:
@@ -73,7 +88,7 @@ def nan_min(a: wp.float64, b: wp.float64) -> wp.float64:
 	return b
 
 @wp.func
-def in_polygon(sc: FlatSurfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
+def in_polygon(sc: Surfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
 	# polygon.in_polygon(), edge by edge
 	inside = bool(False)
 	on_edge = bool(False)
@@ -94,7 +109,7 @@ def in_polygon(sc: FlatSurfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
 	return inside or on_edge
 
 @wp.func
-def in_aperture(sc: FlatSurfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
+def in_aperture(sc: Surfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
 	kind = sc.kind[s]
 	p = sc.prm[s]
 	inside = bool(True)
@@ -129,30 +144,159 @@ def in_aperture(sc: FlatSurfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
 	return inside
 
 @wp.func
-def flat_hit(sc: FlatSurfaces, s: int, o: wp.vec3d, d: wp.vec3d) -> wp.float64:
-	# GeometryManager._to_local, then FlatGeometryManager and FiniteFlatGM._intersect_local
+def flat_hit(sc: Surfaces, s: int, v: wp.vec3d, d: wp.vec3d) -> wp.float64:
+	# FlatGeometryManager and FiniteFlatGM._intersect_local, local rays
 	inf = wp.float64(wp.inf)
-	if sc.kind[s] == UNSUPPORTED:
+	if not (wp.abs(d[2]) > wp.float64(1e-7)):
 		return inf
-	R = sc.rot[s]
-	q = o - sc.pos[s]
-	vz = R[0, 2]*q[0] + R[1, 2]*q[1] + R[2, 2]*q[2]
-	dz = R[0, 2]*d[0] + R[1, 2]*d[1] + R[2, 2]*d[2]
-	if not (wp.abs(dz) > wp.float64(1e-7)):
-		return inf
-	t = -vz/dz
+	t = -v[2]/d[2]
 	if t < wp.float64(1e-7) or t != t:
 		return inf
-	vx = R[0, 0]*q[0] + R[1, 0]*q[1] + R[2, 0]*q[2]
-	vy = R[0, 1]*q[0] + R[1, 1]*q[1] + R[2, 1]*q[2]
-	dx = R[0, 0]*d[0] + R[1, 0]*d[1] + R[2, 0]*d[2]
-	dy = R[0, 1]*d[0] + R[1, 1]*d[1] + R[2, 1]*d[2]
-	if in_aperture(sc, s, vx + t*dx, vy + t*dy):
+	if in_aperture(sc, s, v[0] + t*d[0], v[1] + t*d[1]):
 		return t
 	return inf
 
+@wp.func
+def quadric_abc(kind: int, p: prm8, v: wp.vec3d, d: wp.vec3d) -> wp.vec3d:
+	# get_ABC() of each family, operation by operation (x**2 is x*x in NumPy)
+	A = wp.float64(0.)
+	B = wp.float64(0.)
+	C = wp.float64(0.)
+	if kind == SPHERE: # p: R**2
+		A = d[0]*d[0] + d[1]*d[1] + d[2]*d[2]
+		B = wp.float64(2.)*(d[0]*v[0] + d[1]*v[1] + d[2]*v[2])
+		C = v[0]*v[0] + v[1]*v[1] + v[2]*v[2] - p[0]
+	elif kind == CYLINDER: # p: R**2
+		A = d[0]*d[0] + d[1]*d[1]
+		B = wp.float64(2.)*(d[0]*v[0] + d[1]*v[1])
+		C = v[0]*v[0] + v[1]*v[1] - p[0]
+	elif kind == CONE: # p: c, c**2, a
+		cd = p[0]*d[2]
+		A = d[0]*d[0] + d[1]*d[1] - cd*cd
+		B = wp.float64(2.)*(v[0]*d[0] + v[1]*d[1] - p[1]*(v[2] - p[2])*d[2])
+		cz = p[0]*(v[2] - p[2])
+		C = v[0]*v[0] + v[1]*v[1] - cz*cz
+	elif kind == PARABOLOID: # p: a, b, 2a, 2b
+		A = p[0]*(d[0]*d[0]) + p[1]*(d[1]*d[1])
+		B = p[2]*d[0]*v[0] + p[3]*d[1]*v[1] - d[2]
+		C = p[0]*(v[0]*v[0]) + p[1]*(v[1]*v[1]) - v[2]
+	elif kind == PARABOLIC_CYLINDER: # p: a, 2a
+		A = p[0]*(d[0]*d[0])
+		B = p[1]*d[0]*v[0] - d[2]
+		C = p[0]*(v[0]*v[0]) - v[2]
+	elif kind == ELLIPSOID: # p: a, b, c, 2a, 2b, 2c
+		A = p[0]*(d[0]*d[0]) + p[1]*(d[1]*d[1]) + p[2]*(d[2]*d[2])
+		B = p[3]*d[0]*v[0] + p[4]*d[1]*v[1] + p[5]*d[2]*v[2]
+		C = p[0]*(v[0]*v[0]) + p[1]*(v[1]*v[1]) + p[2]*(v[2]*v[2]) - wp.float64(1.)
+	return wp.vec3d(A, B, C)
+
+@wp.func
+def quadric_normal(kind: int, p: prm8, x: wp.vec3d) -> wp.vec3d:
+	# _normals_local() of each family
+	if kind == CYLINDER:
+		return wp.vec3d(x[0], x[1], wp.float64(0.))
+	elif kind == CONE:
+		if x[2] == p[2]: # apex
+			return wp.vec3d(wp.float64(0.), wp.float64(0.), wp.float64(-1.))
+		return wp.vec3d(wp.float64(2.)*x[0], wp.float64(2.)*x[1], wp.float64(-2.)*(x[2] - p[2])*p[1])
+	elif kind == PARABOLOID:
+		return wp.vec3d(wp.float64(2.)*x[0]*p[0], wp.float64(2.)*x[1]*p[1], wp.float64(-1.))
+	elif kind == PARABOLIC_CYLINDER:
+		return wp.vec3d(wp.float64(2.)*x[0]*p[0], wp.float64(0.), wp.float64(-1.))
+	elif kind == ELLIPSOID:
+		return wp.vec3d(wp.float64(2.)*x[0]*p[0], wp.float64(2.)*x[1]*p[1], wp.float64(2.)*x[2]*p[2])
+	return x # SPHERE
+
+@wp.func
+def dot3(a: wp.vec3d, b: wp.vec3d) -> wp.float64:
+	return a[0]*b[0] + a[1]*b[1] + a[2]*b[2] # left to right, as QuadricGM's dot
+
+@wp.func
+def quadric_valid(sc: Surfaces, s: int, kind: int, p: prm8, v: wp.vec3d, d: wp.vec3d, t: wp.float64) -> bool:
+	# Beyond _prm_tol, inside the clip box (_inside_local)
+	if not (t > sc.tol[s][0]):
+		return False
+	if sc.has_clip[s] != 0:
+		c = sc.clip[s]
+		for i in range(3):
+			x = v[i] + d[i]*t
+			lo = c[2*i]
+			hi = c[2*i + 1]
+			if lo != -wp.float64(wp.inf) and not (x >= lo):
+				return False
+			if hi != wp.float64(wp.inf) and not (x <= hi):
+				return False
+	return True
+
+@wp.func
+def well_conditioned(sc: Surfaces, s: int, kind: int, p: prm8, v: wp.vec3d, d: wp.vec3d, t: wp.float64) -> bool:
+	# QuadricGM._well_conditioned()
+	pts = wp.vec3d(v[0] + d[0]*t, v[1] + d[1]*t, v[2] + d[2]*t)
+	dd = dot3(d, d)
+	n = quadric_normal(kind, p, pts)
+	e = wp.float64(EPS)*(wp.float64(1.) + wp.sqrt(dot3(v, v)/dd)/wp.abs(t))
+	lhs = e*e*dot3(n, n)*dd
+	nd = dot3(n, d)
+	return lhs <= sc.tol[s][1]*(nd*nd)
+
+@wp.func
+def quadric_hit(sc: Surfaces, s: int, kind: int, v: wp.vec3d, d: wp.vec3d) -> wp.float64:
+	# QuadricGM._intersect_local
+	inf = wp.float64(wp.inf)
+	p = sc.prm[s]
+	abc = quadric_abc(kind, p, v, d)
+	A = abc[0]
+	B = abc[1]
+	C = abc[2]
+	delta = B*B - wp.float64(4.)*A*C
+	if not (delta >= wp.float64(0.)):
+		return inf
+	nan = wp.float64(wp.nan)
+	h0 = nan
+	h1 = nan
+	if A == wp.float64(0.):
+		if B != wp.float64(0.):
+			h0 = -C/B
+			h1 = h0
+	elif B == wp.float64(0.):
+		root = wp.sqrt(-C/A)
+		h0 = -root
+		h1 = root
+	else:
+		sgn = wp.float64(1.)
+		if B < wp.float64(0.):
+			sgn = wp.float64(-1.)
+		q = wp.float64(-0.5)*(B + sgn*wp.sqrt(delta))
+		h0 = q/A
+		h1 = C/q
+	# The second candidate if valid and well conditioned, otherwise the first (as the NumPy
+	# loop, where an ill-conditioned second candidate is no longer valid when the first is checked).
+	if quadric_valid(sc, s, kind, p, v, d, h1):
+		if well_conditioned(sc, s, kind, p, v, d, h1):
+			return h1
+	if quadric_valid(sc, s, kind, p, v, d, h0):
+		if well_conditioned(sc, s, kind, p, v, d, h0):
+			return h0
+	return inf
+
+@wp.func
+def surface_hit(sc: Surfaces, s: int, o: wp.vec3d, d: wp.vec3d) -> wp.float64:
+	# GeometryManager._to_local (summed as _mul_transposed), then the surface's _intersect_local
+	kind = sc.kind[s]
+	if kind == UNSUPPORTED:
+		return wp.float64(wp.inf)
+	R = sc.rot[s]
+	q = o - sc.pos[s]
+	vl = wp.vec3d(R[0, 0]*q[0] + R[1, 0]*q[1] + R[2, 0]*q[2], R[0, 1]*q[0] + R[1, 1]*q[1] + R[2, 1]*q[2],
+		R[0, 2]*q[0] + R[1, 2]*q[1] + R[2, 2]*q[2])
+	dl = wp.vec3d(R[0, 0]*d[0] + R[1, 0]*d[1] + R[2, 0]*d[2], R[0, 1]*d[0] + R[1, 1]*d[1] + R[2, 1]*d[2],
+		R[0, 2]*d[0] + R[1, 2]*d[1] + R[2, 2]*d[2])
+	if kind >= SPHERE:
+		return quadric_hit(sc, s, kind, vl, dl)
+	return flat_hit(sc, s, vl, dl)
+
 @wp.kernel
-def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), sc: FlatSurfaces, kd: KdArrays,
+def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), sc: Surfaces, kd: KdArrays,
 		out_surf: wp.array(dtype=wp.int32), out_t: wp.array(dtype=wp.float64), any_box: wp.array(dtype=wp.int32)):
 	r = wp.tid()
 	o = orig[r]
@@ -161,7 +305,7 @@ def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), 
 	best_s = wp.int32(-1)
 	for k in range(kd.always.shape[0]):
 		s = kd.always[k]
-		t = flat_hit(sc, s, o, d)
+		t = surface_hit(sc, s, o, d)
 		if t < best_t or (t == best_t and s < best_s):
 			best_t = t
 			best_s = s
@@ -219,7 +363,7 @@ def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), 
 			else:
 				for k in range(kd.leaf_ptr[node], kd.leaf_ptr[node + 1]):
 					s = kd.leaf_surfs[k]
-					t = flat_hit(sc, s, o, d)
+					t = surface_hit(sc, s, o, d)
 					if t < best_t or (t == best_t and s < best_s):
 						best_t = t
 						best_s = s
@@ -280,6 +424,85 @@ def _encode(gm):
 		holes.append((EXCL_RECT, (cx, cy, gm.extr_half_dims[0,0], gm.extr_half_dims[1,0])))
 	return kind, prm, edges, holes
 
+def _encode_quadric(gm):
+	"""
+	Quadric as (kind, prm (8), clip (8), has_clip, (prm_tol, root_rtol**2)), with the values the
+	NumPy code computes (same expressions); None if not supported (exact types only).
+	"""
+	cls = type(gm)
+	prm = N.zeros(8)
+	inf = N.inf
+	box = [-inf, inf, -inf, inf, -inf, inf] # x min, x max, y min, y max, z min, z max
+	def sym(axis, half): # |coord| <= half
+		box[2*axis], box[2*axis+1] = -half, half
+	has_clip = True
+	if cls in (SphericalGM, HemisphereGM, SphericalRectFacet):
+		kind = SPHERE
+		prm[0] = gm.get_radius()**2
+		if cls is SphericalGM:
+			has_clip = False
+		else:
+			box[5] = 0 # z <= 0
+			if cls is SphericalRectFacet:
+				sym(0, gm.lx/2.)
+				sym(1, gm.ly/2.)
+	elif cls in (InfiniteCylinder, FiniteCylinder, RectCutCylinder):
+		kind = CYLINDER
+		prm[0] = gm._R**2
+		if cls is InfiniteCylinder:
+			has_clip = False
+		else:
+			if gm._ang_range[0] > 0. or gm._ang_range[1] < 2.*N.pi:
+				return None # angular range: arctan2 is not reproduced
+			sym(2, gm._half_h)
+			if cls is RectCutCylinder:
+				sym(0, gm.half_dims[0])
+				sym(1, gm.half_dims[1])
+	elif cls in (InfiniteCone, FiniteCone, RectCutCone, ConicalFrustum, RectCutConicalFrustum):
+		kind = CONE
+		prm[:3] = gm.c, gm.c**2, gm.a
+		if cls is InfiniteCone:
+			has_clip = False
+		elif cls in (FiniteCone, RectCutCone):
+			box[4], box[5] = 0, gm.h
+		else:
+			box[4], box[5] = gm.zmin, gm.zmax
+		if cls in (RectCutCone, RectCutConicalFrustum):
+			sym(0, gm.half_dims[0])
+			sym(1, gm.half_dims[1])
+	elif cls in (Paraboloid, ParabolicDishGM, RectangularParabolicDishGM):
+		kind = PARABOLOID
+		prm[:4] = gm.a, gm.b, 2*gm.a, 2*gm.b
+		if cls is Paraboloid:
+			has_clip = False
+		elif cls is ParabolicDishGM:
+			box[4], box[5] = 0, gm._h
+		else:
+			if gm._off_axis_normal is not None:
+				return None # rectangle in a rotated frame
+			sym(0, gm._w)
+			sym(1, gm._h)
+	elif cls in (ParabolicCylinder, ParabolicTroughGM):
+		kind = PARABOLIC_CYLINDER
+		prm[:2] = gm.a, 2*gm.a
+		if cls is ParabolicCylinder:
+			has_clip = False
+		else:
+			sym(1, gm._l/2.)
+			box[4], box[5] = 0., gm._h
+	elif cls in (Ellipsoid, EllipsoidGM):
+		kind = ELLIPSOID
+		prm[:6] = gm.a, gm.b, gm.c, 2*gm.a, 2*gm.b, 2*gm.c
+		has_clip = cls is EllipsoidGM and gm.truncated
+		if has_clip:
+			for axis, lim in enumerate((gm.xlim, gm.ylim, gm.zlim)):
+				box[2*axis], box[2*axis+1] = lim[0], lim[1]
+	else:
+		return None
+	clip = N.zeros(8)
+	clip[:6] = box
+	return kind, prm, clip, int(has_clip), (gm._prm_tol, gm._root_rtol**2)
+
 def default_device():
 	return 'cuda:0' if wp.is_cuda_available() else 'cpu'
 
@@ -301,8 +524,14 @@ class WarpClosestHit:
 		prms = N.zeros((n, 8))
 		poly_ptr, excl_ptr = N.zeros(n+1, dtype=N.int32), N.zeros(n+1, dtype=N.int32)
 		edges, excl, excl_kind = [], [], []
+		clips, has_clip, tols = N.zeros((n, 8)), N.zeros(n, dtype=N.int32), N.zeros((n, 2))
 		for s, surf in enumerate(surfaces):
-			kinds[s], prms[s], e, h = _encode(surf.get_geometry_manager())
+			gm = surf.get_geometry_manager()
+			kinds[s], prms[s], e, h = _encode(gm)
+			if kinds[s] == UNSUPPORTED:
+				quadric = _encode_quadric(gm)
+				if quadric is not None:
+					kinds[s], prms[s], clips[s], has_clip[s], tols[s] = quadric
 			edges.extend(e)
 			excl.extend(v for _, v in h)
 			excl_kind.extend(k for k, _ in h)
@@ -313,7 +542,7 @@ class WarpClosestHit:
 		F = N.array([s._temp_frame for s in surfaces]).reshape(n, 4, 4)
 		A = lambda x, dt, shape=None: wp.array(N.ascontiguousarray(x).reshape(shape) if shape else N.ascontiguousarray(x),
 			dtype=dt, device=self.device)
-		sc = FlatSurfaces()
+		sc = Surfaces()
 		sc.rot = A(F[:,:3,:3], wp.mat33d)
 		sc.pos = A(F[:,:3,3], wp.vec3d)
 		sc.kind = A(kinds, wp.int32)
@@ -323,6 +552,9 @@ class WarpClosestHit:
 		sc.excl_ptr = A(excl_ptr, wp.int32)
 		sc.excl_kind = A(N.array(excl_kind, dtype=N.int32), wp.int32)
 		sc.excl = A(N.array(excl, dtype=float), wp.vec4d, (-1, 4))
+		sc.clip = A(clips, prm8)
+		sc.has_clip = A(has_clip, wp.int32)
+		sc.tol = A(tols, wp.vec2d)
 		kd = KdArrays()
 		kd.always = A(kd_tree.always_relevant.astype(N.int32), wp.int32)
 		kd.flag = A(kd_tree.node_flag.astype(N.int32), wp.int32)
