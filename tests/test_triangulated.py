@@ -10,8 +10,14 @@ import numpy as N
 
 from tracer.triangular_face import TriangularFace
 from tracer.models.triangulated_surface import TriangulatedSurface, read_ply
-from tracer.optics_callables import LambertianReceiver
+import warnings
+from tracer.optics_callables import LambertianReceiver, perfect_mirror
 from tracer.spatial_geometry import rotx, translate
+from tracer.assembly import Assembly
+from tracer.ray_bundle import RayBundle
+from tracer.tracer_engine import TracerEngine
+from tracer.models.one_sided_mirror import rect_one_sided_mirror
+from tracer.models.triangulated_surface import triangle_frames
 
 def quad_areas(x, y, z):
 	"""Areas of the faces of a mesh: half the cross product of the diagonals."""
@@ -127,6 +133,82 @@ class TestReadPly(unittest.TestCase):
 		os.close(fd)
 		self.addCleanup(os.remove, path)
 		self.assertRaises(ValueError, read_ply, path)
+
+class TestFaceSetTracing(unittest.TestCase):
+	"""Rays traced on triangulated surfaces (from the former tests/models/test_face_set.py)."""
+	def test_pyramid(self):
+		"""Rays aimed at the centroid of each face of a right pyramid hit it there."""
+		verts = N.vstack((N.zeros(3), N.eye(3))) # origin + unit along each axis
+		faces = N.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
+		assembly = Assembly(objects=[TriangulatedSurface(verts, faces, perfect_mirror)])
+		centroids = verts[faces].mean(axis=1).T # 3 by 4
+		outward = N.c_[[0., 0., -1.], [0., -1., 0.], [-1., 0., 0.], N.ones(3)/N.sqrt(3.)]
+		rayb = RayBundle(centroids + outward, -outward, energy=N.ones(4))
+		engine = TracerEngine(assembly)
+		engine.ray_tracer(rayb, 1, .05)
+		hits = engine.tree[-1].get_vertices()
+		p = engine.tree[-1].get_parents()
+		N.testing.assert_allclose(hits, centroids[:, p], atol=1e-12)
+
+	def test_tetrahedron(self):
+		"""Triangular mesh with oblique triangles: reflections off three symmetric faces land
+		at the corners of an equilateral triangle on the floor."""
+		theta = N.arange(N.pi/2., N.pi*2, 2*N.pi/3)
+		base_verts = N.vstack((N.cos(theta), N.sin(theta), N.ones(3))).T
+		verts = N.vstack((N.zeros(3), base_verts))
+		faces = N.array([[0, 1, 2], [0, 1, 3], [0, 2, 3], [1, 2, 3]])
+		fset = TriangulatedSurface(verts, faces, perfect_mirror)
+		floor = rect_one_sided_mirror(5., 5., 1.)
+		floor.set_location(N.r_[0., 0., 1.])
+		assembly = Assembly(objects=[fset, floor])
+		theta -= N.pi/3.
+		pos = N.vstack((N.cos(theta), N.sin(theta), N.ones(3)*0.2)) * 0.2
+		direct = N.vstack((N.zeros((2,3)), N.ones(3)))
+		rayb = RayBundle(pos, direct, energy=N.ones(3))
+		engine = TracerEngine(assembly)
+		engine.ray_tracer(rayb, 2, .05)
+		verts = engine.tree[-1].get_vertices()
+		sizes = N.sqrt(N.sum((verts - N.roll(verts, 1, axis=1))**2, axis=0))
+		self.assertAlmostEqual(sizes[0], sizes[1])
+		self.assertAlmostEqual(sizes[2], sizes[1])
+
+class TestStlBuilders(unittest.TestCase):
+	"""ray_trace_utils.stl_utils builds its triangles as TriangulatedSurface does."""
+	def setUp(self):
+		rng = N.random.default_rng(4)
+		self.tris = rng.normal(size=(20, 3, 3))
+		self.tris[3, 2] = self.tris[3, 0] # degenerate: dropped
+
+	def test_geometry_matches_triangulated_surface(self):
+		from ray_trace_utils import stl_utils
+		geoms, locs, rots = stl_utils.stl_to_tracer_geom(self.tris)
+		rows, pos, R, edges = triangle_frames(self.tris.reshape(-1, 3), N.arange(60).reshape(-1, 3))
+		self.assertEqual(len(geoms), 19)
+		self.assertNotIn(3, rows)
+		N.testing.assert_array_equal(N.array(locs), pos)
+		N.testing.assert_array_equal(N.array(rots), R)
+		for g, e in zip(geoms, edges):
+			self.assertIsInstance(g, TriangularFace)
+			N.testing.assert_array_equal(g._verts, e.T)
+		# Each triangle's corners in its local frame map back to the global corners:
+		for k, r in enumerate(rows):
+			glob = pos[k][:, None] + N.dot(R[k], N.c_[N.zeros(3), edges[k].T])
+			N.testing.assert_allclose(glob.T, self.tris[r], atol=1e-12)
+
+	def test_object_has_own_optics_and_bounds(self):
+		from ray_trace_utils import stl_utils
+		obj = stl_utils.make_stl_tracer_object(self.tris, LambertianReceiver, dict(absorptivity=1.))
+		surfs = obj.get_surfaces()
+		self.assertEqual(len(surfs), 19)
+		self.assertEqual(len({id(s.get_optics_manager()) for s in surfs}), 19)
+		self.assertEqual(len(obj.get_boundaries()), 19)
+
+	def test_polygon_option_deprecated(self):
+		from ray_trace_utils import stl_utils
+		with warnings.catch_warnings(record=True) as w:
+			warnings.simplefilter('always')
+			stl_utils.stl_to_tracer_geom(self.tris, option='polygon')
+		self.assertTrue(any(issubclass(x.category, DeprecationWarning) for x in w))
 
 if __name__ == '__main__':
 	unittest.main()

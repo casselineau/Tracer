@@ -1,12 +1,7 @@
+import warnings
 import numpy as N
-from sys import path
-from tracer.polygon import FlatSimplePolygonGM
 from tracer.triangular_face import TriangularFace
-from tracer.surface import *
-from tracer.object import *
-from tracer.boundary_shape import BoundaryBox
-from tracer.spatial_geometry import roty, rotz
-from ray_trace_utils.vector_manipulations import AABB
+from tracer.models.triangulated_surface import TriangulatedSurface, triangle_frames
 from ray_trace_utils import mesh_io
 
 def cylinder_verts_faces(radius, length, angbins=24, lbins=10, capped=False):
@@ -169,59 +164,44 @@ def make_stl(verts, faces, filename):
 	'''
 	mesh_io.write_stl(filename, mesh_io.Mesh(verts, faces))
 
-def stl_to_tracer_geom(triangles, option='polygon'):
+def _option_warning(option):
+	if option is not None and option != 'triangle':
+		warnings.warn("stl_utils: option=%r is no longer used, triangles are TriangularFace surfaces"
+			" (as in TriangulatedSurface)" % (option,), DeprecationWarning, stacklevel=3)
+
+def _triangle_mesh(triangles):
+	"""Vertices (3t, 3) and faces (t, 3) of a triangle array (t, 3, 3), corners on axis 1."""
+	triangles = N.asarray(triangles, dtype=float).reshape(-1, 3, 3)
+	return triangles.reshape(-1, 3), N.arange(3*len(triangles)).reshape(-1, 3)
+
+def stl_to_tracer_geom(triangles, option=None):
 	'''
+	Geometry managers and placements of triangles, with the frames of TriangulatedSurface
+	(see tracer.models.triangulated_surface.triangle_frames). Degenerate triangles are dropped.
 	Arguments:
-	- triangles: list of n triangle arrays, with each array having in axis 0 the axes and in axis 1 the coordinates
-	- option: 'polygon' or 'triangle' for the geometry manager. Triangles are not faster than polygons so far...
+	- triangles: (n, 3, 3) array (or list of n (3, 3) arrays), corners on axis 0 of each triangle.
+	- option: no longer used (triangles were optionally FlatSimplePolygonGM).
 	Returns:
-	- geoms: list of geometry objects for Tracer
+	- geoms: list of TriangularFace geometry managers
 	- locs: list of location vectors for Tracer
 	- rots: list of rotation matrices for Tracer
 	'''
-	geoms, locs, rots = [], [], []
- 
-	for i, triangle in enumerate(triangles):
-		A, B, C = triangle
-		normal = N.cross(B-A, C-B)
-		normal = normal/N.linalg.norm(normal)
-		phi_n = N.arctan2(normal[1], normal[0])
-		th_n = N.arccos(normal[2])
-		back_rot = N.dot(roty(-th_n), rotz(-phi_n))[:3,:3]
-		Aa, Ba, Ca = A-A, B-A, C-A
-		Ap, Bp, Cp = N.dot(back_rot, N.array([Aa, Ba, Ca]).T).T
-		profile = N.array([[Ap[0], Bp[0], Cp[0]], [Ap[1], Bp[1], Cp[1]]])
-		# Make planar profile
-		if option == 'polygon':
-			geoms.append(FlatSimplePolygonGM(profile))
-		if option == 'triangle':
-			tri_profile = N.zeros((3,2))
-			tri_profile[:2] = profile[:,1:]
-			geoms.append(TriangularFace(tri_profile))
-		locs.append(A)
-		phi_n = N.arctan2(normal[1],normal[0])
-		th_n = N.arccos(normal[2])
-		rots.append(N.dot(rotz(phi_n), roty(th_n))[:3,:3])
+	_option_warning(option)
+	_, pos, rots, edges_local = triangle_frames(*_triangle_mesh(triangles))
+	geoms = [TriangularFace(e.T) for e in edges_local]
+	return geoms, list(pos), list(rots)
 
-	return geoms, locs, rots
-
-def make_stl_tracer_object(triangles, optics, optics_args, option='polygon'):
+def make_stl_tracer_object(triangles, optics, optics_args, option=None):
 	'''
-	Takes in triangle vertices an optics callable or function name and optics arguments and builds the assembled object in Tracer format.
+	Tracer object of triangles (see stl_to_tracer_geom()): a TriangulatedSurface whose faces
+	each have their own optics optics(**optics_args) and their own bounding box.
 	'''
-	from tracer import optics_callables
-	surfs, bounds = [], []
-	geoms, locs, rots = stl_to_tracer_geom(triangles, option=option)
+	_option_warning(option)
+	vertices, faces = _triangle_mesh(triangles)
+	return TriangulatedSurface(vertices, faces, optics(**optics_args), copy_optics=True,
+		face_bounds=True, fixed_color=(0, 1, 0), resolution=None)
 
-	for i, geom in enumerate(geoms):
-		opt = optics(**optics_args)
-		surf = Surface(geometry=geom, optics=opt, location=locs[i], rotation=rots[i], fixed_color=(0,1,0))
-		surfs.append(surf)
-		bounds.append(BoundaryBox(AABB(triangles[i].T)))
-
-	return AssembledObject(surfs=surfs, bounds=bounds)
-
-def load_stl_into_tracer(stl_file, optics, optics_args, option='polygon'):
+def load_stl_into_tracer(stl_file, optics, optics_args, option=None):
 	'''Tracer object of the triangles of a STL, PLY or OBJ file (see make_stl_tracer_object()).'''
 	triangles = load_stl(stl_file)
 	return make_stl_tracer_object(triangles, optics, optics_args, option)
