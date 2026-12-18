@@ -137,7 +137,9 @@ Doc with renders and measurements: "Backward tracing in Tracer"
   if the camera is). Unbiased; for a single-node ray it is the monochromatic Fresnel choice.
   Gallery BK7 ball (48 batches): noise in the lamp reflection 15 % → 7 %, brightest 0.3 % of
   pixels 2.5× lower variance, whole image 1.2×, z against the previous render mean 0.02, sd 0.97;
-  render time 395 → 441 s (Fresnel at 31 nodes).
+  render time 395 → 391 s. The Fresnel reflectance is computed for all nodes at once, and only at its
+  own node for rays already collapsed: a loop over the 31 nodes had doubled the time per batch in
+  the glass-ball scene (0.89 → 1.9 s; now 1.0 s).
 - [ ] Colour-weighted collapse: draw the node in proportion to S_k times the colour matching
   functions for colour renders. Unbiased (any p_k > 0 where S_k > 0), but the rays no longer keep
   their energy, so a rendering option.

@@ -497,6 +497,29 @@ class PeriodicBoundary(object):
 		return outg
 
 
+def _fresnel_nodes(cos_i, n1, n2):
+	"""
+	Unpolarised Fresnel reflectance as optics.fresnel, for indices n1, n2 of any shape broadcasting
+	with cos_i = |cos| of the incidence angle (e.g. (K, n) at K wavelength nodes): the real part, and
+	1 where the real indices give total internal reflection (the test of optics.refractions).
+	"""
+	ratio = N.real(n2)/N.real(n1)
+	tir = cos_i**2 < 1. - ratio**2
+	sin2 = 1. - cos_i**2
+	if not (N.any(N.imag(n1)) or N.any(N.imag(n2))): # real indices: real arithmetic (TIR masked below)
+		n1, n2 = N.real(n1), N.real(n2)
+		with N.errstate(invalid='ignore', divide='ignore'):
+			bar = N.sqrt(1. - (n1/n2)**2*sin2)
+			Rs = ((n1*cos_i - n2*bar)/(n1*cos_i + n2*bar))**2
+			Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
+		return N.where(tir, 1., (Rs + Rp)/2.)
+	with N.errstate(invalid='ignore', divide='ignore'):
+		bar = N.sqrt(1. - (n1/n2)**2*sin2 + 0j)
+		Rs = ((n1*cos_i - n2*bar)/(n1*cos_i + n2*bar))**2
+		Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
+		R = N.real((Rs + Rp)/2.)
+	return N.where(tir, 1., R)
+
 class Refractive(object):
 	"""
 	Represents the optics of a surface bordering media with refractive indices defined by a material callable form the optical_constants module on each side. The specific index in which a
@@ -611,29 +634,50 @@ class Refractive(object):
 		n, K = len(selector), len(grid)
 		side = dispersion.media(mats, rays.get_ref_index(selector), S, grid)
 		mk = [N.asarray(m.m(grid))*N.ones(K, dtype=complex) for m in mats]
-		m_in = N.where(side[None,:] == 0, mk[0][:,None], mk[1][:,None]) # (K, n)
-		m_out = N.where(side[None,:] == 0, mk[1][:,None], mk[0][:,None])
+		def indices(nodes, rays_):
+			"""Indices of the media in and out at the given nodes of the given rays (broadcast)."""
+			s0 = side[rays_] == 0
+			return N.where(s0, mk[0][nodes], mk[1][nodes]), N.where(s0, mk[1][nodes], mk[0][nodes])
 		if self._sigma is not None:
 			normals = rf.SlopeError(self._sigma).perturb(normals)
-		R = N.ones((K, n))
-		for k in range(K):
-			refr, _ = optics.refractions(N.real(m_in[k]), N.real(m_out[k]), directions, normals)
-			if refr.any():
-				R[k, refr] = N.real(optics.fresnel(directions[:,refr], normals[:,refr], m_in[k, refr], m_out[k, refr]))
+		cos_i = N.abs(N.sum(directions*normals, axis=0))
+		# A collapsed ray (one node j) needs only R_j: then P = R_j, and its reflected (S R/P) and
+		# refracted (S (1 - R)/(1 - P)) spectra are S itself. Other rays: R at every node, in chunks
+		# that bound the (K, chunk) temporaries.
+		j1 = dispersion.single_node(S)
+		one, many = N.flatnonzero(j1 >= 0), N.flatnonzero(j1 < 0)
+		P = N.ones(n)
+		R1 = N.ones(len(one))
+		if len(one):
+			R1 = _fresnel_nodes(cos_i[one], *indices(j1[one], one))
+			P[one] = R1
+		Rm = N.ones((K, len(many)))
 		w = dispersion.trapezoid(grid)[:,None]
-		E = N.sum(w*S, axis=0)
-		P = N.where(E > 0., N.sum(w*S*R, axis=0)/N.where(E > 0., E, 1.), 1.)
+		for c0 in range(0, len(many), 8192):
+			c = many[c0:c0 + 8192]
+			Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(N.arange(K)[:,None], c[None,:]))
+		if len(many):
+			Sm = S[:, many]
+			E = N.sum(w*Sm, axis=0)
+			P[many] = N.where(E > 0., N.sum(w*Sm*Rm, axis=0)/N.where(E > 0., E, 1.), 1.)
 		u = dispersion.strata(rays, selector)
+		# per-ray factors of the reflected and refracted spectra: a scalar per collapsed ray, a
+		# column per other ray
+		f_refl, f_refr = N.ones((K, n)), N.ones((K, n))
 		if self._single_ray:
 			refl = N.random.uniform(size=n) < P
-			S_refl = S[:, refl]*(R[:, refl]/N.where(P[refl] > 0., P[refl], 1.))
+			if len(many):
+				Pm = P[many]
+				f_refl[:, many] = Rm/N.where(Pm > 0., Pm, 1.)
+				f_refr[:, many] = (1. - Rm)/N.where(Pm < 1., 1. - Pm, 1.)
 			trans = ~refl
-			S_refr = S[:, trans]*((1. - R[:, trans])/N.where(P[trans] < 1., 1. - P[trans], 1.))
 		else:
 			refl = N.ones(n, dtype=bool)
-			S_refl = S*R
-			trans = N.any((1. - R)*S > 0., axis=0)
-			S_refr = S[:, trans]*(1. - R[:, trans])
+			f_refl[:, one] = R1; f_refr[:, one] = 1. - R1
+			f_refl[:, many] = Rm; f_refr[:, many] = 1. - Rm
+			trans = N.any(f_refr*S > 0., axis=0)
+		S_refl = S[:, refl]*f_refl[:, refl]
+		S_refr = S[:, trans]*f_refr[:, trans]
 		reflected_rays = refracted_rays = None
 		if refl.any():
 			S_refl = S_refl.astype(S.dtype, copy=False)
@@ -642,8 +686,7 @@ class Refractive(object):
 				energy=spectral.integrate(S_refl, grid), parents=selector[refl], spectra=S_refl)
 		if trans.any():
 			j, S_col = dispersion.collapse(S_refr.astype(S.dtype, copy=False), grid, None if u is None else u[trans])
-			idx = N.flatnonzero(trans)
-			n1, n2 = m_in[j, idx], m_out[j, idx]
+			n1, n2 = indices(j, N.flatnonzero(trans))
 			refr, dirs = optics.refractions(N.real(n1), N.real(n2), directions[:, trans], normals[:, trans])
 			# the drawn node has 1 - R > 0: it refracts
 			assert refr.all()
