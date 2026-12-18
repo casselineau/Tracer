@@ -63,15 +63,11 @@ def rotate_z_to_normal(vecs, normals):
 	zs = N.zeros((vecs.shape))
 	zs[2] = 1.
 	axes, angles = axes_and_angles_between(zs, normals)
-	# rotate +z to normals
-	rots = []
-	for i, d in enumerate(vecs.T):
-		if angles[i] != 0.:
-			rots.append(general_axis_rotation(axes[:,i], angles[i]))
-		else:
-			rots.append(N.eye(3))
-	vecs = N.einsum('nij, jn->in', rots, vecs)
-	return vecs
+	# rotate +z to normals: Rodrigues' formula for all vectors at once, with the same
+	# rounding of sin and cos as general_axis_rotation (a zero angle gives the identity).
+	s = N.round(N.sin(angles), decimals=14)
+	c = N.round(N.cos(angles), decimals=14)
+	return vecs*c + N.cross(axes, vecs, axis=0)*s + axes*(N.sum(axes*vecs, axis=0)*(1. - c))
 
 def project_on_plane(v1, normal):
 	# projects v1 on the plane defined by the normal
