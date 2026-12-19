@@ -487,7 +487,7 @@ def gpu_model(model, kind):
 def random_weights(model):
 	"""True if the outgoing weights depend on the random draws (GGX microfacet sampling)."""
 	return isinstance(model, Refractor) and isinstance(model.interface, Rough) or \
-		isinstance(getattr(model, 'distribution', None), oc.CookTorranceBRDF)
+		isinstance(getattr(model, 'distribution', None), (oc.CookTorranceBRDF, oc.BRDFTable, oc.BSDFTable, brdf.MERLSampler))
 
 def needs_wavelengths(err):
 	return 'wavelength' in str(err).lower()

@@ -326,5 +326,38 @@ class TestGroupedTrace(unittest.TestCase):
 			self.assertLess(abs(z1 - z0), 5.*N.hypot(sz0, sz1), type(dist).__name__)
 			self.assertLess(abs(w1 - w0), 5.*N.hypot(sw0, sw1) + 1e-12, type(dist).__name__)
 
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_tables_same_statistics(self):
+		"""Tabulated BRDFs and BSDFs (exact weights included) and the MERL sampler: same statistics on the GPU."""
+		import cupy
+		from tracer import reflectance as rf, brdf
+		rng = N.random.default_rng(7)
+		nr = 100000
+		d = rng.normal(size=(3, nr)); d /= N.sqrt((d**2).sum(axis=0))
+		d[2] = -N.abs(d[2])
+		nrm = N.tile(N.c_[[0., 0., 1.]], nr)
+		b = RayBundle(N.zeros((3, nr)), d, energy=N.ones(nr), wavelengths=rng.uniform(400., 1000., nr))
+		class G(object):
+			def get_normals(self):
+				return nrm
+		hit = rf.Hit(G(), b, N.arange(nr))
+		ti, tr, ph = N.radians(N.arange(0., 90., 10.)), N.radians(N.linspace(0., 90., 19)), N.radians(N.linspace(0., 180., 19))
+		ct = brdf.CookTorranceBRDF(m=1.5 + 3j, alpha=.3, R_lam=.1)
+		th_h = N.linspace(0., 1., 90)[:,None,None]
+		lobe = N.broadcast_to(1500.*(.1 + N.exp(-(th_h/.2)**2)), (3, 90, 90, 180)).copy()
+		dists = {'table': brdf.BRDFTable.from_model(ct, ti, tr, ph),
+			'exact weights': brdf.BRDFTable.from_model(ct, ti, tr, ph, exact_weights=True),
+			'spectral': brdf.BRDFTable.from_model(lambda a, b_, c, wavelength: (1. + 1e-3*wavelength)*N.cos(b_)/N.pi*.3 + 0.*a,
+				ti, tr, ph, wavelengths=N.r_[400., 700., 1000.]),
+			'bsdf': brdf.BSDFTable.from_model(brdf.RoughDielectricBSDF(1., 1.5, .3), ti, tr, ph),
+			'merl': brdf.MERLSampler(data=lobe, theta_i_step=N.radians(10.))}
+		for name, dist in dists.items():
+			stats = []
+			for h, n_ in ((hit, nrm), (hit.on(cupy), cupy.asarray(nrm))):
+				o, w = (cupy.asnumpy(a) for a in dist.sample(h, n_))
+				stats.append((w, o[2]*w))
+			for (a, b_) in zip(*stats):
+				self.assertLess(abs(a.mean() - b_.mean()), 5.*N.hypot(a.std(), b_.std())/N.sqrt(nr) + 1e-12, name)
+
 if __name__ == '__main__':
 	unittest.main()

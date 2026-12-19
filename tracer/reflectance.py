@@ -61,7 +61,9 @@ class Hit(object):
 	def subset(self, mask):
 		"""The hit of the rays selected by the boolean mask (same grid)."""
 		sub = copy.copy(self)
-		sub.selector = self.selector[mask]
+		sub.selector = self.selector[to_numpy(mask)]
+		if getattr(self, '_wavelengths', None) is not None:
+			sub._wavelengths = self._wavelengths[mask]
 		sub.n = len(sub.selector)
 		sub.directions = self.directions[:,mask]
 		sub.normals = self.normals[:,mask] if N.ndim(self.normals) == 2 and self.normals.shape[1] == self.n else self.normals
