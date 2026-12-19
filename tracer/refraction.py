@@ -104,6 +104,15 @@ class Refractor(object):
 	def dispersive(self):
 		return any(m.dispersive for m in self.media)
 
+	def on_device(self, rays):
+		"""
+		True if a call can run on a GPU (see TracerEngine.ray_tracer(optics_device=...)): rays with one
+		wavelength each, a smooth or slope-error interface, one outgoing ray per hit. The indices of
+		dispersive media are evaluated on the CPU; the scattering, Fresnel choice and directions on the
+		GPU (its own random numbers: statistical agreement with the CPU).
+		"""
+		return self.single_ray and not isinstance(self.interface, Rough) and not spectral.is_hyperspectral(rays)
+
 	# Indices ------------------------------------------------------------------------------------
 
 	def indices(self, rays, selector, side=None):
@@ -161,7 +170,11 @@ class Refractor(object):
 		normals = geometry.get_normals()
 		directions = rays.get_directions(selector)
 		out = _Out()
-		scat, points, dirs, _ = scatter(media, side, rays, selector, inters)
+		xp = getattr(geometry, 'xp', N) # CuPy for grouped hits with the engine's optics_device
+		if xp is not N and not self.on_device(rays):
+			xp = N
+		self._xp = xp
+		scat, points, dirs, _ = scatter(media, side, rays, selector, inters, xp=xp)
 		if scat.any():
 			loc = N.flatnonzero(scat)
 			out.add(loc, 0, points, dirs, rays.get_energy(selector[loc]), side[loc])
@@ -228,6 +241,10 @@ class Refractor(object):
 	def _smooth(self, out, loc, rays, sel, directions, normals, inters, side):
 		"""Fresnel choice, one wavelength per ray (or wavelength-independent indices)."""
 		m1, m2 = self._complex_indices(rays, sel, side)
+		xp = getattr(self, '_xp', N)
+		if xp is not N: # on the GPU: the Fresnel choice and the directions
+			self._smooth_on_device(xp, out, loc, rays, sel, directions, normals, inters, side, m1, m2)
+			return
 		normals = self.interface.perturb(normals)
 		refr, out_dirs = optics.refractions(N.real(m1), N.real(m2), directions, normals)
 		R = N.ones(len(sel))
@@ -248,6 +265,25 @@ class Refractor(object):
 			None if S is None else S*R)
 		out.add(loc[refr], 1, inters[:,refr], out_dirs, energy[refr]*(1. - R[refr]), 1 - side[refr],
 			None if S is None else S[:,refr]*(1. - R[refr]))
+
+	def _smooth_on_device(self, xp, out, loc, rays, sel, directions, normals, inters, side, m1, m2):
+		"""_smooth (one ray per hit) with the arithmetic and draws on the array module xp."""
+		from tracer.array_module import to_numpy
+		d = xp.asarray(directions)
+		nn = self.interface.perturb(xp.asarray(normals))
+		m1, m2 = xp.asarray(m1), xp.asarray(m2)
+		refr, out_dirs = optics.refractions(xp.real(m1), xp.real(m2), d, nn)
+		R = xp.ones(len(sel))
+		R[refr] = xp.real(optics.fresnel(d[:,refr], nn[:,refr], m1[refr], m2[refr]))
+		refl = xp.random.uniform(size=len(sel)) <= R
+		dirs = xp.zeros((3, len(sel)))
+		dirs[:,refr] = out_dirs
+		dirs = xp.where(refl[None,:], optics.reflections(d, nn), dirs)
+		refl, dirs = to_numpy(refl), to_numpy(dirs)
+		energy = rays.get_energy(sel)
+		t = ~refl
+		out.add(loc[refl], 0, inters[:,refl], dirs[:,refl], energy[refl], side[refl])
+		out.add(loc[t], 1, inters[:,t], dirs[:,t], energy[t], 1 - side[t])
 
 	def _smooth_hyperspectral(self, out, loc, rays, sel, directions, normals, inters, side):
 		"""

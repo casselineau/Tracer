@@ -39,9 +39,20 @@ class HenyeyGreenstein(object):
 	def key(self):
 		return ('HenyeyGreenstein', self.coeff, self.g)
 
-	def sample(self, n):
-		"""Polar and azimuthal angles (about the incident direction) of n scattered rays."""
-		return self._phase.sample(n)
+	def sample(self, n, xp=N):
+		"""
+		Polar and azimuthal angles (about the incident direction) of n scattered rays; xp: the array
+		module (CuPy: drawn on the GPU, with the same inverse CDF).
+		"""
+		if xp is N:
+			return self._phase.sample(n)
+		R = xp.random.uniform(size=n)
+		s = 2.*R - 1.
+		phis = 2.*N.pi*xp.random.uniform(size=n)
+		g = self.g
+		if g == 0:
+			return xp.arccos(s), phis
+		return xp.arccos(1./(2*g)*(1. + g**2 - ((1. - g**2)/(1. + g*s))**2)), phis
 
 	def __repr__(self):
 		return 'HenyeyGreenstein(%r, g=%r)' % (self.coeff, self.g)
@@ -268,44 +279,51 @@ def resolve(media, rays, selector):
 				_legacy_side(media, rays, selector)
 	return side
 
-def scatter(media, side, rays, selector, inters, keep_path_lengths=False):
+def scatter(media, side, rays, selector, inters, keep_path_lengths=False, xp=N):
 	"""
 	Scattering before the surface: the rays (selector of rays, in media[side]) travelling from their
 	vertices to inters (3 by n) scatter on the way with the probability of their medium.
 
 	Returns scat (n, bool), the scattering points (3 by scat.sum()), the scattered directions and,
 	with keep_path_lengths, the path left to the next scattering of the rays that reach the surface
-	(physical units; see optics.scattering), or None if no medium scatters.
+	(physical units; see optics.scattering), or None if no medium scatters. xp - array module of the
+	draws and arithmetic (CuPy: on the GPU); the results are NumPy arrays.
 	"""
 	coeffs = N.array([m.scat_coeff for m in media])
 	if not N.any(coeffs[side] > 0.) and not keep_path_lengths:
 		return N.zeros(len(selector), dtype=bool), None, None, None
-	scaling = N.array([m.scaling for m in media])[side]
-	prev = rays.get_vertices(selector)
-	lengths = N.sqrt(N.sum((inters - prev)**2, axis=0))*scaling
-	sigma = coeffs[side]
+	from tracer.array_module import to_numpy
+	on = (lambda a: a) if xp is N else xp.asarray
+	scaling = on(N.array([m.scaling for m in media])[side])
+	prev = on(rays.get_vertices(selector))
+	lengths = xp.sqrt(xp.sum((on(inters) - prev)**2, axis=0))*scaling
+	sigma = on(coeffs[side])
 	s_c = prop(rays, 'scat_coeff', selector)
 	if s_c is not None:
 		if not N.isrealobj(s_c): # path left to the next scattering, from a periodic boundary
-			sigma = sigma + 1j*N.imag(s_c)
+			sigma = sigma + 1j*on(N.imag(s_c))
 	out = optics.scattering(sigma, lengths, keep_path_lengths)
 	scat, paths = out[0], out[1]
-	to_scatter = out[2] if keep_path_lengths else None
+	to_scatter = to_numpy(out[2]) if keep_path_lengths else None
 	paths = paths/scaling
 	if not scat.any():
-		return scat, None, None, to_scatter
-	d = rays.get_directions(selector)
+		return to_numpy(scat), None, None, to_scatter
+	d = on(rays.get_directions(selector))
 	points = prev[:,scat] + paths[scat]*d[:,scat]
-	s_side = side[scat]
+	s_side = side[to_numpy(scat)]
 	ths, phis = N.zeros(len(s_side)), N.zeros(len(s_side))
+	if xp is not N:
+		ths, phis = xp.asarray(ths), xp.asarray(phis)
 	for k, m in enumerate(media): # draws medium by medium, in the surface's order
 		these = s_side == k
 		if these.any():
-			ths[these], phis[these] = m.scattering.sample(N.sum(these))
+			these = on(these)
+			ths[these], phis[these] = m.scattering.sample(int(these.sum()), xp)
 	from ray_trace_utils.vector_manipulations import rotate_z_to_normal
-	dirs = N.array([N.sin(ths)*N.cos(phis), N.sin(ths)*N.sin(phis), N.cos(ths)])
+	dirs = xp.stack([xp.sin(ths)*xp.cos(phis), xp.sin(ths)*xp.sin(phis), xp.cos(ths)]) if xp is not N else \
+		N.array([N.sin(ths)*N.cos(phis), N.sin(ths)*N.sin(phis), N.cos(ths)])
 	dirs = rotate_z_to_normal(dirs, d[:,scat]) # about the incident directions
-	return scat, points, dirs, to_scatter
+	return to_numpy(scat), to_numpy(points), to_numpy(dirs), to_scatter
 
 def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
 	"""

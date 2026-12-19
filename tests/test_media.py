@@ -268,3 +268,30 @@ class TestSurfaces(unittest.TestCase):
 		b.set_medium(air)
 		with self.assertRaises(ValueError):
 			engine.ray_tracer(b, reps=50, min_energy=1e-10)
+
+try:
+	import cupy
+	HAVE_CUPY = cupy.cuda.runtime.getDeviceCount() > 0
+except Exception:
+	HAVE_CUPY = False
+
+@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+class TestOnDevice(unittest.TestCase):
+	def test_henyey_greenstein(self):
+		"""Draws on the GPU: mean cosine g, uniform azimuths."""
+		for g in (0., .7, -.4):
+			th, phi = HenyeyGreenstein(1., g).sample(400000, cupy)
+			cos = cupy.cos(th).get()
+			self.assertLess(abs(cos.mean() - g), 5.*cos.std()/N.sqrt(len(cos)))
+			self.assertLess(abs(phi.get().mean() - N.pi), .01)
+
+	def test_scatter(self):
+		"""Scattered fraction 1 - exp(-sigma L) with the draws on the GPU."""
+		media = (Medium(1., scattering=HenyeyGreenstein(2., .7)),)
+		b = rays(200000, ref_index=N.ones(200000))
+		sel = N.arange(200000)
+		inters = b.get_vertices() + .8*b.get_directions()
+		scat, points, dirs, _ = scatter(media, N.zeros(200000, dtype=int), b, sel, inters, xp=cupy)
+		p = 1. - N.exp(-2.*.8)
+		self.assertLess(abs(scat.mean() - p), 5.*N.sqrt(p*(1. - p)/len(scat)))
+		N.testing.assert_allclose(N.linalg.norm(dirs, axis=0), 1., rtol=1e-12)
