@@ -190,23 +190,32 @@ class Reflector(object):
 		return self._through_medium(m, geometry, rays, selector)
 
 	def _through_medium(self, m, geometry, rays, selector):
-		"""The volume of medium m on the paths to the surface, then the surface's reflection."""
-		if len(selector) == 0:
+		"""
+		The volume of medium m on the paths to the surface (scattering on the way, attenuation of the
+		incident rays up to their scattering point or hit), then the surface acts on what arrives.
+		"""
+		n = len(selector)
+		if n == 0:
 			return RayBundle().empty_bund()
 		side = media.resolve((m,), rays, selector)
-		scat, points, dirs, _ = media.scatter((m,), side, rays, selector, geometry.get_intersection_points_global())
+		inters = geometry.get_intersection_points_global()
+		scat, points, dirs, _ = media.scatter((m,), side, rays, selector, inters)
+		ends = inters.copy()
 		if scat.any():
-			reach = N.flatnonzero(~scat)
-			parts = [rays.inherit(selector[scat], vertices=points, direction=dirs, parents=selector[scat])]
-			if len(reach):
-				parts.append(self._surface(_GeometrySubset(geometry, reach), rays, selector[reach]))
-			outg = concatenate_rays(parts) if len(parts) > 1 else parts[0]
-			order = media.hit_order(selector, outg.get_parents(), N.zeros(outg.get_num_rays()))
-			outg = outg.inherit(order)
+			ends[:,scat] = points
+		# The incident rays at the end of their path in the medium, attenuated (one per hit).
+		arriving = rays.inherit(selector, vertices=ends, parents=selector)
+		self.attenuations, self.spectral_attenuations = media.attenuate((m,), N.zeros(n, dtype=int), rays, arriving)
+		reach = N.flatnonzero(~scat)
+		if not scat.any():
+			outg = self._surface(geometry, arriving, N.arange(n))
 		else:
-			outg = self._surface(geometry, rays, selector)
-		self.attenuations, self.spectral_attenuations = media.attenuate((m,), N.zeros(outg.get_num_rays(), dtype=int),
-			rays, outg)
+			parts = [arriving.inherit(N.flatnonzero(scat), direction=dirs, parents=N.flatnonzero(scat))]
+			if len(reach):
+				parts.append(self._surface(_GeometrySubset(geometry, reach), arriving, reach))
+			outg = concatenate_rays(parts) if len(parts) > 1 else parts[0]
+			outg = outg.inherit(N.argsort(outg.get_parents(), kind='stable'))
+		outg.set_parents(selector[outg.get_parents()]) # positions in the hits -> rays
 		media.tag(outg, m)
 		return outg
 
@@ -452,18 +461,12 @@ class LambertianAbsorbant(Lambertian, Absorbant):
 	"""
 	Opaque Lambertian surface at the boundary of an absorbing volume: the paths to the surface are
 	attenuated (attenuation_coefficient, grey; None: the absorption index of the rays' ref_index),
-	then absorptivity of the energy is absorbed at the surface.
+	then absorptivity of the energy arriving is absorbed at the surface. Preset of
+	Reflector(absorptivity, Diffuse(ang_range), medium=RaysMedium(attenuation_coefficient)).
 	"""
 	def __init__(self, absorptivity=0., attenuation_coefficient=0., ang_range=N.pi/2., scaling=1.):
-		Lambertian.__init__(self, absorptivity=0., ang_range=ang_range) # absorption at the surface: below
+		Lambertian.__init__(self, absorptivity=absorptivity, ang_range=ang_range)
 		self.medium = RaysMedium(attenuation_coefficient, scaling=scaling)
-		self._absorptivity = absorptivity
-
-	def __call__(self, geometry, rays, selector):
-		outg = Reflector.__call__(self, geometry, rays, selector)
-		outg.set_energy(outg.get_energy()*(1. - self._absorptivity))
-		scale_spectra(outg, 1. - self._absorptivity)
-		return outg
 
 class PeriodicBoundary(Periodic):
 	"""
@@ -626,8 +629,7 @@ def grouped_calls():
 	Calls of the optical functions the engine may call once for the hits of all the surfaces sharing
 	them (see shared_optics): outgoing rays in hit order, from the hits only.
 	"""
-	return (Reflector.__call__, Transparent.__call__, LambertianAbsorbant.__call__, Refractor.__call__,
-		Periodic.__call__)
+	return (Reflector.__call__, Transparent.__call__, Refractor.__call__, Periodic.__call__)
 
 class OpticsCallable(object):
 
@@ -703,8 +705,8 @@ def shared_optics(optics):
 	surfaces sharing it in one call, else None. That needs an optical function whose outgoing rays
 	are in hit order (one or more per hit, with their parents), computed from the hits' rays,
 	normals, points and up direction only: Reflector (with or without a medium), Transparent,
-	Refractor (one ray per hit) and Periodic, and their presets that do not override the call
-	(LambertianAbsorbant too). Accountant extras (attenuations) are per outgoing ray: each surface
+	Refractor (one ray per hit) and Periodic, and their presets that do not override the call.
+	Accountant extras (attenuations) are per outgoing ray: each surface
 	gets its part.
 	"""
 	hook = getattr(type(optics), 'shared_function', None)

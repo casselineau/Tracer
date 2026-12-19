@@ -202,6 +202,20 @@ class TestSurfaces(unittest.TestCase):
 		N.testing.assert_array_equal(N.sort(out.get_parents()), sel)
 		self.assertEqual(set(out.get_media()), {fog})
 
+	def test_reflector_split(self):
+		"""Attenuation on the way, then the surface absorbs a of what arrives: E (1 - T) and a E T."""
+		from tracer import reflectance as rf
+		bund = rays(500, ref_index=N.ones(500))
+		sel = N.arange(0, 500, 2)
+		g = self.Geom(bund, sel)
+		opt = oc.accounted(oc.Reflector(.3, rf.Diffuse(), medium=Medium(1., attenuation=.5)), 'Absorber', 'Attenuator')
+		opt(g, bund, sel)
+		absorbed, attenuated = opt.get_all_hits()
+		E = bund.get_energy(sel)
+		T = N.exp(-.5*N.linalg.norm(g.p - bund.get_vertices(sel), axis=0))
+		N.testing.assert_allclose(attenuated, E*(1. - T), rtol=1e-12)
+		N.testing.assert_allclose(absorbed, .3*E*T, rtol=1e-12)
+
 	def test_periodic_in_medium(self):
 		"""Periodic(period, medium) as the ScatteringAbsorbantPeriodicBoundary preset, with tags."""
 		from tracer.periodic import Periodic
