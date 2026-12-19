@@ -1,4 +1,5 @@
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.spatial_geometry import general_axis_rotation
 
 
@@ -14,8 +15,9 @@ def get_angles(v1, v2, signed=False):
 			costheta = N.vecdot(v1.T, v2)
 			angs = N.arccos(costheta)
 	else:
-		costheta = N.vecdot(v1.T, v2.T)
-		angs = N.arccos(costheta)
+		xp = xp_of(v1, v2)
+		costheta = N.vecdot(v1.T, v2.T) if xp is N else xp.sum(v1.T*v2.T, axis=-1)
+		angs = xp.arccos(costheta)
 	if signed == True:
 		sign = N.sign(proj)
 		sign[sign==0] = 1.
@@ -60,14 +62,15 @@ def rotate_z_to_normal(vecs, normals):
 	along the plane formed between each direction and their respective normal
 	unlike the rotate_to_z alternative in the tracer.spatial_geometry module.
 	'''
-	zs = N.zeros((vecs.shape))
+	xp = xp_of(vecs, normals) # NumPy or CuPy arrays
+	zs = xp.zeros((vecs.shape))
 	zs[2] = 1.
 	axes, angles = axes_and_angles_between(zs, normals)
 	# rotate +z to normals: Rodrigues' formula for all vectors at once, with the same
 	# rounding of sin and cos as general_axis_rotation (a zero angle gives the identity).
-	s = N.round(N.sin(angles), decimals=14)
-	c = N.round(N.cos(angles), decimals=14)
-	return vecs*c + N.cross(axes, vecs, axis=0)*s + axes*(N.sum(axes*vecs, axis=0)*(1. - c))
+	s = xp.round(xp.sin(angles), decimals=14)
+	c = xp.round(xp.cos(angles), decimals=14)
+	return vecs*c + xp.cross(axes, vecs, axis=0)*s + axes*(xp.sum(axes*vecs, axis=0)*(1. - c))
 
 def project_on_plane(v1, normal):
 	# projects v1 on the plane defined by the normal
@@ -79,10 +82,11 @@ def project_on_plane(v1, normal):
 
 def get_plane_normals(v1, v2):
 	# returns the normal to a plane defined by v1 and v2
-	plane = N.cross(v1, v2).T
-	plane /= N.sqrt(N.sum(plane**2, axis=0))
-	nans = N.isnan(plane[0])
-	plane[:, nans] = N.array([[1., 0., 0.]]).T
+	xp = xp_of(v1, v2)
+	plane = xp.cross(v1, v2).T
+	plane /= xp.sqrt(xp.sum(plane**2, axis=0))
+	nans = xp.isnan(plane[0])
+	plane[:, nans] = xp.asarray([[1., 0., 0.]]).T
 	return plane
 
 def AABB(vecs):

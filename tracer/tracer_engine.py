@@ -170,7 +170,13 @@ class TracerEngine():
 				surf._selected = gm._idxs = g['hits'][k]
 				gm._prm, gm._global = prm[sl], points[:,sl]
 				geoms.append(gm)
-			outg = g['model'](_HitsGeometry(geoms, counts, v, d, prm, points), bundle, rays) # parents: indices in bundle
+			hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points)
+			if self._optics_xp is not None:
+				hits_geom.xp = self._optics_xp # optics parts evaluated on the GPU (see Reflector)
+				with self._optics_gpu:
+					outg = g['model'](hits_geom, bundle, rays)
+			else:
+				outg = g['model'](hits_geom, bundle, rays) # parents: indices in bundle
 			for k, s in enumerate(members):
 				opt = surfaces[s].get_optics_manager()
 				if isinstance(opt, AccountedOptics) and len(opt.accountants):
@@ -202,7 +208,7 @@ class TracerEngine():
 		return full.inherit(order), weak[order]
 
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None,
-			keep_last=True, backend='numpy', device=None, group_optics=True, **kwargs):
+			keep_last=True, backend='numpy', device=None, group_optics=True, optics_device=None, **kwargs):
 		"""
 		Creates a ray bundle or uses a reflected ray bundle, and intersects it
 		with all objects, uses intersect_ray(). Based on the intersections,
@@ -242,6 +248,12 @@ class TracerEngine():
 			iteration, each with its own accountants; the outgoing rays stay in surface order.
 			Results are the same as with False (one call per surface), except that stochastic
 			optics draw their random numbers in another order.
+		optics_device - None (default): optics on the CPU. 'cuda' or 'cuda:<n>': the optics of
+			grouped surfaces (group_optics) run on that GPU with CuPy, where their parts support it
+			(Reflector with Constant or Angular absorptance, Specular, Diffuse or SpecularDiffuse
+			distributions, SlopeError normals; rays with one wavelength each). Their random numbers
+			then come from CuPy's generator (cupy.random.seed): the same results in distribution,
+			not ray by ray.
 		
 		Returns: 
 		A tuple containing an array of vertices and an array of the the direcitons
@@ -302,6 +314,13 @@ class TracerEngine():
 			ray_ownership = -1*N.ones(num_rays)
 			surfs_relevancy = [None]*num_surfs # every surface tests every ray
 
+		self._optics_xp = None
+		if optics_device is not None:
+			import cupy
+			if not (optics_device == 'cuda' or str(optics_device).startswith('cuda:')):
+				raise ValueError(f"optics_device must be None, 'cuda' or 'cuda:<n>', got {optics_device!r}")
+			self._optics_xp = cupy
+			self._optics_gpu = cupy.cuda.Device(int(optics_device.split(':')[1]) if ':' in optics_device else 0)
 		if accel and group_optics:
 			# Optical functions shared by several surfaces: their hits are processed in one call.
 			models = [shared_optics(s.get_optics_manager()) for s in surfaces]

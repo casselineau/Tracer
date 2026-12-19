@@ -20,6 +20,7 @@ import numpy as N
 from tracer import optics, sources, spectral
 from tracer.spatial_geometry import rotation_to_z
 from ray_trace_utils.vector_manipulations import rotate_z_to_normal
+from tracer.array_module import xp_of, to_numpy
 from scipy.interpolate import RegularGridInterpolator
 
 class Hit(object):
@@ -72,7 +73,19 @@ class Hit(object):
 	def cos_incidence(self, normals=None):
 		"""|cos| of the incidence angle to the (ideal by default) normals."""
 		normals = self.normals if normals is None else normals
-		return N.abs(N.sum(self.directions*normals, axis=0))
+		xp = xp_of(self.directions, normals)
+		return xp.abs(xp.sum(self.directions*normals, axis=0))
+
+	def on(self, xp):
+		"""
+		This hit with its per-ray arrays (directions, normals, energy) on the array module xp (e.g.
+		cupy: the parts evaluating it then run on the GPU). Rays with one wavelength each only.
+		"""
+		new = copy.copy(self)
+		new.directions = xp.asarray(self.directions)
+		new.normals = xp.asarray(self.normals)
+		new.energy = xp.asarray(self.energy)
+		return new
 
 	def incidence_angles(self, normals=None):
 		return N.arccos(N.clip(self.cos_incidence(normals), 0., 1.))
@@ -170,13 +183,14 @@ class Angular(object):
 		self.values = None if values is None else N.asarray(values, dtype=float)
 
 	def fraction(self, cos_theta):
+		xp = xp_of(cos_theta)
 		if self.IAM is not None:
 			a_r, c = self.IAM
-			modifier = (1. - N.exp(-cos_theta**c/a_r))/(1. - N.exp(-1./a_r))
+			modifier = (1. - xp.exp(-cos_theta**c/a_r))/(1. - N.exp(-1./a_r))
 			if self.ang_var == 'absorptance':
 				return 1. - self.a*modifier
 			return (1. - self.a)*modifier
-		value = N.interp(N.arccos(N.clip(cos_theta, 0., 1.)), self.thetas, self.values)
+		value = xp.interp(xp.arccos(xp.clip(cos_theta, 0., 1.)), xp.asarray(self.thetas), xp.asarray(self.values))
 		if self.ang_var == 'absorptance':
 			return 1. - value
 		return value
@@ -299,26 +313,28 @@ class SlopeError(object):
 		"""Perturbed normals (new array)."""
 		if not self.sigma > 0.:
 			return normals
-		size = N.shape(normals[1])
+		xp = xp_of(normals) # NumPy or CuPy (and its random generator)
+		size = normals[1].shape
 		if self.bi_var:
-			tanx = N.tan(N.random.normal(scale=self.sigma, size=size))
-			tany = N.tan(N.random.normal(scale=self.sigma, size=size))
+			tanx = xp.tan(xp.random.normal(scale=self.sigma, size=size))
+			tany = xp.tan(xp.random.normal(scale=self.sigma, size=size))
 			z = (1./(1. + tanx**2 + tany**2))**0.5
-			errors = N.vstack((tanx*z, tany*z, z))
+			errors = xp.vstack((tanx*z, tany*z, z))
 		else:
-			th = N.random.normal(scale=self.sigma, size=size)
-			phi = N.random.uniform(low=0., high=2.*N.pi, size=size)
-			errors = N.vstack((N.sin(th)*N.cos(phi), N.sin(th)*N.sin(phi), N.cos(th)))
+			th = xp.random.normal(scale=self.sigma, size=size)
+			phi = xp.random.uniform(low=0., high=2.*N.pi, size=size)
+			errors = xp.vstack((xp.sin(th)*xp.cos(phi), xp.sin(th)*xp.sin(phi), xp.cos(th)))
 		real = rotate_z_to_normal(errors, normals)
-		return real/N.sqrt(N.sum(real**2, axis=0))
+		return real/xp.sqrt(xp.sum(real**2, axis=0))
 
 # Distributions ---------------------------------------------------------------------------------
 # sample(hit, normals) -> (directions 3 by n, weight): weight is a factor (see the module doc) applied
 # to the energy in addition to the absorptance, or None.
 
 def _diffuse(normals, ang_range):
-	directs = sources.pillbox_sunshape_directions(normals.shape[1], ang_range=ang_range)
-	return N.sum(rotation_to_z(normals.T)*directs.T[:,None,:], axis=2).T
+	xp = xp_of(normals)
+	directs = sources.pillbox_sunshape_directions(normals.shape[1], ang_range=ang_range, xp=xp)
+	return xp.sum(rotation_to_z(normals.T)*directs.T[:,None,:], axis=2).T
 
 def _diffuse_part(hit, normals, ang_range, guide, mask=None):
 	"""
@@ -382,15 +398,17 @@ class SpecularDiffuse(object):
 	def get_specularity(self, directions, normals):
 		if N.ndim(self.specularity) == 0:
 			return self.specularity
-		cos_theta = N.abs(N.sum(directions*normals, axis=0))
-		return N.interp(N.arccos(N.clip(cos_theta, 0., 1.)), self.thetas, self.specularity)
+		xp = xp_of(directions, normals)
+		cos_theta = xp.abs(xp.sum(directions*normals, axis=0))
+		return xp.interp(xp.arccos(xp.clip(cos_theta, 0., 1.)), xp.asarray(self.thetas), xp.asarray(self.specularity))
 
 	def sample(self, hit, normals):
 		in_directs = hit.directions
-		directs = N.zeros(in_directs.shape)
-		specular = N.random.rand(hit.n) < self.get_specularity(in_directs, normals)
+		xp = xp_of(in_directs, normals) # NumPy or CuPy (and its random generator)
+		directs = xp.zeros(in_directs.shape)
+		specular = xp.random.rand(hit.n) < self.get_specularity(in_directs, normals)
 		directs[:,specular] = optics.reflections(in_directs[:,specular], normals[:,specular])
-		diffuse = N.flatnonzero(~specular)
+		diffuse = xp.flatnonzero(~specular)
 		directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], self.ang_range, self.guide, diffuse)
 		return directs, _weights(hit.n, diffuse, w)
 

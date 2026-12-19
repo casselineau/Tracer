@@ -8,7 +8,8 @@ each run, so stochastic optics draw the same numbers: the ray trees must be iden
 The Kd tree is built once per scene, and its build time is reported apart.
 Each scene is traced as built (one receiver per surface) and with one optical function shared by
 the receivers of equal parameters (copy_optical_manager: one optics call per iteration for all
-of them, each surface keeping its own record).
+of them, each surface keeping its own record); shared optical functions are also run on the GPU
+(optics_device='cuda'), compared with NumPy in energy.
 """
 import sys, os, time, logging, importlib.util
 import numpy as N
@@ -132,3 +133,12 @@ if __name__ == '__main__':
 				trace(asm, bund, kd, backend='warp', device=dev) # compile / load, warm-up
 				t_w, tr = trace(asm, bund, kd, backend='warp', device=dev)
 				print(f'    warp {dev:7s} {t_w:7.3f}s  ({t_base/t_w:.1f}x), identical tree: {same(ref, tr)}')
+			if optics == 'shared' and 'cuda:0' in devices:
+				# Optics on the GPU too (CuPy): same distributions, other random numbers
+				import cupy
+				cupy.random.seed(1)
+				trace(asm, bund, kd, backend='warp', device='cuda:0', optics_device='cuda') # warm-up
+				t_g, tr = trace(asm, bund, kd, backend='warp', device='cuda:0', optics_device='cuda')
+				reflected = lambda t: [t[l].get_energy().sum() for l in range(1, min(4, t.num_bunds())) if ref[l].get_energy().sum() > 0.]
+				dev = N.max(N.abs(N.array(reflected(tr))/reflected(ref) - 1.))
+				print(f'    + GPU optics  {t_g:7.3f}s  ({t_base/t_g:.1f}x), energy of bounces 1-3 within {100*dev:.2f}% of numpy')

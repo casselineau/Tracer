@@ -25,6 +25,11 @@ try:
 	import warp
 except ImportError:
 	warp = None
+try:
+	import cupy
+	HAVE_CUPY = cupy.cuda.runtime.getDeviceCount() > 0
+except Exception:
+	HAVE_CUPY = False
 
 def scene(stochastic=False):
 	"""
@@ -135,6 +140,35 @@ class TestGroupedTrace(unittest.TestCase):
 			tot.append(sum(r[0].sum() for r in rec if r is not None))
 		self.assertNotEqual(tot[0], tot[1]) # the draws differ
 		self.assertLess(abs(tot[1] - tot[0])/tot[0], .02)
+
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_optics_same_totals(self):
+		"""Optics on the GPU (CuPy, its own random numbers): the same absorbed energy within its noise."""
+		import cupy
+		asm = scene(stochastic=True)
+		_, rec = trace(asm)
+		ref = sum(r[0].sum() for r in rec if r is not None)
+		cupy.random.seed(3)
+		_, rec = trace(asm, optics_device='cuda')
+		self.assertLess(abs(sum(r[0].sum() for r in rec if r is not None) - ref)/ref, .02)
+		with self.assertRaises(ValueError):
+			trace(asm, optics_device='gpu')
+
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_parts_same_values(self):
+		"""The deterministic parts give the same values on CuPy arrays as on NumPy arrays."""
+		import cupy
+		from tracer import reflectance as rf, optics
+		from tracer.spatial_geometry import rotation_to_z
+		rng = N.random.default_rng(4)
+		d = rng.normal(size=(3, 500)); d /= N.sqrt((d**2).sum(axis=0))
+		n = rng.normal(size=(3, 500)); n /= N.sqrt((n**2).sum(axis=0))
+		n[:,0] = [0., 0., 1.] # singular case of rotation_to_z
+		tab = rf.Angular(thetas=N.linspace(0., N.pi/2., 5), values=N.linspace(.1, .6, 5))
+		iam = rf.Angular(.9, IAM=(.2, 1.5))
+		for f in (lambda d, n: optics.reflections(d, n), lambda d, n: rotation_to_z(n.T),
+				lambda d, n: tab.fraction(abs((d*n).sum(axis=0))), lambda d, n: iam.fraction(abs((d*n).sum(axis=0)))):
+			N.testing.assert_allclose(cupy.asnumpy(f(cupy.asarray(d), cupy.asarray(n))), f(d, n), rtol=1e-13, atol=1e-15)
 
 if __name__ == '__main__':
 	unittest.main()

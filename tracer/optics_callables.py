@@ -8,6 +8,7 @@ from tracer.reflectance import Constant, Angular, Spectral, AngularSpectral, Fre
 	Specular, Diffuse, SpecularDiffuse, SemiDiffuse
 from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable
 import numpy as N
+from tracer.array_module import to_numpy
 from tracer.ray_bundle import RayBundle
 from ray_trace_utils.vector_manipulations import rotate_z_to_normal
 from ray_trace_utils.sampling import Henyey_Greenstein
@@ -165,18 +166,37 @@ class Reflector(object):
 			return a.fraction(N.abs(N.sum(directions*normals, axis=0)))
 		raise TypeError('%s depends on wavelength: use it through the optics call' % type(a).__name__)
 
+	# Parts that also run on CuPy arrays (GPU): see on_device()
+	device_parts = (rf.Constant, rf.Angular, rf.Specular, rf.Diffuse, rf.SpecularDiffuse, rf.SlopeError, type(None))
+
+	def on_device(self, hit):
+		"""
+		True if this hit can be evaluated on a GPU: all parts support it, the rays have one
+		wavelength each, and the diffuse reflections are not guided.
+		"""
+		return (not hit.hyperspectral and getattr(self.distribution, 'guide', None) is None
+			and all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals)))
+
 	def __call__(self, geometry, rays, selector):
 		hit = rf.Hit(geometry, rays, selector)
 		for part in (self.absorptance, self.distribution):
 			hit.refine(getattr(part, 'wavelengths', None))
+		host_hit = hit
+		xp = getattr(geometry, 'xp', N) # CuPy for grouped hits with the engine's optics_device
+		if xp is not N and self.on_device(hit):
+			hit = hit.on(xp) # evaluated on the GPU, results brought back below
 		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
 		directions, weight = self.distribution.sample(hit, normals)
 		factor = rf.combine(self.absorptance.reflected_fraction(hit), weight)
 		if self.one_sided:
 			up = geometry.up()
-			proj = N.sum(hit.directions*(up[:,None] if up.ndim == 1 else up), axis=0) # per ray if several surfaces
+			if hit is not host_hit:
+				up = xp.asarray(up)
+			proj = (hit.directions*(up[:,None] if up.ndim == 1 else up)).sum(axis=0) # per ray if several surfaces
 			factor = factor*(proj <= 0)
-		return rf.outgoing(hit, factor, vertices=geometry.get_intersection_points_global(), direction=directions)
+		if hit is not host_hit:
+			directions, factor = to_numpy(directions), to_numpy(factor)
+		return rf.outgoing(host_hit, factor, vertices=geometry.get_intersection_points_global(), direction=directions)
 
 def _absorptance(absorptivity=0., ang_var=None, IAM=None, thetas=None, values=None):
 	"""Absorptance model from the arguments of the reflective presets."""

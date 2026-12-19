@@ -85,22 +85,24 @@ def single_ray_source(position, direction, flux=None):
 	singray.set_energy(flux*N.ones(1))
 	return singray
 
-def Lambertian_directions(num_rays, ang_range, normals=None):
+def Lambertian_directions(num_rays, ang_range, normals=None, xp=N):
 	# Diffuse divergence from +Z:
 	# development based on eq. 2.12  from [1]
-	xi1 = random.uniform(low=0., high=2.*N.pi, size=num_rays) # Phi
+	# xp: numpy, or cupy for directions drawn on the GPU (cupy's random generator)
+	rnd = random if xp is N else xp.random
+	xi1 = rnd.uniform(low=0., high=2.*N.pi, size=num_rays) # Phi
 	if ang_range == 0.:
-		dirs = N.zeros((3, num_rays))
+		dirs = xp.zeros((3, num_rays))
 		dirs[2] = 1.
 	else:
-		xi2 = random.uniform(size=num_rays) # Rtheta
-		sinsqrt = N.sin(ang_range)*N.sqrt(xi2)
-		dirs = N.vstack((N.cos(xi1)*sinsqrt, N.sin(xi1)*sinsqrt , N.sqrt(1.-sinsqrt**2.)))
+		xi2 = rnd.uniform(size=num_rays) # Rtheta
+		sinsqrt = N.sin(ang_range)*xp.sqrt(xi2)
+		dirs = xp.vstack((xp.cos(xi1)*sinsqrt, xp.sin(xi1)*sinsqrt , xp.sqrt(1.-sinsqrt**2.)))
 	if normals is not None:
 		dirs = rotate_z_to_normal(dirs, normals)
 	return dirs
 
-def pillbox_sunshape_directions(num_rays, ang_range):
+def pillbox_sunshape_directions(num_rays, ang_range, xp=N):
 	"""	Calculates directions for a ray bundles with ``num_rays`` rays, distributed
 	as a pillbox sunshape shining toward the +Z axis, and deviating from it by
 	at most ang_range, such that if all rays have the same energy, the flux
@@ -114,7 +116,7 @@ def pillbox_sunshape_directions(num_rays, ang_range):
 	A (3, num_rays) array whose each column is a unit direction vector for one
 		ray, distributed to match a pillbox sunshape.
 	"""
-	return Lambertian_directions(num_rays, ang_range)
+	return Lambertian_directions(num_rays, ang_range, xp=xp)
 
 def bivariate_directions(num_rays, ang_range_hor, ang_range_vert):
 	"""

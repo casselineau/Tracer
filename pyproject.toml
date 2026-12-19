@@ -28,6 +28,7 @@ plot = ["matplotlib"]
 materials = ["pyyaml"]
 # Compiled closest-hit search, CPU and NVIDIA GPU: TracerEngine.ray_tracer(backend='warp')
 warp = ["warp-lang"]
+gpu = ["warp-lang", "cupy-cuda12x"]
 all = ["matplotlib", "pyyaml"]
 test = ["pytest", "matplotlib", "pyyaml"]
 
