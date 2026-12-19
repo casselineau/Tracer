@@ -18,6 +18,7 @@ from tracer.tracer_engine import TracerEngine
 from tracer.ray_bundle import RayBundle
 from tracer.spatial_geometry import translate, rotx
 import tracer.optics_callables as oc
+from tracer.sources import make_hyperspectral
 
 def square_and_triangle():
 	sq = mesh_io.Mesh([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], [[0, 1, 2, 3]], 'square',
@@ -168,7 +169,7 @@ def traced_scene(polychromatic=False):
 	"""A receiver plate (moved and turned, in a named object) under a beam, and a cylinder around it."""
 	N.random.seed(3)
 	if polychromatic:
-		opt = oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver(
+		opt = oc.Lambertian_directional_axisymmetric_piecewise_spectralHyperspectralAbsorberReceiver(
 			N.r_[0., N.pi/2.].repeat(2), N.tile(N.r_[.9, .3], 2), N.tile(N.r_[400e-9, 800e-9], 2))
 	else:
 		opt = oc.LambertianReceiver(.8)
@@ -187,9 +188,9 @@ def traced_scene(polychromatic=False):
 	kw = {}
 	wl = N.linspace(400e-9, 800e-9, 5)
 	b = RayBundle(v, d, energy=N.full(n, 1./n), ref_index=N.ones(n),
-		**(dict(wavelengths=N.tile(wl[:, None], (1, n))) if polychromatic else {}))
+		)
 	if polychromatic:
-		b._create_property('spectra', N.full((5, n), 1./n/400e-9))
+		make_hyperspectral(b, wl, N.full((5, n), 1./n/400e-9))
 	engine.ray_tracer(b, reps=3, min_energy=1e-12)
 	return engine, plate, wall
 

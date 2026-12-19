@@ -249,6 +249,67 @@ class GeometryManager(object):
 			if hasattr(self, attr):
 				delattr(self, attr)
 
+	# Area sampling (optional): uniform points on the surface, used by backward-tracing
+	# sensors and surface emitters (see tracer.backward). Subclasses implement
+	# _sample_parent(n), uniform samples on a surface that contains this one (e.g. the
+	# whole cylinder of a clipped cylinder), and _on_surface(points) when they clip it; the
+	# samples outside are rejected. area() is exact where subclasses override it, otherwise
+	# estimated once from the rejection rate of 10**6 samples and cached (delete _area_cache
+	# if the dimensions change).
+	_area_estimate_samples = 1000000
+
+	def _sample_parent(self, n):
+		"""
+		n uniform samples on a surface containing this one.
+
+		Returns points, normals (3 by n, local coordinates, unit normals pointing to the
+		local +z for flat surfaces and away from the axis or centre for quadrics) and the
+		area of that parent surface.
+		"""
+		raise NotImplementedError("%s does not implement area sampling" % type(self).__name__)
+
+	def _outward_normals(self, points):
+		"""
+		Unit normals (3 by n, local) at local points on the surface, with a fixed orientation
+		(see _sample_parent), unlike get_normals() which faces the incoming rays. Must not use
+		the state of the trace (used while the engine traces).
+		"""
+		raise NotImplementedError("%s does not implement _outward_normals" % type(self).__name__)
+
+	def _on_surface(self, points):
+		"""Which of the local points (3 by n) of the parent surface are on this surface."""
+		return N.ones(points.shape[1], dtype=bool)
+
+	def area(self):
+		"""Area of the surface (estimated by rejection sampling if not known exactly)."""
+		if getattr(self, '_area_cache', None) is None:
+			n = self._area_estimate_samples
+			points, _, parent_area = self._sample_parent(n)
+			self._area_cache = parent_area*N.count_nonzero(self._on_surface(points))/float(n)
+		return self._area_cache
+
+	def sample(self, n):
+		"""
+		n points uniformly distributed on the surface.
+
+		Returns:
+		points, normals - 3 by n local coordinates and unit normals (see _sample_parent).
+		area - the area of the surface.
+		"""
+		n = int(n)
+		points, normals = [], []
+		got, tries = 0, 0
+		while got < n:
+			p, q, _ = self._sample_parent(max(2*(n - got), 64))
+			keep = self._on_surface(p)
+			points.append(p[:,keep])
+			normals.append(q[:,keep])
+			got += N.count_nonzero(keep)
+			tries += 1
+			if got == 0 and tries > 20:
+				raise ValueError("%s: no sample falls on the surface" % type(self).__name__)
+		return N.hstack(points)[:,:n], N.hstack(normals)[:,:n], self.area()
+
 	def get_scene_graph(self, resolution=None, frame=None):
 		"""
 		Any object that provides a nice QuadMesh from the previous code should be able to render in Coin3D with with the following...

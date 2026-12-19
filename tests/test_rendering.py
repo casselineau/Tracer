@@ -16,6 +16,7 @@ from tracer.object import AssembledObject
 from tracer.assembly import Assembly
 from tracer.tracer_engine import TracerEngine
 import tracer.optics_callables as oc
+from tracer.sources import make_hyperspectral
 
 HAS_PIVY = importlib.util.find_spec('pivy') is not None
 if not HAS_PIVY:
@@ -228,7 +229,7 @@ class TestExplorer(unittest.TestCase):
 		ex.click(self.entry(self.plate))
 		text = '\n'.join(ex.info_lines())
 		for s in ("Surface 'plate'", "AssembledObject 0 'box' / surface 0", 'Geometry: RectPlateGM',
-				'width = 2', 'Optics: LambertianReceiver', 'abs = 0.9', 'accountants[0]: AbsorptionAccountant'):
+				'width = 2', 'Optics: LambertianReceiver', 'absorptance: Constant', 'a = 0.9', 'accountants[0]: AbsorptionAccountant'):
 			self.assertIn(s, text)
 		ex.click(self.entry(self.side))
 		self.assertIn('position = [2., 0., 0.]', '\n'.join(ex.info_lines()))
@@ -1136,7 +1137,7 @@ class TestPolychromatic(unittest.TestCase):
 		N.random.seed(5)
 		self.wl = N.linspace(300e-9, 2500e-9, 23)
 		# Green paint: absorbs little at 550 nm, much elsewhere; no angular variation.
-		paint = oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver(
+		paint = oc.Lambertian_directional_axisymmetric_piecewise_spectralHyperspectralAbsorberReceiver(
 			N.r_[0., N.pi/2.].repeat(3), N.tile(N.r_[.9, .1, .9], 2), N.tile(N.r_[300e-9, 550e-9, 2500e-9], 2))
 		self.plate = Surface(RectPlateGM(2., 2.), paint, name='plate')
 		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[self.plate])]))
@@ -1145,14 +1146,15 @@ class TestPolychromatic(unittest.TestCase):
 		shape = N.exp(-((self.wl - 700e-9)/400e-9)**2)
 		spectra = N.outer(shape, N.random.uniform(.5, 1.5, n))/n # W/m, absolute
 		b = RayBundle(v, N.tile(N.c_[[0., 0., -1.]], n), energy=N.trapezoid(spectra, self.wl, axis=0),
-			ref_index=N.ones(n), wavelengths=N.tile(self.wl[:, None], (1, n)))
-		b._create_property('spectra', spectra)
+			ref_index=N.ones(n))
+		make_hyperspectral(b, self.wl, spectra)
 		engine.ray_tracer(b, reps=1, min_energy=1e-15)
 		self.r = Renderer(engine, axes=False)
 		self.ex = self.r.explorer(resolution=4)
 		self.e = self.ex.registry[0]
 		hits = self.plate.get_optics_manager().get_all_hits()
-		self.energy, (self.wls, self.absorbed), self.xyz = hits[0], hits[1], hits[2]
+		# absorbed spectra on one grid: the rays' nodes and the paint's (550 nm), see tracer.spectral
+		self.energy, (self.grid, self.absorbed), self.xyz = hits[0], hits[1], hits[2]
 
 	def test_exact_node_spectra(self):
 		ex = self.ex
@@ -1160,13 +1162,14 @@ class TestPolychromatic(unittest.TestCase):
 		ex.click(self.e)
 		sp = ex.selection_spectrum()
 		self.assertTrue(sp['native'])
-		N.testing.assert_allclose(sp['grid'], self.wl)
+		N.testing.assert_allclose(self.grid, N.unique(N.r_[self.wl, 550e-9]))
+		N.testing.assert_allclose(sp['grid'], self.grid)
 		# The whole plate (4 m2): the sum of the absorbed spectra of its hits, over its area.
 		N.testing.assert_allclose(sp['average']*4., self.absorbed.sum(axis=1), rtol=1e-10)
 		N.testing.assert_allclose(sp['total'], self.energy.sum(), rtol=1e-10)
 		# Most absorbed away from 550 nm (green paint).
-		k550, k400 = N.argmin(abs(self.wl - 550e-9)), N.argmin(abs(self.wl - 400e-9))
-		shape = N.exp(-((self.wl - 700e-9)/400e-9)**2)
+		k550, k400 = N.argmin(abs(self.grid - 550e-9)), N.argmin(abs(self.grid - 400e-9))
+		shape = N.exp(-((self.grid - 700e-9)/400e-9)**2)
 		ratio = sp['average']/shape
 		self.assertLess(ratio[k550], ratio[k400]/3.)
 		# One cell: its hits only, over its area.
@@ -1188,8 +1191,8 @@ class TestPolychromatic(unittest.TestCase):
 		sp = ex.selection_spectrum()
 		self.assertFalse(sp['native'])
 		total = self.absorbed.sum(axis=1)
-		fine = N.unique(N.r_[self.wl, B.lo, B.hi])
-		tf = N.interp(fine, self.wl, total)
+		fine = N.unique(N.r_[self.grid, B.lo, B.hi])
+		tf = N.interp(fine, self.grid, total)
 		for k in range(len(B)):
 			sel = (fine >= B.lo[k]) & (fine <= B.hi[k])
 			N.testing.assert_allclose(sp['power'][k], N.trapezoid(tf[sel], fine[sel]), rtol=1e-10)
@@ -1203,11 +1206,11 @@ class TestPolychromatic(unittest.TestCase):
 		cell = self.absorbed[:, inside].sum(axis=1)/.25 # W/m2/m at the nodes
 		for lam in (self.wl[5], .5*(self.wl[5] + self.wl[6]), 1234.5e-9):
 			ex.show_flux_view('wavelength', wavelength=lam)
-			self.assertAlmostEqual(e.meshes[0].flux[k], N.interp(lam, self.wl, cell)*1e-9, places=12)
+			self.assertAlmostEqual(e.meshes[0].flux[k], N.interp(lam, self.grid, cell)*1e-9, places=12)
 		# Mean wavelength: exact integral of wl*s over the piecewise-linear spectra.
 		ex.show_flux_view('mean_wavelength')
-		fine = N.linspace(self.wl[0], self.wl[-1], 200001)
-		s = N.interp(fine, self.wl, cell)
+		fine = N.linspace(self.grid[0], self.grid[-1], 200001)
+		s = N.interp(fine, self.grid, cell)
 		self.assertAlmostEqual(e.meshes[0].flux[k], N.trapezoid(fine*s, fine)/N.trapezoid(s, fine)*1e9, places=4)
 		# Weights from a CSV curve, interpolated at the band centres.
 		B = ex.ensure_bands()
@@ -1284,7 +1287,7 @@ class TestPolychromatic(unittest.TestCase):
 			ms = ex.export_scene(os.path.join(d, 's.vtm'), selection=True)
 			self.assertEqual(len(ms), 1)
 			N.testing.assert_allclose(ms[0].colors, shown, atol=1e-6) # the colours on screen
-			self.assertEqual(ms[0].cell_data['spectrum'].shape, (16, 23))
+			self.assertEqual(ms[0].cell_data['spectrum'].shape, (16, len(self.grid)))
 			self.assertEqual(ms[0].cell_data['band_flux'].shape[0], 16)
 			N.testing.assert_allclose(ms[0].cell_data['power'].sum(), self.energy.sum(), rtol=1e-12)
 			V, F, cells, fields = mesh_io.read_vtp(os.path.join(d, 's', '0000_plate.vtp'))
@@ -1305,15 +1308,15 @@ class TestPolychromatic(unittest.TestCase):
 		ex.click(self.e)
 		p.refresh(force=True)
 		self.assertIn('Exact polychromatic spectra', p.info.text())
-		self.assertIn('23 wavelength nodes', p.info.text())
+		self.assertIn('%i wavelength nodes' % len(self.grid), p.info.text())
 		line = p.figure.axes[0].lines[-1]
-		N.testing.assert_allclose(line.get_xdata(), self.wl*1e9)
+		N.testing.assert_allclose(line.get_xdata(), self.grid*1e9)
 		with tempfile.TemporaryDirectory() as d:
 			path = os.path.join(d, 's.csv')
 			spectral.write_csv(path, ex.selection_spectrum(), 'density', 'nm')
 			lines = open(path).read().splitlines()
 		self.assertEqual(lines[2], 'wavelength_nm,average,plate')
-		self.assertEqual(len(lines), 3 + 23)
+		self.assertEqual(len(lines), 3 + len(self.grid))
 		row = [float(v) for v in lines[3].split(',')]
 		N.testing.assert_allclose(row[1], ex.selection_spectrum()['average'][0]*1e-9, rtol=1e-8)
 		p.q_band.setChecked(True)

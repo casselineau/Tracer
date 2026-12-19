@@ -1472,7 +1472,7 @@ class SpectrumPanel(QtWidgets.QWidget):
 		self.export.setEnabled(bool(s and s['average'] is not None))
 		if s is None:
 			self.info.setText('No spectral results: trace with optics that record wavelengths '
-				'(e.g. ...SpectralReceiver) or spectra (...PolychromaticReceiver).')
+				'(e.g. ...SpectralReceiver) or spectra (...HyperspectralAbsorberReceiver).')
 		elif s['average'] is None:
 			self.info.setText('Select surfaces, or cells (Ctrl+click), with spectral results.'
 				+ (' %i selected surface(s) without them.' % s['skipped'] if s['skipped'] else ''))
@@ -2022,7 +2022,7 @@ class DirectionPanel(QtWidgets.QWidget):
 		self.export.setEnabled(g['values'] is not None)
 		if g['values'] is None:
 			self.info.setText('Select surfaces whose optics record directions (e.g. LambertianDirectionalReceiver, '
-				'..._PolychromaticDirectionalPolychromaticReceiver).' + (' (%i selected surface(s) without directions)'
+				'..._spectralDirectionalHyperspectralAbsorberReceiver).' + (' (%i selected surface(s) without directions)'
 				% g['skipped'] if g['skipped'] else ''))
 			self.canvas.draw_idle()
 			self.profile_canvas.draw_idle()

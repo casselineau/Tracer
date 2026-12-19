@@ -1,0 +1,165 @@
+"""Backward trace driver."""
+import warnings
+import numpy as N
+from tracer.backward.wrappers import AdjointOptics, bare_optics
+from tracer.backward.emitters import SurfaceEmitter
+from tracer.backward.guiding import Guide
+from tracer.backward.nee import NEE
+from tracer import dispersion
+from tracer.optics_callables import Scattering, BiFacial
+
+MODES = ('exact', 'render')
+
+def scene_media(surfaces):
+	"""
+	Whether the surfaces' optics include scattering media (optics_callables.Scattering), and the
+	material callables of their dispersive optics (refractive indices depending on wavelength).
+	"""
+	scattering, materials = False, []
+	for s in surfaces:
+		o = bare_optics(s.get_optics_manager())
+		opts = [o]
+		if isinstance(o, BiFacial):
+			opts = [bare_optics(o.OpticsCallable_front), bare_optics(o.OpticsCallable_back)]
+		for o in opts:
+			scattering |= isinstance(o, Scattering)
+			mats = getattr(o, '_materials', None)
+			if mats is not None and not hasattr(o, '_ref_idxs'):
+				materials += [m for m in mats if dispersion.is_material(m)]
+	return scattering, materials
+
+def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
+		tree=False, guide=None, nee=False, roulette=None, adjoint=True, caustics=None, photons=None,
+		mode='exact'):
+	"""
+	Trace one batch of backward rays from a sensor and score the emitters they reach.
+
+	The scene (engine's assembly) is traced as declared: during the trace, the optics of every
+	surface are wrapped in AdjointOptics (emission scoring, adjoint correction, next-event
+	estimation, accountants bypassed) and restored afterwards.
+
+	Arguments:
+	engine - a TracerEngine of the scene.
+	sensor - a sensor (SurfaceSensor, PinholeCamera, OrthographicCamera) generating the rays.
+	emitters - list of emitters (SurfaceEmitter of surfaces of the scene, DirectionalEmitter,
+		PointEmitter, EnvironmentEmitter).
+	reps, min_energy, accel, Kd_Tree, tree - passed to TracerEngine.ray_tracer.
+	guide - None, or alpha: probability of guiding the diffuse reflections of the Lambertian
+		optics of the scene towards the guidable emitters (one-sample MIS, see
+		tracer.backward.guiding), for optics that do not have a guide of their own.
+	nee - next-event estimation with multiple importance sampling at the non-delta interactions
+		and at surface sensors (see tracer.backward.nee): needed for delta emitters (points,
+		collimated beams), and lower variance than guiding when paths bounce several times.
+		Not combined with guide.
+	roulette - None, or a fraction of the initial ray weight under which rays play Russian
+		roulette (see wrappers.roulette): unbiased termination of weak paths instead of
+		following them to min_energy.
+	adjoint - apply the adjoint correction of angle-dependent optics (see AdjointOptics);
+		False only to show its effect.
+	caustics - None, or a number of light rays per surface or point emitter: caustics (lamp ->
+		specular or refractive surfaces -> diffuse surface seen by the camera) are light traced from
+		the emitters and connected to the camera, and dropped from the backward paths (see
+		tracer.backward.caustics). Cameras only; the light-traced part of the image is in Batch.values
+		but not in its within-batch statistics (use between-batch statistics).
+	photons - rendering mode only, with caustics: None, or k: photons stored by the light tracing
+		give the caustics seen through specular or refractive surfaces (k nearest photons per
+		estimate). Biased (consistent): sharp caustic edges are blurred over the k-nearest radius and
+		some of their light spills past them, which the batch statistics do not show.
+	mode - 'exact' (default): unbiased estimators only, for measurements (radiative transfer, flux,
+		radiance); the biased, visual-only options (photons) are refused. 'render': images, where
+		appearance matters more than an exact expected value; the biased options are allowed.
+		Recorded in Batch.mode.
+
+	Returns a tracer.backward.tally.Batch: values (flux in W for surface sensors, radiance image
+	for cameras) per bin, spectral values for spectral sensors, and the within-batch statistics.
+	Several batches give the uncertainty, e.g. with ray_trace_utils.estimator.Estimator.
+	"""
+	if mode not in MODES:
+		raise ValueError('mode: one of %s' % (MODES,))
+	if mode == 'exact':
+		biased = [k for k, v in (('photons', photons),) if v]
+		if biased:
+			raise ValueError('%s: biased, allowed with mode=\'render\' only' % ', '.join(biased))
+	if nee and guide is not None:
+		raise ValueError('Use either nee or guide')
+	if not nee and any(e.delta for e in emitters):
+		warnings.warn('Delta emitters (points, collimated beams) are only reached with nee=True')
+	start = sensor.generate(nee=nee)
+	tally = start.tally
+	surfaces = engine._asm.get_surfaces()
+	scattering, materials = scene_media(surfaces)
+	if materials:
+		tally.media = dispersion.Media(materials)
+	if scattering and not start.bundle.has_property('scat_coeff'):
+		# scattering media tell their sides apart by the rays' scattering coefficient
+		start.bundle._create_property('scat_coeff', N.zeros(start.bundle.get_num_rays()))
+	by_surface = {}
+	for e in emitters:
+		if isinstance(e, SurfaceEmitter):
+			if not any(e.surface is s for s in surfaces):
+				raise ValueError('SurfaceEmitter surface is not part of the traced assembly')
+			by_surface[id(e.surface)] = e
+	at_infinity = [e for e in emitters if e.at_infinity and not e.delta]
+	kd_tree = (lambda: Kd_Tree if Kd_Tree is not None else getattr(engine, 'Kd_Tree', None)) if accel else None
+	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree) if nee else None
+
+	def escape(rays):
+		selector = N.arange(rays.get_num_rays())
+		for e in at_infinity:
+			L = e.radiance(rays.get_vertices(), rays.get_directions())
+			if estimator is not None:
+				L = L*estimator.mis_weight(rays, selector, e)
+			tally.score_emission(rays, selector, L, e.spectrum)
+
+	guided = []
+	if guide is not None:
+		g = Guide(emitters, guide)
+		for s in surfaces:
+			opts = [s.get_optics_manager()]
+			if hasattr(opts[0], 'OpticsCallable_front'):
+				opts = [opts[0].OpticsCallable_front, opts[0].OpticsCallable_back]
+			for o in map(bare_optics, opts):
+				if getattr(o, 'guide', False) is None: # optics with guidable diffuse reflections
+					o.guide = g
+					guided.append(o)
+
+	split = None
+	if caustics:
+		if not hasattr(sensor, 'resolution') or sensor.wavelength is not None:
+			raise ValueError('caustics: light tracing into grey or spectral cameras only')
+		from tracer.backward.caustics import CausticTracer, PhotonMap, Split
+		pmap = None if not photons else PhotonMap(photons, sensor.spectral_grid)
+		# light tracing first: its photons are used by the backward rays
+		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap,
+			scattering).run()
+		split = Split(pmap)
+		start.bundle._create_property('caustic_state', N.zeros(start.bundle.get_num_rays(), dtype=int))
+	elif photons:
+		raise ValueError('photons needs caustics')
+	threshold = None
+	if roulette is not None:
+		threshold = roulette*N.amax(start.bundle.get_energy())
+
+	originals = [s._opt for s in surfaces]
+	try:
+		for s in surfaces:
+			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold, split, id(s))
+		if estimator is not None and start.vertex0 is not None:
+			rays, points, f_cos, pdf = start.vertex0
+			estimator.connect(rays, N.arange(rays.get_num_rays()), points, f_cos, pdf)
+			rays = start.vertex0 = None
+		# Memory: the sensor's bundle is handed over with no reference kept here, so that it is
+		# released once the engine has moved on to the next bundle; keep_last=False likewise
+		# (the engine's last bundle is not used).
+		holder = [start.bundle]
+		start.bundle = None
+		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
+			Kd_Tree=Kd_Tree, escape=escape, keep_last=False)
+	finally:
+		for s, o in zip(surfaces, originals):
+			s._opt = o
+		for o in guided:
+			o.guide = None
+	batch = tally.batch(start.areas, start.shape)
+	batch.mode = mode
+	return batch

@@ -34,6 +34,18 @@ class QuadricGM(GeometryManager):
     _prm_tol = 1e-6
     _inside_local = None # no clipping
 
+    def _on_surface(self, points):
+        """Area sampling: the parent surface clipped by _inside_local, if any."""
+        if self._inside_local is None:
+            return N.ones(points.shape[1], dtype=bool)
+        return self._inside_local(points[None])[0]
+
+    def _unit_normals(self, points):
+        normals = self._normals_local(points, None)
+        return normals/N.sqrt(N.sum(normals**2, axis=0))
+
+    _outward_normals = _unit_normals
+
     def _intersect_local(self, v, d):
         """
         Solve the quadric equation for the local rays and select, for each ray,

@@ -1,5 +1,5 @@
 # Tests for the optical managers of tracer.optics_callables that are not covered by
-# tests/test_opt_callable.py. Polychromatic optics are not covered (work in progress).
+# tests/test_opt_callable.py. Hyperspectral rays are covered in tests/test_hyperspectral.py.
 #
 # Every test uses a flat surface (local Z up) in the identity frame. Rays come from
 # above (z=1) or below (z=-1) in the XZ plane at a given incidence angle, so the
@@ -774,6 +774,19 @@ class TestAccountants(OpticsTestCase):
 					exec('from tracer.optics_callables import ' + name, {})
 		with self.assertRaisesRegex(AttributeError, 'has no attribute'):
 			oc.NotAnOpticsClass
+
+	def test_alias_composition(self):
+		"""Aliases stand for exactly their accountants: a combination with more accountants does not
+		take the alias name (e.g. Absorber + Transmitter is not a Transmitter)."""
+		expected = {'ReflectiveTransmitter': ['ScatteringAccountant', 'LocationAccountant'],
+			'ReflectiveReceiver': ['AbsorptionAccountant', 'LocationAccountant'],
+			'ReflectiveDetector': ['AbsorptionAccountant', 'LocationAccountant', 'DirectionAccountant'],
+			'ReflectiveDirectionalTransmitter': ['ScatteringAccountant', 'LocationAccountant', 'DirectionAccountant'],
+			'ReflectiveAbsorberTransmitter': ['AbsorptionAccountant', 'ScatteringAccountant', 'LocationAccountant'],
+			'ReflectiveHyperspectralAbsorberReceiver': ['AbsorptionAccountant', 'HyperspectralAbsorptionAccountant', 'LocationAccountant']}
+		for name, accs in expected.items():
+			with self.subTest(name=name):
+				self.assertEqual([type(a).__name__ for a in getattr(oc, name)().accountants], accs)
 
 	def test_other_accountants_still_available(self):
 		for name in ('RefractiveHomogenousLocation', 'RefractiveHomogenousTransmitter',

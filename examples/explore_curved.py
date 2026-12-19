@@ -63,6 +63,7 @@ from tracer.sphere_surface import CutSphereGM
 from tracer.surface import Surface
 from tracer.tracer_engine import TracerEngine
 import tracer.optics_callables as oc
+from tracer.sources import make_hyperspectral
 from tracer.CoIn_rendering.rendering import Renderer
 
 # Spectral optics (--spectral): wavelengths in metres, as in Tracer.
@@ -79,7 +80,7 @@ GREY = (N.r_[300., 2500.]*NM, N.r_[.5, .5])
 def paint(table):
 	"""Lambertian polychromatic receiver absorbing table = (wavelengths, absorptances), at any incidence."""
 	wl, a = table
-	return oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticDirectionalPolychromaticReceiver(
+	return oc.Lambertian_directional_axisymmetric_piecewise_spectralDirectionalHyperspectralAbsorberReceiver(
 		N.repeat([0., N.pi/2.], len(wl)), N.tile(a, 2), N.tile(wl, 2))
 
 def lambertian(absorptance, spectral, table=None):
@@ -92,7 +93,7 @@ def dish_and_cavity(focal_length=1.2, diameter=2., cavity_d=.3, cavity_h=.3, spe
 	R = diameter/2.
 	depth = R**2/(4.*focal_length)
 	if spectral == 'polychromatic':
-		mirror = oc.ReflectiveDirectionalPolychromaticReceiver(.05)
+		mirror = oc.ReflectiveDirectionalHyperspectralAbsorberReceiver(.05)
 	elif spectral:
 		mirror = oc.Reflective_spectralDirectionalSpectralReceiver(MIRROR[1], MIRROR[0])
 	else:
@@ -158,9 +159,8 @@ def beams(n, focal_length=1.2, diameter=2., x0=3.5, flux=1000., spectral=False):
 		wl = N.linspace(300*NM, 2500*NM, 45)
 		shape = Planck(wl, 5778.)
 		shape /= N.trapezoid(shape, wl)
-		b = RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=energy, ref_index=N.ones(v.shape[1]),
-			wavelengths=N.tile(wl[:, None], (1, v.shape[1])))
-		b._create_property('spectra', N.outer(shape, energy))
+		b = RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=energy, ref_index=N.ones(v.shape[1]))
+		make_hyperspectral(b, wl, N.outer(shape, energy))
 		return b
 	kw = dict(wavelengths=blackbody_wavelengths(v.shape[1])) if spectral else {}
 	return RayBundle(v, N.hstack((sun.get_directions(), dirs)), energy=energy, ref_index=N.ones(v.shape[1]), **kw)

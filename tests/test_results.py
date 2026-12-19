@@ -16,12 +16,13 @@ from tracer.CoIn_rendering.results import load_results, is_object
 from tracer.CoIn_rendering import spectral
 from ray_trace_utils import mesh_io
 import tracer.optics_callables as oc
+from tracer.sources import make_hyperspectral
 
 def polychromatic():
 	"""A plate with polychromatic results and a mirror without fluxmap, in one object."""
 	N.random.seed(5)
 	wl = N.linspace(300e-9, 2500e-9, 23)
-	paint = oc.Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver(
+	paint = oc.Lambertian_directional_axisymmetric_piecewise_spectralHyperspectralAbsorberReceiver(
 		N.r_[0., N.pi/2.].repeat(3), N.tile(N.r_[.9, .1, .9], 2), N.tile(N.r_[300e-9, 550e-9, 2500e-9], 2))
 	plate = Surface(RectPlateGM(2., 2.), paint, name='plate')
 	mirror = Surface(RectPlateGM(1., 1.), oc.Reflective(0.), location=N.r_[0., 0., 5.], name='mirror')
@@ -30,8 +31,8 @@ def polychromatic():
 	v = N.vstack((N.random.uniform(-1., 1., n), N.random.uniform(-1., 1., n), N.ones(n)))
 	spectra = N.outer(N.exp(-((wl - 700e-9)/400e-9)**2), N.random.uniform(.5, 1.5, n))/n
 	b = RayBundle(v, N.tile(N.c_[[0., 0., -1.]], n), energy=N.trapezoid(spectra, wl, axis=0),
-		ref_index=N.ones(n), wavelengths=N.tile(wl[:, None], (1, n)))
-	b._create_property('spectra', spectra)
+		ref_index=N.ones(n))
+	make_hyperspectral(b, wl, spectra)
 	engine.ray_tracer(b, reps=1, min_energy=1e-15)
 	return engine
 
@@ -121,7 +122,7 @@ class TestResults(unittest.TestCase):
 		self.assertTrue(is_object(e.parents[-1][0]))
 		info = '\n'.join(ex.info_lines())
 		self.assertIn('as exported', info)
-		self.assertIn('Lambertian_directional_axisymmetric_piecewise_PolychromaticPolychromaticReceiver', info)
+		self.assertIn('Lambertian_directional_axisymmetric_piecewise_spectralHyperspectralAbsorberReceiver', info)
 		self.assertIn('RectPlateGM', info)
 
 	def test_band_values_only(self):

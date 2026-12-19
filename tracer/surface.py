@@ -126,6 +126,20 @@ class Surface(HasFrame):
 		proj = N.round(N.linalg.inv(self._temp_frame), decimals=9)
 		return N.dot(proj, N.vstack((points, N.ones(points.shape[1]))))
 	
+	def sample(self, n):
+		"""
+		n points uniformly distributed on the surface, in global coordinates (see
+		GeometryManager.sample).
+
+		Returns:
+		points, normals - 3 by n global positions and unit normals (local +z for flat
+			surfaces, away from the axis or centre for quadrics).
+		area - the area of the surface.
+		"""
+		points, normals, area = self._geom.sample(n)
+		R, t = self._temp_frame[:3,:3], self._temp_frame[:3,3]
+		return N.dot(R, points) + t[:,None], N.dot(R, normals), area
+
 	def mesh(self, resolution):
 		"""
 		Represent the surface as a mesh in global coordinates.

@@ -49,7 +49,7 @@ class Target(AssembledObject):
 		opt.reset()
 
 		powermap, edges = N.histogramdd(hits[:2].T, bins=(self.binx, self.biny), weights=abso)
-		self.fluxmap.update(powermap/self.areas)
+		self.fluxmap.update(powermap/self.areas, num_samples=1) # one batch per evaluation, equal weights
 
 		return self.fluxmap
 
@@ -101,8 +101,8 @@ class SolarSimulator(Assembly):
 			# Gather fliuxmaps
 			for j,target in enumerate(self.targets):
 				target.evaluate_fluxmap()
-				fluxmap = target.fluxmap.value
-				CI = target.fluxmap.CI
+				fluxmap = target.fluxmap.mean
+				CI = target.fluxmap.get_CI()
 
 				# save the fluxmaps
 				with open(save_dir+'/fluxmap_%i.csv'%(j), 'w') as fo:

@@ -49,6 +49,19 @@ class InfiniteCone(QuadricGM):
 		C = v[0]**2 + v[1]**2 - (self.c*(v[2] - self.a))**2
 		return A, B, C
 
+	def _frustum_sample(self, n, z1, z2):
+		"""
+		Uniform samples on the cone between the planes z1 and z2 (radii r = |c|*|z - a|,
+		on one side of the apex): the area density is proportional to r, so r**2 is uniform.
+		"""
+		r1, r2 = abs(self.c*(z1 - self.a)), abs(self.c*(z2 - self.a))
+		rs = N.sqrt(r1**2 + N.random.uniform(size=n)*(r2**2 - r1**2))
+		zs = z1 + (rs - r1)/(r2 - r1)*(z2 - z1)
+		phis = N.random.uniform(0., 2.*N.pi, n)
+		points = N.vstack((rs*N.cos(phis), rs*N.sin(phis), zs))
+		area = N.pi*(r1 + r2)*N.sqrt((r2 - r1)**2 + (z2 - z1)**2)
+		return points, self._unit_normals(points), area
+
 class FiniteCone(InfiniteCone):
 	"""
 	Implements a finite cone. Parameters are r (base radius) and h (cone
@@ -69,6 +82,19 @@ class FiniteCone(InfiniteCone):
 	def _inside_local(self, coords):
 		"""Only intersections between the apex plane and the cone height."""
 		return (coords[:,2] >= 0) & (coords[:,2] <= self.h)
+
+	def _sample_parent(self, n):
+		return self._frustum_sample(n, 0., self.h)
+
+	def _on_surface(self, points):
+		if type(self)._inside_local is FiniteCone._inside_local:
+			return N.ones(points.shape[1], dtype=bool)
+		return InfiniteCone._on_surface(self, points)
+
+	def area(self):
+		if type(self)._inside_local is FiniteCone._inside_local:
+			return N.pi*self.r*N.sqrt(self.r**2 + self.h**2)
+		return InfiniteCone.area(self)
 	
 	def mesh(self, resolution=None):
 		"""
@@ -216,6 +242,19 @@ class ConicalFrustum(InfiniteCone):
 	def _inside_local(self, coords):
 		"""Only intersections between the two slicing planes."""
 		return (coords[:,2] >= self.zmin) & (coords[:,2] <= self.zmax)
+
+	def _sample_parent(self, n):
+		return self._frustum_sample(n, self.z1, self.z2)
+
+	def _on_surface(self, points):
+		if type(self)._inside_local is ConicalFrustum._inside_local:
+			return N.ones(points.shape[1], dtype=bool)
+		return InfiniteCone._on_surface(self, points)
+
+	def area(self):
+		if type(self)._inside_local is ConicalFrustum._inside_local:
+			return N.pi*(self.r1 + self.r2)*N.sqrt((self.r2 - self.r1)**2 + (self.z2 - self.z1)**2)
+		return InfiniteCone.area(self)
 
 	def mesh(self, resolution=None):
 		"""

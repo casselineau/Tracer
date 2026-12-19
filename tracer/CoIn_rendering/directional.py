@@ -2,7 +2,7 @@
 Directions of the absorbed light on surfaces, for the interactive explorer.
 
 Optics that record the incident directions of their hits (a DirectionAccountant, e.g.
-LambertianDirectionalReceiver, ..._PolychromaticDirectionalPolychromaticReceiver) let the
+LambertianDirectionalReceiver, ..._spectralDirectionalHyperspectralAbsorberReceiver) let the
 explorer show where the absorbed light came from, seen from the surface:
 
 - theta: angle between the direction the light came from and the surface normal (0: normal

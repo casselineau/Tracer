@@ -21,6 +21,16 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		"""Hits inside the polygon (vectorised point-in-polygon test of shapely)."""
 		return S.contains_xy(self._polygon(), x, y)
 
+	def _sample_parent(self, n):
+		xmin, ymin, xmax, ymax = self._polygon().bounds
+		points = N.vstack((N.random.uniform(xmin, xmax, n), N.random.uniform(ymin, ymax, n), N.zeros(n)))
+		return points, self._flat_normals(n), (xmax - xmin)*(ymax - ymin)
+
+	def area(self):
+		if type(self)._in_aperture is FlatSimplePolygonGM._in_aperture:
+			return self._polygon().area
+		return FiniteFlatGM.area(self)
+
 	def _polygon(self):
 		"""Shapely polygon of the profile, rebuilt only if the profile changes."""
 		profile = N.asarray(self.profile, dtype=float)

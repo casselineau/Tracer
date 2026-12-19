@@ -2,85 +2,41 @@
 # A collection of callables and tools for creating them, that may be used for
 # the optics-callable part of a Surface object.
 
-from tracer import optics, ray_bundle, sources
-from .spatial_geometry import rotation_to_z
+from tracer import optics, ray_bundle, sources, spectral, dispersion
+from tracer import reflectance as rf, brdf
+from tracer.reflectance import Constant, Angular, Spectral, AngularSpectral, FresnelConductor, SlopeError, \
+	Specular, Diffuse, SpecularDiffuse, SemiDiffuse
+from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable
 import numpy as N
-from scipy.interpolate import RegularGridInterpolator
-#from BDRF_models import Cook_Torrance, regular_grid_Cook_Torrance
 from tracer.ray_bundle import RayBundle
-from ray_trace_utils.sampling import BDRF_distribution, Henyey_Greenstein
-from ray_trace_utils.vector_manipulations import get_angle, rotate_z_to_normal
-from tracer.spatial_geometry import rotz, general_axis_rotation
+from ray_trace_utils.vector_manipulations import rotate_z_to_normal
+from ray_trace_utils.sampling import Henyey_Greenstein
 from abc import ABC, abstractmethod
 from itertools import combinations
 from copy import deepcopy
 
 import sys, inspect
 
-'''
-#TODO: THIS NEEDS TO BE REVIEWED, A lot has been done already.
+"""
+Optics callables: callables optics(geometry, rays, selector) -> outgoing bundle, used by Surface.
 
-Refraction callables: unify fixed index and wavelength dependent callables, subclass more efficiently for scattering and attenuation and simplify output code.
+Reflective optics are composed with Reflector(absorptance, distribution, normals, one_sided) from the
+parts of tracer.reflectance (absorptance models, direction distributions, slope errors) and the BRDFs
+of tracer.brdf (CookTorranceBRDF, BRDFTable). The historical reflective classes (Reflective,
+Lambertian, RealReflective, LambertianSpecular, ...) are presets of Reflector with their usual
+arguments. All parts handle rays with one wavelength each and hyperspectral rays (tracer.spectral).
 
-Systematize creation based on keywords: WIP ideas
-Accountant declaration: mix energy, direction and spectral accounting with keywords.
-They have to be compatible to automatically subclass.
-By defaults all accountants store ray positions for now as fluxmapping is the basic use of these.
-- Energy accounting: Need to make these compatibles
-	- Absorption accountant: counts what is absorbed locally. Receiver
-	- Scattered accountant: counts what leaves the interaction. Scatterer
-	- Spectral accountant: stores ray wavelengths. Spectro
-	- Polychromatic accountant: stores ray spectra. Polychromatic
-- Location accountant: stores the hits
-- Directions accounting:
-	- Direction accountant: incident direction stored. Directional
-	- Bidirectional accountant: incident and scattered. Bidirectional
- 
-Accountants shortname examples to append at then end of the optical callable for automatic instancing:
-Option: Use the capital letters instead of teh full name? 
-SpectroDirectionalReceiver (SDR): stores the hit location, absorbed energy, direction and wavelength of the rays
-BidirectionalScatterer (BS): stores the hit location, the incident and scattering direction of the rays.
+Accountants: at import, a class is generated for each optics class of this module and each compatible
+combination of accountants, named optics name + accountant shorthands (e.g. LambertianReceiver,
+ReflectorHyperspectralAbsorber, CookTorranceDetector); get_all_hits() returns the accountants' data in
+the order energy, spectral, location, directions. Aliases: Receiver = Location + Absorber, Detector =
+Directional + Location + Absorber, Transmitter = Location + Scatterer.
 
-Polychromatic optical managers: figure-out how to declare and maintain spectra throughout the simulations without 
-storing excessive wavelength information
-Spectra could be declared in the optics and used as reference. 
-Ideally, the full simulation uses the exact same spectral description and each element has its own values for the 
-relevant properties. This would make a spectrum Class useful as a single reference.
-
-Optical behaviours: dictates how ras are handled
-- Incident directions: 
-	- nothing = isotropic property
-	- Directional = Depends on Phi and theta
-	- DirectionalAxisymmetric = depends on theta
-- Reflected directions: 
-	- Lambertian = diffuse
-	- Specular = specular
-	- Real = ideal normal modified with a gaussian error in a given angular range (bivariate or conical)
-	- Directional = depends on phi and theta
-	- DirectionalAxisymmetric = depends on theta
-- Transmitted directions:
-	- Nothing = opaque surface
-	- Transparent = nothing happens, light goes through
-	- Refractive = fresnel refraction
-	- Absorbant = attenuation in the medium
-	- Scattering = scattering in the medium
-- Spectrum:
-	- Nothing = Spectral band approximation, properties valid for all rays
-	- Spectral = one wl per ray
-	- Polychromatic = Rays carry full piecewise linear spectra
-	
-Then we can introduce more general wrappers:
-- BSDF: informs about the whole behaviour.
-
-How to do this:
-- Make module hosted functions of:
- 	- energy: attenuation, reflection, absorption, make them compatible with array operations for spectral and polychromatic operations
- 	- normals: add error to normal vectors
- 	- directions: specular reflections, refraction, bxdf sampling
-- Use these functions in order to modify surface properties or energy output at the right location in the optics_callable calls.
-
-Optical manager lock to automaticlaly prevent issues with a single optical manager assigned to more than two surfaces. 
-'''
+Not done yet: refractive optics and volume (absorbing, scattering) media in the same part-based form;
+spectrally dependent scattering (mu_s(lambda), g(lambda)). Refractive, RoughRefractive and the
+scattering media (wavelength dependent materials, wavelength independent scattering) take
+hyperspectral rays: see tracer.dispersion.
+"""
 def copy_optical_manager(opt):
 	'''
 	To easily make copies of the same setup for several objects
@@ -89,6 +45,41 @@ def copy_optical_manager(opt):
 	if hasattr(newopt, 'reset'):
 		newopt.reset()
 	return newopt
+
+def scale_spectra(outg, factor):
+	"""
+	Keep the spectra of a hyperspectral bundle consistent with its energy (see tracer.spectral).
+
+	Arguments:
+	outg - outgoing bundle; nothing is done if it carries no spectra.
+	factor - fraction applied to the spectra: scalar or per ray (n_rays,) for a grey change, the
+		energy having been scaled by the same factor; or per wavelength and ray (n_wl, n_rays),
+		in which case the energy is set to the integral of the new spectra.
+	"""
+	if not outg.has_property('spectra') or outg.get_spectra() is None:
+		return
+	factor = N.asarray(factor, dtype=float)
+	spectra = outg.get_spectra()*factor # new array: never modifies the parent bundle's spectra
+	outg.set_spectra(spectra)
+	if factor.ndim == 2:
+		outg.set_energy(spectral.integrate(spectra, outg.spectral_grid))
+
+def spectra_on_refined_grid(rays, selector, wavelengths):
+	"""
+	Grid of a hyperspectral bundle refined with the wavelengths an optics property is tabulated
+	on (within the bundle's range), and the spectra of the selected rays resampled on it
+	(lossless). The incoming bundle is not modified.
+
+	Returns grid, spectra (len(grid), len(selector)).
+	"""
+	grid = rays.spectral_grid
+	new = spectral.merge_grids(grid, wavelengths, within=(grid[0], grid[-1]))
+	return new, spectral.resample(rays.get_spectra(selector), grid, new)
+
+def reject_hyperspectral(optics_manager, rays, reason):
+	"""Raise a ValueError if rays are hyperspectral: the optics manager does not support them."""
+	if spectral.is_hyperspectral(rays):
+		raise ValueError('%s does not support hyperspectral rays: %s' % (type(optics_manager).__name__, reason))
 
 class Transparent(object):
 	"""
@@ -113,543 +104,363 @@ class Transparent(object):
 		return outg
 
 
-class AngularVariation(object):
+class Reflector(object):
 	"""
-	Mixin for reflectors whose absorptance or reflectance varies with the incidence
-	angle theta (angle between the incident ray and the surface normal).
+	Optics of an opaque reflective surface, composed of three parts (see tracer.reflectance and
+	tracer.brdf):
 
-	Arguments (keywords of the reflectors using it):
-	absorptivity - the absorptance at normal incidence, or at all angles if ang_var is None.
-	ang_var - None (no angular variation), 'absorptance' or 'reflectance': the property that
-		varies with the incidence angle.
-	IAM - (a_r, c) or a_r alone (c=1): Martin and Ruiz incidence angle modifier
-		IAM(theta) = (1 - exp(-cos(theta)**c/a_r))/(1 - exp(-1/a_r)), applied to the property:
-		- 'absorptance': absorptance = absorptivity*IAM(theta) (Martin and Ruiz model),
-			reflected fraction 1 - absorptivity*IAM(theta).
-		- 'reflectance': reflectance = (1 - absorptivity)*IAM(theta) (tapering reflectance).
-	thetas, values - piecewise linear table of the property (values) against the incidence
-		angle (thetas, radians between 0 and pi/2, increasing), used instead of IAM. The
-		absorptivity argument is not used with a table.
+	absorptance - fraction of the incident energy absorbed at the hit: a number, or a model:
+		Angular (IAM or table against incidence angle), Spectral (table against wavelength),
+		AngularSpectral, FresnelConductor.
+	distribution - the outgoing directions: Specular() (default), Diffuse(ang_range),
+		SpecularDiffuse(specularity), SemiDiffuse(angular_range), or a BRDF (CookTorranceBRDF,
+		BRDFTable), which also gives the reflected energy (leave absorptance at 0).
+	normals - None (ideal normals) or SlopeError(sigma, bi_var): normals used by the distribution; the
+		absorptance is evaluated with the ideal normals.
+	one_sided - if True, rays coming from the back side (along the surface's up direction) are
+		absorbed.
+
+	All parts handle rays with one wavelength each and hyperspectral rays (see tracer.spectral).
+	The accountant factory makes Reflector + accountants classes, e.g.:
+		ReflectorReceiver(absorptance=0.1, distribution=SpecularDiffuse(0.8), normals=SlopeError(2e-3))
 	"""
-	ang_vars = (None, 'absorptance', 'reflectance')
+	def __init__(self, absorptance=0., distribution=None, normals=None, one_sided=False):
+		self.absorptance = rf.as_absorptance(absorptance)
+		self.distribution = rf.Specular() if distribution is None else distribution
+		self.normals = normals
+		self.one_sided = one_sided
 
-	def _set_angular_variation(self, absorptivity, ang_var=None, IAM=None, thetas=None, values=None):
-		if ang_var not in self.ang_vars:
-			raise ValueError("ang_var must be None, 'absorptance' or 'reflectance', got %r" % (ang_var,))
-		if ang_var is None and (IAM is not None or values is not None):
-			raise ValueError("IAM or values given without ang_var: set ang_var to 'absorptance' or 'reflectance'")
-		if ang_var is not None:
-			if (IAM is None) == (values is None):
-				raise ValueError("ang_var needs either IAM=(a_r, c) or a table (thetas and values), not both")
-			if values is not None:
-				if thetas is None or N.shape(thetas) != N.shape(values):
-					raise ValueError("A table needs thetas and values of the same length")
-				if absorptivity:
-					raise ValueError("absorptivity is not used with a table: give the %s in values" % ang_var)
-		if IAM is not None:
-			IAM = tuple(N.atleast_1d(IAM))
-			if len(IAM) == 1:
-				IAM = (IAM[0], 1.)
-		self._abs = absorptivity
-		self._ang_var = ang_var
-		self._IAM = IAM
-		self._thetas = None if thetas is None else N.asarray(thetas, dtype=float)
-		self._values = None if values is None else N.asarray(values, dtype=float)
+	@property
+	def guide(self):
+		"""
+		Guide of the diffuse reflections towards emitters (tracer.backward.guiding), for the
+		distributions supporting it (Diffuse, SpecularDiffuse, SemiDiffuse); AttributeError otherwise.
+		"""
+		if not hasattr(self.distribution, 'guide'):
+			raise AttributeError('%s reflections cannot be guided' % type(self.distribution).__name__)
+		return self.distribution.guide
+
+	@guide.setter
+	def guide(self, guide):
+		if not hasattr(self.distribution, 'guide'):
+			raise AttributeError('%s reflections cannot be guided' % type(self.distribution).__name__)
+		self.distribution.guide = guide
 
 	def reflected_fraction(self, directions, normals):
 		"""
-		Fraction of the incident energy reflected by each ray (a scalar if there is no
-		angular variation).
-
-		Arguments:
-		directions, normals - 3 by n incident directions and surface normals.
+		Fraction of the incident energy not absorbed, for absorptances that depend at most on the
+		incidence angle (a scalar if constant). directions, normals - 3 by n.
 		"""
-		if self._ang_var is None:
-			return 1. - self._abs
-		cos_theta = N.abs(N.sum(directions*normals, axis=0))
-		if self._IAM is not None:
-			a_r, c = self._IAM
-			modifier = (1. - N.exp(-cos_theta**c/a_r))/(1. - N.exp(-1./a_r))
-			if self._ang_var == 'absorptance':
-				return 1. - self._abs*modifier
-			return (1. - self._abs)*modifier
-		value = N.interp(N.arccos(N.clip(cos_theta, 0., 1.)), self._thetas, self._values)
-		if self._ang_var == 'absorptance':
-			return 1. - value
-		return value
+		a = self.absorptance
+		if isinstance(a, rf.Constant):
+			return 1. - a.a
+		if isinstance(a, rf.Angular):
+			return a.fraction(N.abs(N.sum(directions*normals, axis=0)))
+		raise TypeError('%s depends on wavelength: use it through the optics call' % type(a).__name__)
 
-	def _scale_spectra(self, outg, fraction):
-		if outg.has_property('spectra'):
-			outg._spectra *= fraction
+	def __call__(self, geometry, rays, selector):
+		hit = rf.Hit(geometry, rays, selector)
+		for part in (self.absorptance, self.distribution):
+			hit.refine(getattr(part, 'wavelengths', None))
+		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
+		directions, weight = self.distribution.sample(hit, normals)
+		factor = rf.combine(self.absorptance.reflected_fraction(hit), weight)
+		if self.one_sided:
+			proj = N.sum(hit.directions*geometry.up()[:,None], axis=0)
+			factor = factor*(proj <= 0)
+		return rf.outgoing(hit, factor, vertices=geometry.get_intersection_points_global(), direction=directions)
 
-class Reflective(AngularVariation):
-	"""
-	Generates a function that represents the optics of an opaque, absorptive
-	surface with specular reflections.
+def _absorptance(absorptivity=0., ang_var=None, IAM=None, thetas=None, values=None):
+	"""Absorptance model from the arguments of the reflective presets."""
+	if ang_var is None:
+		if IAM is not None or values is not None:
+			raise ValueError("IAM or values given without ang_var: set ang_var to 'absorptance' or 'reflectance'")
+		return rf.Constant(absorptivity)
+	return rf.Angular(absorptivity, ang_var, IAM, thetas, values)
 
-	Arguments:
-	absorptivity - the amount of energy absorbed before reflection.
-	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
-		reflectance, see AngularVariation.
+# Presets: the reflective optics declared with their usual arguments. Optional arguments common to
+# most of them: ang_var, IAM, thetas, values - angular variation of the absorptance or reflectance,
+# see reflectance.Angular (ang_var None: constant absorptivity).
 
-	Returns:
-	a function with the signature required by Surface.
-	"""
+class Reflective(Reflector):
+	"""Specular reflections off an opaque surface absorbing absorptivity of the incident energy."""
 	def __init__(self, absorptivity=0., ang_var=None, IAM=None, thetas=None, values=None):
-		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
+		Reflector.__init__(self, _absorptance(absorptivity, ang_var, IAM, thetas, values))
 
-	def __call__(self, geometry, rays, selector):
-		directions = rays.get_directions(selector=selector)
-		normals = geometry.get_normals()
-		fraction = self.reflected_fraction(directions, normals)
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=optics.reflections(directions, normals),
-			energy=rays.get_energy(selector)*fraction,
-			parents=selector)
-		self._scale_spectra(outg, fraction)
-		return outg
-
-
-class Lambertian(AngularVariation):
+class Lambertian(Reflector):
 	"""
-	Represents the optics of an ideal diffuse (lambertian) surface, i.e. one
-	that reflects rays in a random direction (uniform distribution of
-	directions in 3D, see tracer.sources.pillbox_sunshape_directions)
-
-	Arguments:
-	absorptivity - the amount of energy absorbed before reflection.
-	ang_range - maximum angle of the reflected rays to the normal.
-	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
-		reflectance, see AngularVariation.
+	Diffuse (Lambertian) reflections off an opaque surface absorbing absorptivity of the incident
+	energy, the reflected rays within ang_range of the normal.
+	guide - optional tracer.backward.guiding.Guide: reflected directions are partly drawn
+		towards emitters, with weights keeping the estimate unbiased.
 	"""
-	def __init__(self, absorptivity=0., ang_range=N.pi/2., ang_var=None, IAM=None, thetas=None, values=None):
-		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
-		self._ang_range = ang_range
+	def __init__(self, absorptivity=0., ang_range=N.pi/2., ang_var=None, IAM=None, thetas=None, values=None, guide=None):
+		Reflector.__init__(self, _absorptance(absorptivity, ang_var, IAM, thetas, values), rf.Diffuse(ang_range, guide))
 
-	def __call__(self, geometry, rays, selector):
-		"""
-		Arguments:
-		geometry - a GeometryManager which knows about surface normals, hit
-			points etc.
-		rays - the incoming ray bundle (all of it, not just rays hitting this
-			surface)
-		selector - indices into ``rays`` of the hitting rays.
-		"""
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=self._ang_range)
-		normals = geometry.get_normals()
-		fraction = self.reflected_fraction(rays.get_directions(selector), normals)
-		directs = N.sum(rotation_to_z(normals.T) * directs.T[:, None, :], axis=2).T
-		outg = rays.inherit(selector,
-							vertices=geometry.get_intersection_points_global(),
-							energy=rays.get_energy(selector)*fraction,
-							direction=directs,
-							parents=selector)
-		self._scale_spectra(outg, fraction)
-		return outg
-
-class Reflective_spectral(object):
+class Reflective_spectral(Reflector):
+	"""Specular reflections, absorptances tabulated against wavelengths (see reflectance.Spectral)."""
 	def __init__(self, absorptances, wavelengths):
-		self._wavelengths = wavelengths
-		self._absorptances = absorptances
+		Reflector.__init__(self, rf.Spectral(wavelengths, absorptances))
 
-	def __call__(self, geometry, rays, selector):
-		energy = rays.get_energy(selector)
-		wavelengths = rays.get_wavelengths(selector)
-		energy = energy * (1. - N.interp(wavelengths, self._wavelengths, self._absorptances))
-		outg = rays.inherit(selector,
-							vertices=geometry.get_intersection_points_global(),
-							direction=optics.reflections(rays.get_directions(selector=selector),
-														 geometry.get_normals()),
-							energy=energy,
-							parents=selector)
-		return outg
+class OneSidedReflective(Reflector):
+	"""Reflective, rays coming from the back side (along the surface's up direction) being absorbed."""
+	def __init__(self, absorptivity=0., ang_var=None, IAM=None, thetas=None, values=None):
+		Reflector.__init__(self, _absorptance(absorptivity, ang_var, IAM, thetas, values), one_sided=True)
 
-class OneSidedReflective(Reflective):
-	"""
-	This optics manager behaves similarly to the ReflectiveReceiver class,
-	but adds directionality. In this way a simple one-side receiver doesn't
-	necessitate an extra surface in the back.
-	"""
-	def __call__(self, geometry, rays, selector):
-		"""
-		Rays coming from the "up" side are reflected like in a Reflective
-		instance, rays coming from the "down" side have their energy set to 0.
-		As usual, "up" is the surface's Z axis.
-		"""
-		outg = Reflective.__call__(self, geometry, rays, selector)
-		energy = outg.get_energy()
-		proj = N.sum(rays.get_directions(selector) * geometry.up()[:,None], axis=0)
-		energy[proj > 0] = 0
-		outg.set_energy(energy)
-		return outg
-
-class RealReflective(AngularVariation):
+class RealReflective(Reflector):
 	'''
-	Generates a function that represents the optics of an opaque absorptive surface with specular reflections and realistic surface slope error. The surface slope error is considered equal in both x and y directions. The consequent distribution of standard deviation is described by a radial bivariate normal distribution law.
-
-	Arguments:
-	absorptivity - the amount of energy absorbed before reflection
-	sigma - Standard deviation of the reflected ray in the local x and y directions.
-	bi_var - if True, independent normal slope errors on the local x and y axes, otherwise
-		a normally distributed tilt angle in a uniformly distributed direction.
-	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
-		reflectance, evaluated on the ideal normals, see AngularVariation.
-
-	Returns:
-	Reflective - a function with the signature required by surface
+	Specular reflections with surface slope errors of standard deviation sigma (see
+	reflectance.SlopeError, bi_var: independent errors along local x and y), absorbing absorptivity
+	of the incident energy (angular variation evaluated with the ideal normals).
 	'''
 	def __init__(self, absorptivity, sigma, bi_var=False, ang_var=None, IAM=None, thetas=None, values=None):
-		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
-		self._sig = sigma
-		self.bi_var = bi_var
+		Reflector.__init__(self, _absorptance(absorptivity, ang_var, IAM, thetas, values), normals=rf.SlopeError(sigma, bi_var))
 
-	def __call__(self, geometry, rays, selector):
-		ideal_normals = geometry.get_normals()
-
-		if self._sig > 0.:
-			if self.bi_var == True:
-				# Creates projection of error_normal on the surface (x can be horizontal or vertical)
-				tanx = N.tan(N.random.normal(scale=self._sig, size=N.shape(ideal_normals[1])))
-				tany = N.tan(N.random.normal(scale=self._sig, size=N.shape(ideal_normals[1])))
-				# Determine the z coordinate of the normal error
-				normal_errors_z = (1. / (1. + tanx ** 2. + tany ** 2.)) ** 0.5
-				normal_errors_x = tanx * normal_errors_z
-				normal_errors_y = tany * normal_errors_z
-			else:
-				th = N.random.normal(scale=self._sig, size=N.shape(ideal_normals[1]))
-				phi = N.random.uniform(low=0., high=2. * N.pi, size=N.shape(ideal_normals[1]))
-				normal_errors_z = N.cos(th)
-				normal_errors_x = N.sin(th) * N.cos(phi)
-				normal_errors_y = N.sin(th) * N.sin(phi)
-
-			normal_errors = N.vstack((normal_errors_x, normal_errors_y, normal_errors_z))
-
-			# Determine rotation matrices for each normal:
-			real_normals = rotate_z_to_normal(normal_errors, ideal_normals)
-			real_normals = real_normals / N.sqrt(N.sum(real_normals ** 2, axis=0))
-		else:
-			real_normals = ideal_normals
-
-		directions = rays.get_directions(selector)
-		fraction = self.reflected_fraction(directions, ideal_normals)
-		# Creates outgoing bundle
-		outg = rays.inherit(selector,
-							vertices=geometry.get_intersection_points_global(),
-							direction=optics.reflections(directions, real_normals),
-							energy=rays.get_energy(selector)*fraction,
-							parents=selector)
-		self._scale_spectra(outg, fraction)
-		return outg
-
-
-
+class OneSidedRealReflective(Reflector):
+	"""RealReflective, rays coming from the back side being absorbed."""
+	def __init__(self, absorptivity, sigma, bi_var=False, ang_var=None, IAM=None, thetas=None, values=None):
+		Reflector.__init__(self, _absorptance(absorptivity, ang_var, IAM, thetas, values), normals=rf.SlopeError(sigma, bi_var), one_sided=True)
 
 class Reflective_IAM(Reflective):
 	'''
-	Specular reflections from an opaque absorptive surface whose absorptance follows the
-	Incidence Angle Modifier from Martin and Ruiz: https://pvpmc.sandia.gov/modeling-steps/1-weather-design-inputs/shading-soiling-and-reflection-losses/incident-angle-reflection-losses/martin-and-ruiz-model/.
+	Specular reflections, absorptance following the Martin and Ruiz Incidence Angle Modifier:
+	https://pvpmc.sandia.gov/modeling-steps/1-weather-design-inputs/shading-soiling-and-reflection-losses/incident-angle-reflection-losses/martin-and-ruiz-model/.
 	Same as Reflective(absorptivity, ang_var='absorptance', IAM=(a_r, c)).
 	'''
 	def __init__(self, absorptivity, a_r, c=1):
 		Reflective.__init__(self, absorptivity, ang_var='absorptance', IAM=(a_r, c))
 
 class Lambertian_IAM(Lambertian):
-	'''
-	Diffuse reflections from an opaque absorptive surface whose absorptance follows the
-	Incidence Angle Modifier from Martin and Ruiz (see Reflective_IAM).
-	Same as Lambertian(absorptivity, ang_var='absorptance', IAM=(a_r, c)).
-	'''
+	'''Same as Lambertian(absorptivity, ang_var='absorptance', IAM=(a_r, c)).'''
 	def __init__(self, absorptivity, a_r, c=1):
 		Lambertian.__init__(self, absorptivity, ang_var='absorptance', IAM=(a_r, c))
 
 class RealReflective_IAM(RealReflective):
-	'''
-	Specular reflections with slope errors from an opaque absorptive surface whose
-	absorptance follows the Incidence Angle Modifier from Martin and Ruiz (see Reflective_IAM).
-	Same as RealReflective(absorptivity, sigma, bi_var, ang_var='absorptance', IAM=a_r).
-	'''
+	'''Same as RealReflective(absorptivity, sigma, bi_var, ang_var='absorptance', IAM=a_r).'''
 	def __init__(self, absorptivity, a_r, sigma, bi_var=False):
 		RealReflective.__init__(self, absorptivity, sigma, bi_var, ang_var='absorptance', IAM=a_r)
 
-
-
 class Lambertian_directional_axisymmetric_piecewise(Lambertian):
 	'''
-	Diffuse reflections off opaque surfaces whose angular absorptance (axisymmetrical) is
-	interpolated from discrete angular values.
 	Same as Lambertian(ang_var='absorptance', thetas=thetas, values=absorptance_th).
-
-	Arguments:
-	thetas - incidence angles to the normal, increasing, between 0 and pi/2 rad.
-	absorptance_th - absorptance at these angles.
 	specularity - not used (kept for backward compatibility).
 	'''
 	def __init__(self, thetas, absorptance_th, specularity=0.):
 		Lambertian.__init__(self, ang_var='absorptance', thetas=thetas, values=absorptance_th)
 
-class Lambertian_directional_axisymmetric_piecewise_spectral(object):
+class Lambertian_directional_axisymmetric_piecewise_spectral(Reflector):
 	'''
-	Generates a function that performs diffuse reflections off opaque surfaces whose spectral angular absorptance (axisymmetrical) is interpolated from discrete angular and spectral values.
+	Diffuse reflections, absorptance tabulated against incidence angle and wavelength (see
+	reflectance.AngularSpectral; absorptance shape (len(thetas), len(wavelengths)) or flattened).
 	'''
-	def __init__(self, thetas, absorptance, wavelengths):
-		thetas, wavelengths = N.unique(thetas), N.unique(wavelengths)
-		absorptance = N.reshape(absorptance, (len(thetas), len(wavelengths)))
-		points = (thetas, wavelengths)
-		self.interpolator = RegularGridInterpolator(points, absorptance)
+	def __init__(self, thetas, absorptance, wavelengths, ang_range=N.pi/2.):
+		Reflector.__init__(self, rf.AngularSpectral(thetas, wavelengths, absorptance), rf.Diffuse(ang_range))
 
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
-
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-		wavelengths = rays.get_wavelengths()[selector]
-
-		ang_abss = self.interpolator(N.array([thetas_in, wavelengths]).T)
-
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=N.pi/2.)
-		directs = N.sum(rotation_to_z(normals.T) * directs.T[:,None,:], axis=2).T
-
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=directs,
-			energy=rays.get_energy(selector)*(1.-ang_abss),
-			parents=selector)
-		return outg
-
-class Lambertian_directional_axisymmetric_piecewise_Polychromatic(object):
-	'''
-	Generates a function that performs diffuse reflections off opaque surfaces whose spectral angular absorptance (axisymmetrical) is interpolated from discrete angular and spectral values.
-	'''
-	def __init__(self, thetas, absorptance, wavelengths):
-		thetas, wavelengths = N.unique(thetas), N.unique(wavelengths)
-		absorptance = N.reshape(absorptance, (len(thetas), len(wavelengths)))
-		points = (thetas, wavelengths)
-		self.interpolator = RegularGridInterpolator(points, absorptance)
-
-	def __call__(self, geometry, rays, selector):
-		normals = geometry.get_normals()
-		directions = rays.get_directions(selector)
-		vertical = N.sum(directions*normals, axis=0)*normals
-		wavelengths = rays.get_wavelengths()[:,selector] # wavelengths resolution of each spectrum
-		thetas_in = N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-		points = N.array([N.tile(thetas_in, (wavelengths.shape[0], 1)), wavelengths]).T
-		ang_abss = self.interpolator(points)
-
-		spectra = rays.get_spectra()[:,selector] * (1.-ang_abss.T) # spectral power of each.
-		energy = N.trapz(spectra, wavelengths, axis=0)
-		
-		directs = sources.pillbox_sunshape_directions(len(selector), ang_range=N.pi/2.)
-		directs = N.sum(rotation_to_z(normals.T) * directs.T[:,None,:], axis=2).T
-		
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			direction=directs,
-			energy=energy,
-			wavelengths=wavelengths,
-			spectra=spectra,
-			parents=selector)
-		return outg
-
-
+# Former name (master) of the hyperspectral version, now handled by the same class.
+Lambertian_directional_axisymmetric_piecewise_Polychromatic = Lambertian_directional_axisymmetric_piecewise_spectral
 
 perfect_mirror = Reflective(0)
 
-
-class OneSidedRealReflective(RealReflective):
+class SemiLambertian(Reflector):
 	"""
-	Adds directionality to an optics manager that is modelled to represent the
-	optics of an opaque absorptive surface with specular reflections and realistic
-	surface slope error.
+	Diffuse reflections of the rays incident within angular_range of the normal, specular beyond,
+	absorbing absorptivity of the incident energy.
 	"""
-	def __call__(self, geometry, rays, selector):
-		outg = RealReflective.__call__(self, geometry, rays, selector)
-		energy = outg.get_energy()
-		proj = N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis = 0)
-		energy[proj > 0] = 0 # projection up - set energy to zero
-		outg.set_energy(energy) #substitute previous step into ray energy array
-		return outg
+	def __init__(self, absorptivity=0., angular_range=N.pi/2., guide=None):
+		Reflector.__init__(self, absorptivity, rf.SemiDiffuse(angular_range, guide=guide))
 
-class SemiLambertian(Lambertian):
+class LambertianSpecular(Reflector):
 	"""
-	Represents the optics of an semi-diffuse surface, i.e. one that absorbs and reflects rays in a random direction if they come in a certain angular range and fully specularly if they come from a larger angle.
-
-	Arguments:
-	absorptivity - the amount of energy absorbed before reflection, for both diffuse and specular reflections.
-	angular_range - incidence angle (to the normal) up to which rays are reflected diffusely (Lambertian, over the whole hemisphere); beyond it, they are reflected specularly.
+	Specular reflections with probability specularity (a number, or a table against the incidence
+	angles thetas), diffuse otherwise, absorbing absorptivity of the incident energy.
 	"""
-	def __init__(self, absorptivity=0., angular_range=N.pi/2.):
-		Lambertian.__init__(self, absorptivity)
-		self._inc_range = angular_range
+	def __init__(self, absorptivity=0., specularity=0.5, ang_var=None, IAM=None, thetas=None, values=None, guide=None):
+		Reflector.__init__(self, _absorptance(absorptivity, ang_var, IAM, thetas, values),
+			rf.SpecularDiffuse(specularity, thetas if N.ndim(specularity) > 0 else None, guide))
 
-	def __call__(self, geometry, rays, selector):
-		"""
-		Arguments:
-		geometry - a GeometryManager which knows about surface normals, hit
-			points etc.
-		rays - the incoming ray bundle (all of it, not just rays hitting this
-			surface)
-		selector - indices into ``rays`` of the hitting rays.
-		"""
-		normals = geometry.get_normals()
-		in_directs = rays.get_directions(selector)
-		angs = N.arccos(N.clip(-N.sum(in_directs*normals, axis=0), -1., 1.))
-		glancing = angs > self._inc_range
-
-		directs = N.empty_like(in_directs)
-		directs[:,glancing] = optics.reflections(in_directs[:,glancing], normals[:,glancing])
-		diffuse = sources.pillbox_sunshape_directions(N.count_nonzero(~glancing), ang_range=self._ang_range)
-		directs[:,~glancing] = N.sum(rotation_to_z(normals[:,~glancing].T) * diffuse.T[:, None, :], axis=2).T
-
-		fraction = self.reflected_fraction(in_directs, normals)
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			energy=rays.get_energy(selector)*fraction,
-			direction=directs,
-			parents=selector)
-		self._scale_spectra(outg, fraction)
-		return outg
-
-class LambertianSpecular(AngularVariation):
-	"""
-	Represents the optics of surface with mixed specular and diffuse characteristics. Specularity is the ratio of incident rays that are specularly reflected to the total number of rays incident on the surface.
-
-	Arguments:
-	absorptivity - the amount of energy absorbed before reflection.
-	specularity - probability of a specular reflection: a number, or an array of values at the
-		incidence angles `thetas` (piecewise linear).
-	ang_var, IAM, thetas, values - optional angular variation of the absorptance or
-		reflectance, see AngularVariation.
-	"""
-	def __init__(self, absorptivity=0., specularity=0.5, ang_var=None, IAM=None, thetas=None, values=None):
-		self._set_angular_variation(absorptivity, ang_var, IAM, thetas, values)
-		if N.ndim(specularity) > 0:
-			if thetas is None or N.shape(thetas) != N.shape(specularity):
-				raise ValueError("A specularity table needs thetas of the same length")
-			self._thetas = N.asarray(thetas, dtype=float)
-		self.specularity = specularity
-
-	def get_specularity(self, directions, normals):
-		if N.ndim(self.specularity) == 0:
-			return self.specularity
-		cos_theta = N.abs(N.sum(directions*normals, axis=0))
-		return N.interp(N.arccos(N.clip(cos_theta, 0., 1.)), self._thetas, self.specularity)
-
-	def __call__(self, geometry, rays, selector):
-		"""
-		Arguments:
-		geometry - a GeometryManager which knows about surface normals, hit
-			points etc.
-		rays - the incoming ray bundle (all of it, not just rays hitting this
-			surface)
-		selector - indices into ``rays`` of the hitting rays.
-		"""
-		in_directs = rays.get_directions(selector)
-		normals = geometry.get_normals()
-		fraction = self.reflected_fraction(in_directs, normals)
-		directs = N.zeros(in_directs.shape)
-		specular = N.random.rand(len(selector)) < self.get_specularity(in_directs, normals)
-		directs[:,specular] = optics.reflections(in_directs[:,specular], normals[:,specular])
-		direct_lamb = sources.pillbox_sunshape_directions(N.sum(~specular), ang_range=N.pi/2.)
-		directs[:,~specular] = N.sum(rotation_to_z(normals[:,~specular].T) * direct_lamb.T[:,None,:], axis=2).T
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			energy=rays.get_energy(selector)*fraction,
-			direction=directs,
-			parents=selector)
-		self._scale_spectra(outg, fraction)
-		return outg
-        
+	@property
+	def specularity(self):
+		return self.distribution.specularity
 
 class LambertianSpecular_IAM(LambertianSpecular):
-	"""
-	Mixed specular and diffuse reflections from an opaque surface whose absorptance follows
-	the Incidence Angle Modifier from Martin and Ruiz (see Reflective_IAM).
-	Same as LambertianSpecular(absorptivity, specularity, ang_var='absorptance', IAM=a_r).
-	"""
+	"""Same as LambertianSpecular(absorptivity, specularity, ang_var='absorptance', IAM=a_r)."""
 	def __init__(self, absorptivity=0., specularity=0.5, a_r=0.16):
 		LambertianSpecular.__init__(self, absorptivity, specularity, ang_var='absorptance', IAM=a_r)
 
 class LambertianSpecular_directional_axisymmetric_piecewise(LambertianSpecular):
-	'''
-	Partly specular/diffuse reflections off opaque surfaces whose angular absorptance
-	(axisymmetrical) is interpolated from discrete angular values.
-	Same as LambertianSpecular(specularity=specularity, ang_var='absorptance', thetas=thetas, values=absorptance_th).
-	'''
+	'''Same as LambertianSpecular(specularity=specularity, ang_var='absorptance', thetas=thetas, values=absorptance_th).'''
 	def __init__(self, thetas, absorptance_th, specularity=0.):
 		LambertianSpecular.__init__(self, specularity=specularity, ang_var='absorptance', thetas=thetas, values=absorptance_th)
 
 class Lambertian_piecewise_Specular_directional_axisymmetric_piecewise(LambertianSpecular):
-	'''
-	Partly specular/diffuse reflections off opaque surfaces whose angular absorptance and
-	specularity (axisymmetrical) are interpolated from discrete angular values.
-	Same as LambertianSpecular(specularity=specularity_th, ang_var='absorptance', thetas=thetas, values=absorptance_th).
-	'''
+	'''Same as LambertianSpecular(specularity=specularity_th, ang_var='absorptance', thetas=thetas, values=absorptance_th).'''
 	def __init__(self, thetas, absorptance_th, specularity_th):
 		LambertianSpecular.__init__(self, specularity=specularity_th, ang_var='absorptance', thetas=thetas, values=absorptance_th)
 
-"""
-class BDRF_Cook_Torrance_isotropic(object):
+class FresnelConductorHomogenous(Reflector):
 	'''
-	# Implements the Cook Torrance BDRF model using linear interpolationsand isotropic assumption
-	#Directional absorptance is found by integration of the bdrf
-	# Reflected direction by sampling of the normalised interpolated bdrf.
+	Fresnel reflections off a conductor (see reflectance.FresnelConductor): the transmitted part is
+	absorbed within a short distance, refraction is not modelled. Only strictly valid for k2 >> 1 and
+	when the refracted ray would not interact with the scene again (eg. not traversing thin metal volumes).
+
+	n1 - refractive index of the incident (perfect dielectric) medium.
+	material - an optical_constants material.
 	'''
-	def __init__(self, m, alpha, R_Lam, angular_res_deg=5., axisymmetric_i=True):
+	def __init__(self, n1, material):
+		Reflector.__init__(self, rf.FresnelConductor(material, n1))
 
-		ares_rad = angular_res_deg*N.pi/180.
-		self._m = m
-		self._alpha = alpha
-		self.R_lam = R_Lam
-		# build BDRFs for the relevant wavelengths and incident angles
-		thetas_r, phis_r = N.linspace(0., N.pi/2., int(N.ceil(N.pi/2./ares_rad))), N.linspace(0., 2.*N.pi, int(N.ceil(N.pi/2./ares_rad)))
-		thetas_i, phis_i = thetas_r, phis_r
-		if axisymmetric_i: # if the bdrf is axisymmetric in incidence angle, no need to do all the phi incident
-			phis_i = phis_i[[0,-1]]
+class CookTorrance(Reflector):
+	"""
+	Cook-Torrance (GGX microfacet) reflections: see brdf.CookTorranceBRDF for the arguments
+	(material or m, alpha, R_lam, n1, G). normals - optional SlopeError.
+	"""
+	def __init__(self, material=None, alpha=0.1, R_lam=0., n1=1., m=None, G='separable', normals=None):
+		Reflector.__init__(self, 0., brdf.CookTorranceBRDF(material=material, alpha=alpha, R_lam=R_lam, n1=n1, m=m, G=G), normals)
 
-		bdrfs = N.zeros((len(thetas_i), len(phis_i), len(thetas_r), len(phis_r)))
-		for i, thi in enumerate(thetas_i):
-			for j, phi in enumerate(phis_i):
-				CT = regular_grid_Cook_Torrance(thetas_r_rad=thetas_r, phis_r_rad=phis_r, th_i_rad=thi, phi_i_rad=phi, m=m, R_dh_Lam=R_Lam, alpha=alpha)
-				bdrfs[i,j] = CT[-1].reshape(len(thetas_r), len(phis_r))
-		# build a linear interpolator
-		points = (thetas_i, phis_i, thetas_r, phis_r)
-		self.bdrf = BDRF_distribution(RegularGridInterpolator(points, bdrfs)) # This instance is a BDRF wilth all the necessary functions inclyuded for energy conservative sampling. /!\ Wavelength not included yet!				
+class TabulatedBRDF(Reflector):
+	"""
+	Reflections following a tabulated (e.g. measured) isotropic BRDF: see brdf.BRDFTable for the
+	arguments (thetas_i, thetas_r, phis, brdf, wavelengths, sampling options), or pass a BRDFTable
+	instance as table. normals - optional SlopeError.
+	"""
+	def __init__(self, *args, table=None, normals=None, **kwargs):
+		if table is None:
+			table = brdf.BRDFTable(*args, **kwargs)
+		Reflector.__init__(self, 0., table, normals)
 
-	def get_incident_angles(self, directions, normals):
-		vertical = N.sum(directions*normals, axis=0)*normals
-		return N.arccos(N.sqrt(N.sum(vertical**2, axis=0)))
-		
-	def project_to_normals(self, directions, normals):
-		return N.sum(rotation_to_z(normals.T) * directions.T[:,None,:], axis=2).T
+class TabulatedBSDF(Reflector):
+	"""
+	Thin scattering sheet with a tabulated BSDF (e.g. a measured diffuser): reflection and
+	transmission tables, see brdf.BSDFTable. The rays keep their refractive index.
+	reflection, transmission - BRDFTable instances (transmission angles from the far-side normal),
+		or table - a BSDFTable. normals - optional SlopeError.
+	"""
+	def __init__(self, reflection=None, transmission=None, table=None, normals=None):
+		if table is None:
+			table = brdf.BSDFTable(reflection, transmission)
+		Reflector.__init__(self, 0., table, normals)
+
+class RoughRefractiveHomogenous(object):
+	"""
+	Rough interface between two homogenous transparent media (constant indices n1 and n2): GGX
+	microfacet reflection and refraction (Walter et al. 2007, see brdf.RoughDielectricBSDF). Each ray
+	is reflected or refracted at a sampled microfacet with the Fresnel probability; refracted rays take
+	the other index. Rays sent below the macro-surface on the wrong side by the microsurface are
+	absorbed (energy of inter-reflections between microfacets, not modelled).
+
+	n1, n2 - refractive indices (rays must carry one of them as ref_index).
+	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
+	normals - optional SlopeError of the macro-surface.
+	Hyperspectral rays are accepted: with constant indices the paths do not depend on wavelength.
+	"""
+	def __init__(self, n1, n2, alpha=0.1, G='separable', normals=None):
+		self.model = brdf.RoughDielectricBSDF(n1, n2, alpha, G)
+		self.normals = normals
 
 	def __call__(self, geometry, rays, selector):
-		# TODO: reflected direction orientation for non axisymmetric bdrf
-		# Incident directions in the frame of reference of the geometry
-		# find Normals
-		normals = geometry.get_normals()
-		# find theta_in
-		directions = rays.get_directions(selector)
-		thetas_in = self.get_incident_angles(directions, normals)
-		energy_out = rays.get_energy(selector)
-		# sample reflected directions:
-		for i, theta_in in enumerate(thetas_in):
-			# sample a reflected direction given theta_in		
-			dhr = self.bdrf.DHR(theta_in, 0)
-			theta_r, phi_r, weights = self.bdrf.sample(theta_in, 0, 1)
-			energy_out[i] *= dhr*weights
-			directions[:,i] = N.array([N.sin(theta_r)*N.cos(phi_r), N.sin(theta_r)*N.sin(phi_r), N.cos(theta_r)]).T
-		### IMPORTANT: need to check for asymmetrical BRDF etc.
-		outg = rays.inherit(selector,
-			vertices=geometry.get_intersection_points_global(),
-			energy=energy_out,
-			direction=self.project_to_normals(directions, normals), 
-			parents=selector)
+		if len(selector) == 0:
+			return RayBundle().empty_bund()
+		hit = rf.Hit(geometry, rays, selector)
+		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
+		eta_i = N.real(rays.get_ref_index(selector))
+		eta_o = self.model.other_index(eta_i)
+		w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
+		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
+			direction=rf.to_global(t, b, n, w_o), ref_index=N.where(trans, eta_o, eta_i))
 
-		return outg
-	#'''
-"""
+def _chunks(n, size):
+	"""Slices covering range(n) in pieces of at most size."""
+	return [slice(i, min(i + size, n)) for i in range(0, n, size)]
+
+class RoughRefractive(object):
+	"""
+	Rough interface between two transparent media given by material callables (optics_callables
+	Refractive): GGX microfacet reflection and refraction as RoughRefractiveHomogenous, with refractive
+	indices depending on wavelength (dispersion).
+
+	Monochromatic rays use the indices at their wavelength. Hyperspectral rays stay hyperspectral:
+	one direction is sampled for the whole spectrum with the indices of a node drawn in proportion
+	to its share of the ray energy, and each node k is weighted f_k |cos theta_o| / p_mix, where
+	f_k is the BSDF with the indices of node k and p_mix the mixture of the nodes' sampling densities
+	(proxy sampling with a mixture proxy, unbiased; see tracer.dispersion). Rays collapsed to one
+	wavelength (by a smooth dispersive interface) are sampled exactly for it.
+
+	Absorption in the media is not modelled (real parts of the indices). The rays' ref_index follows
+	the convention of tracer.dispersion for hyperspectral rays.
+
+	material_1, material_2 - objects with m(wavelengths) (complex refractive index).
+	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
+	normals - optional SlopeError of the macro-surface.
+	"""
+	def __init__(self, material_1, material_2, alpha=0.1, G='separable', normals=None):
+		self._materials = [material_1, material_2]
+		self.model = brdf.RoughDielectricBSDF(1., 1.5, alpha, G) # indices given at each call
+		self.normals = normals
+
+	def indices(self, rays, selector):
+		"""
+		Indices of the incident and the other media: (n_wl, n) arrays at the grid nodes for
+		hyperspectral rays, (n,) at the rays' wavelengths otherwise; and the incident media (0 or 1).
+		"""
+		mats = self._materials
+		if spectral.is_hyperspectral(rays):
+			grid = rays.spectral_grid
+			side = dispersion.media(mats, rays.get_ref_index(selector), rays.get_spectra(selector), grid)
+			return dispersion.node_indices(mats, side, grid), dispersion.node_indices(mats, 1 - side, grid), side
+		wl = rays.get_wavelengths(selector)
+		side = dispersion.mono_media(mats, rays.get_ref_index(selector), wl)
+		m = [N.real(N.asarray(mat.m(wl))*N.ones(len(selector))) for mat in mats]
+		return N.where(side == 0, m[0], m[1]), N.where(side == 0, m[1], m[0]), side
+
+	CHUNK = 8192 # rays per evaluation of the per-node quantities (memory: about 30 arrays of chunk x nodes)
+
+	def mixture_pdf(self, theta_i, o, eta_i, eta_o, c):
+		"""Density of the sampled directions o (3, n): sum over the nodes of c_k pdf_k (n,)."""
+		out = N.empty(o.shape[1])
+		for s in _chunks(o.shape[1], self.CHUNK):
+			out[s] = N.sum(c[:,s]*self.model.pdf(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s]), axis=0)
+		return out
+
+	def node_values(self, theta_i, o, eta_i, eta_o):
+		"""BSDF values (n_wl, n) at the directions o (3, n) with each node's indices."""
+		out = N.empty(eta_i.shape)
+		for s in _chunks(o.shape[1], self.CHUNK):
+			out[:,s] = self.model.value(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s])
+		return out
+
+	def __call__(self, geometry, rays, selector):
+		if len(selector) == 0:
+			return RayBundle().empty_bund()
+		hit = rf.Hit(geometry, rays, selector)
+		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
+		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
+		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
+		eta_i, eta_o, side = self.indices(rays, selector)
+		mats = self._materials
+		if not hit.hyperspectral:
+			w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
+			wl = rays.get_wavelengths(selector)
+			out_side = N.where(trans, 1 - side, side)
+			tag = N.where(out_side == 0, mats[0].m(wl), mats[1].m(wl))
+			return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
+				direction=rf.to_global(t, b, n, w_o), ref_index=tag)
+		ray = N.arange(hit.n)
+		c = dispersion.node_probabilities(hit.spectra, hit.grid)
+		k = dispersion.draw_nodes(c)
+		w_o, g, trans = self.model.sample_local(w_i, eta_i[k, ray], eta_o[k, ray])
+		theta_i = N.arccos(N.clip(cos_i, -1., 1.))
+		f = self.node_values(theta_i, w_o, eta_i, eta_o) # (n_wl, n)
+		p = self.mixture_pdf(theta_i, w_o, eta_i, eta_o, c)
+		# samples on the wrong side of the macro-surface (g = 0) are absorbed, as for one wavelength
+		ok = (g > 0.) & (p > 0.)
+		weight = N.where(ok[None,:], f*N.abs(w_o[2])[None,:]/N.where(ok, p, 1.)[None,:], 0.)
+		spectra = hit.spectra*weight
+		out_side = N.where(trans, 1 - side, side)
+		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
+			direction=rf.to_global(t, b, n, w_o), ref_index=dispersion.tags(mats, out_side, spectra, hit.grid))
+
 class PeriodicBoundary(object):
 	'''
 	The ray intersections incident on the surface are translated by a given period in the direction of the surface normal, creating a perdiodic boundary condition.
@@ -670,7 +481,7 @@ class PeriodicBoundary(object):
 			energy=N.zeros(len(selector)),
 			direction=rays.get_directions(selector),
 			parents=selector)
-		# If the bundle is polychromatic, also get and cancel the spectra
+		# If the bundle is hyperspectral, also get and cancel the spectra
 		if rays.has_property('spectra'):
 			spectra = rays.get_spectra(selector)
 			outg._spectra = N.zeros(spectra.shape)
@@ -686,10 +497,38 @@ class PeriodicBoundary(object):
 		return outg
 
 
+def _fresnel_nodes(cos_i, n1, n2):
+	"""
+	Unpolarised Fresnel reflectance as optics.fresnel, for indices n1, n2 of any shape broadcasting
+	with cos_i = |cos| of the incidence angle (e.g. (K, n) at K wavelength nodes): the real part, and
+	1 where the real indices give total internal reflection (the test of optics.refractions).
+	"""
+	ratio = N.real(n2)/N.real(n1)
+	tir = cos_i**2 < 1. - ratio**2
+	sin2 = 1. - cos_i**2
+	if not (N.any(N.imag(n1)) or N.any(N.imag(n2))): # real indices: real arithmetic (TIR masked below)
+		n1, n2 = N.real(n1), N.real(n2)
+		with N.errstate(invalid='ignore', divide='ignore'):
+			bar = N.sqrt(1. - (n1/n2)**2*sin2)
+			Rs = ((n1*cos_i - n2*bar)/(n1*cos_i + n2*bar))**2
+			Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
+		return N.where(tir, 1., (Rs + Rp)/2.)
+	with N.errstate(invalid='ignore', divide='ignore'):
+		bar = N.sqrt(1. - (n1/n2)**2*sin2 + 0j)
+		Rs = ((n1*cos_i - n2*bar)/(n1*cos_i + n2*bar))**2
+		Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
+		R = N.real((Rs + Rp)/2.)
+	return N.where(tir, 1., R)
+
 class Refractive(object):
 	"""
 	Represents the optics of a surface bordering media with refractive indices defined by a material callable form the optical_constants module on each side. The specific index in which a
 	refracted ray moves is determined by toggling between the two possible materials.
+
+	Hyperspectral rays: reflected (keeping their spectrum, the reflected direction being the same
+	for every wavelength) or refracted, then collapsed to one wavelength of their grid (drawn in
+	proportion to its share of the transmitted energy, unbiased): see _hyperspectral_refraction and
+	tracer.dispersion (also for the ref_index of hyperspectral rays in dispersive media).
 	"""
 
 	def __init__(self, material_1, material_2, single_ray=True, sigma=None):
@@ -719,39 +558,37 @@ class Refractive(object):
 		return N.where(m1 == mat_0, self._materials[1].m(wavelengths), mat_0)
 
 	def _get_ray_data(self, rays, selector):
+		"""
+		Directions, wavelengths, refractive index of the medium the rays are in, and energies.
+		Hyperspectral rays: placeholders for the wavelengths and indices, which are per node; they are
+		reflected or refracted by _hyperspectral_refraction (see _make_refraction_bundle).
+		"""
+		self._poly = spectral.is_hyperspectral(rays)
+		if self._poly:
+			n = len(selector)
+			return rays.get_directions(selector), N.full(n, N.nan), N.zeros(n, dtype=complex), rays.get_energy(selector)
 		return rays.get_directions(selector), rays.get_wavelengths(selector), rays.get_ref_index(selector), rays.get_energy(selector)
 
 	def _get_geom_data(self, geometry):
 		return geometry.get_normals(), geometry.get_intersection_points_global()
 
 	def _refract_dirs(self, normals, m1, wavelengths, directions):
+		"""
+		Refraction directions. Returns refr (rays not totally reflected), their directions, the index
+		of the medium entered and the normals used (with slope errors if sigma is given).
+		"""
 		if self._sigma is not None:
-			th = N.random.normal(scale=self._sigma, size=N.shape(normals[1]))
-			phi = N.random.uniform(low=0., high=2.*N.pi, size=N.shape(normals[1]))
-			normal_errors = N.vstack((N.sin(th) * N.cos(phi), N.sin(th) * N.sin(phi), N.cos(th)))
-
-			# Determine rotation matrices for each normal:
-			rots_norms = rotation_to_z(normals.T)
-			if rots_norms.ndim == 2:
-				rots_norms = [rots_norms]
-
-			# Build the normal_error vectors in the local frame.
-			for i in range(N.shape(normals)[1]):
-				normals[:, i] = N.dot(rots_norms[i], normal_errors[:, i])
-
-		# Check for refractions:
+			normals = rf.SlopeError(self._sigma).perturb(normals)
 		# determine indices of refraction on both sides of the intersections
 		m2 = self.toggle_ref_idx(m1, wavelengths)
+		refr, out_dirs = optics.refractions(N.real(m1), N.real(m2), directions, normals)
+		return refr, out_dirs, m2, normals
 
-		# otherwise
-		refr, out_dirs = optics.refractions(m1.real, m2.real, \
-											directions, normals)
-
-		return refr, out_dirs, m2
-
-	def _make_output_refraction_bundles(self, inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2):
+	def _make_output_refraction_bundles(self, inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2, m1=None):
 		# The output bundle is generated by stacking together the reflected and
 		# refracted rays in that order.
+		kw = lambda mask, reflected: {}
+		allr = N.ones(len(selector), dtype=bool)
 		if self._single_ray:
 			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
 			refl = N.random.uniform(size=R.shape) <= R
@@ -761,48 +598,111 @@ class Refractive(object):
 			dirs_refr = N.zeros((3, len(selector)))
 			dirs_refr[:, refr] = out_dirs
 			dirs_refr = dirs_refr[:, ~refl]
-
+			reflected_rays, refracted_rays = None, None
 			if len(sel_refl)>0:
 				reflected_rays = rays.inherit(sel_refl, vertices=inters[:, refl],
-										  direction=optics.reflections(
-											  directions[:, refl],
-											  normals[:, refl]),
-										  energy=energy[refl],
-										  parents=selector[refl])
-			else:
-				reflected_rays = None
-
+					direction=optics.reflections(directions[:, refl], normals[:, refl]),
+					energy=energy[refl], parents=selector[refl], **kw(refl, True))
 			if len(sel_refr)>0:
 				refracted_rays = rays.inherit(sel_refr, vertices=inters[:, ~refl],
-										  direction=dirs_refr, parents=selector[~refl],
-										  energy=energy[~refl],
-										  ref_index=m2[~refl])
-			else:
-				refracted_rays = None
-
-
+					direction=dirs_refr, parents=selector[~refl], energy=energy[~refl], ref_index=m2[~refl], **kw(~refl, False))
+			# R independent of wavelength here (hyperspectral rays in dispersive media: see
+			# _hyperspectral_refraction): the chosen branch carries the whole spectrum unchanged.
 		else:
 			reflected_rays = rays.inherit(selector, vertices=inters,
-										  direction=optics.reflections(
-											  directions,
-											  normals),
-										  energy=energy * R,
-										  parents=selector)
-
+				direction=optics.reflections(directions, normals), energy=energy*R, parents=selector, **kw(allr, True))
+			scale_spectra(reflected_rays, R)
 			refracted_rays = rays.inherit(selector[refr], vertices=inters[:, refr],
-										  direction=out_dirs, parents=selector[refr],
-										  energy=energy[refr] * (1 - R[refr]),
-										  ref_index=m2[refr])
+				direction=out_dirs, parents=selector[refr], energy=energy[refr]*(1. - R[refr]), ref_index=m2[refr], **kw(refr, False))
+			scale_spectra(refracted_rays, 1. - R[refr])
+		return reflected_rays, refracted_rays
 
-		return reflected_rays,  refracted_rays
+	def _hyperspectral_refraction(self, normals, inters, rays, directions, selector):
+		"""
+		Hyperspectral rays at a dispersive interface (unbiased, see tracer.dispersion). The Fresnel
+		reflectance R_k is computed at every node k (1 where node k is totally reflected). The
+		reflected direction is the same for every wavelength, so reflected rays keep their spectrum;
+		only the refracted ones are collapsed to one node.
+		- single_ray: reflection with probability P = sum(w S R)/sum(w S) (the ray's reflected energy
+		  share); reflected spectra S R/P, refracted ones S (1 - R)/(1 - P) then collapsed. The rays
+		  keep their energy.
+		- otherwise: both, with spectra S R and S (1 - R) (the latter collapsed).
+		For a collapsed ray (one node) this is the monochromatic Fresnel choice at its wavelength.
+		"""
+		mats, grid = self._materials, rays.spectral_grid
+		S = rays.get_spectra(selector)
+		n, K = len(selector), len(grid)
+		side = dispersion.media(mats, rays.get_ref_index(selector), S, grid)
+		mk = [N.asarray(m.m(grid))*N.ones(K, dtype=complex) for m in mats]
+		def indices(nodes, rays_):
+			"""Indices of the media in and out at the given nodes of the given rays (broadcast)."""
+			s0 = side[rays_] == 0
+			return N.where(s0, mk[0][nodes], mk[1][nodes]), N.where(s0, mk[1][nodes], mk[0][nodes])
+		if self._sigma is not None:
+			normals = rf.SlopeError(self._sigma).perturb(normals)
+		cos_i = N.abs(N.sum(directions*normals, axis=0))
+		# A collapsed ray (one node j) needs only R_j: then P = R_j, and its reflected (S R/P) and
+		# refracted (S (1 - R)/(1 - P)) spectra are S itself. Other rays: R at every node, in chunks
+		# that bound the (K, chunk) temporaries.
+		j1 = dispersion.single_node(S)
+		one, many = N.flatnonzero(j1 >= 0), N.flatnonzero(j1 < 0)
+		P = N.ones(n)
+		R1 = N.ones(len(one))
+		if len(one):
+			R1 = _fresnel_nodes(cos_i[one], *indices(j1[one], one))
+			P[one] = R1
+		Rm = N.ones((K, len(many)))
+		w = dispersion.trapezoid(grid)[:,None]
+		for c0 in range(0, len(many), 8192):
+			c = many[c0:c0 + 8192]
+			Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(N.arange(K)[:,None], c[None,:]))
+		if len(many):
+			Sm = S[:, many]
+			E = N.sum(w*Sm, axis=0)
+			P[many] = N.where(E > 0., N.sum(w*Sm*Rm, axis=0)/N.where(E > 0., E, 1.), 1.)
+		u = dispersion.strata(rays, selector)
+		# per-ray factors of the reflected and refracted spectra: a scalar per collapsed ray, a
+		# column per other ray
+		f_refl, f_refr = N.ones((K, n)), N.ones((K, n))
+		if self._single_ray:
+			refl = N.random.uniform(size=n) < P
+			if len(many):
+				Pm = P[many]
+				f_refl[:, many] = Rm/N.where(Pm > 0., Pm, 1.)
+				f_refr[:, many] = (1. - Rm)/N.where(Pm < 1., 1. - Pm, 1.)
+			trans = ~refl
+		else:
+			refl = N.ones(n, dtype=bool)
+			f_refl[:, one] = R1; f_refr[:, one] = 1. - R1
+			f_refl[:, many] = Rm; f_refr[:, many] = 1. - Rm
+			trans = N.any(f_refr*S > 0., axis=0)
+		S_refl = S[:, refl]*f_refl[:, refl]
+		S_refr = S[:, trans]*f_refr[:, trans]
+		reflected_rays = refracted_rays = None
+		if refl.any():
+			S_refl = S_refl.astype(S.dtype, copy=False)
+			reflected_rays = rays.inherit(selector[refl], vertices=inters[:, refl],
+				direction=optics.reflections(directions[:, refl], normals[:, refl]),
+				energy=spectral.integrate(S_refl, grid), parents=selector[refl], spectra=S_refl)
+		if trans.any():
+			j, S_col = dispersion.collapse(S_refr.astype(S.dtype, copy=False), grid, None if u is None else u[trans])
+			n1, n2 = indices(j, N.flatnonzero(trans))
+			refr, dirs = optics.refractions(N.real(n1), N.real(n2), directions[:, trans], normals[:, trans])
+			# the drawn node has 1 - R > 0: it refracts
+			assert refr.all()
+			refracted_rays = rays.inherit(selector[trans], vertices=inters[:, trans], direction=dirs,
+				energy=spectral.integrate(S_col, grid), parents=selector[trans], ref_index=n2, spectra=S_col)
+		return reflected_rays, refracted_rays
 
 	def _make_refraction_bundle(self, geometry, normals, inters, rays, directions, wavelengths, m1, energy, selector):
+		if getattr(self, '_poly', False):
+			return self._hyperspectral_refraction(normals, inters, rays, directions, selector)
 		# Compute refraction directions
-		refr, out_dirs, m2 = self._refract_dirs(normals, m1, wavelengths, directions)
+		refr, out_dirs, m2, normals = self._refract_dirs(normals, m1, wavelengths, directions)
 		R = N.ones(len(wavelengths))
 		R[refr] = optics.fresnel(directions[:, refr], normals[:, refr], m1[refr], m2[refr])
 		# Make output bundle
-		return self._make_output_refraction_bundles(inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2)
+		return self._make_output_refraction_bundles(inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2, m1)
 
 	def __call__(self, geometry, rays, selector):
 		if len(selector) == 0:
@@ -849,14 +749,46 @@ class Absorbant(object):
 		'''
 		Attenuate the energy of new_bundle along the path travelled from the vertex of each
 		parent ray in previous_bundle to path_ends (default: the new vertices). Stores the
-		energy lost by each new ray in self.attenuations.
+		energy lost by each new ray in self.attenuations, and for hyperspectral rays the
+		spectral power lost in self.spectral_attenuations (None otherwise).
 		'''
+		poly = spectral.is_hyperspectral(new_bundle)
+		spectra_before = new_bundle.get_spectra() if poly else None
+		self._attenuate(previous_bundle, new_bundle, path_ends)
+		self.spectral_attenuations = spectra_before - new_bundle.get_spectra() if poly else None
+
+	def _dispersive(self):
+		"""Media given by material callables (refractive indices depending on wavelength)."""
+		return getattr(self, '_materials', None) is not None and not hasattr(self, '_ref_idxs')
+
+	def _parent_media(self, previous_bundle, parents, grid=None):
+		"""Material (0 or 1) of the medium the parent hyperspectral rays travelled through."""
+		# the parents' own grid: their ref_index follows the convention on it
+		return dispersion.media(self._materials, previous_bundle.get_ref_index(parents),
+			previous_bundle.get_spectra(parents), previous_bundle.spectral_grid)
+
+	def _attenuate(self, previous_bundle, new_bundle, path_ends=None):
 		parents = new_bundle.get_parents()
 		prev_inters = previous_bundle.get_vertices(parents)
 		inters = new_bundle.get_vertices() if path_ends is None else path_ends
 		path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
 		if self._scaling != 1.:
 			path_lengths *= self._scaling
+		if self.a_c is None and spectral.is_hyperspectral(new_bundle):
+			# Per wavelength: the medium's absorption index k gives exp(-4 pi k s / lambda) at
+			# each node of the spectral grid.
+			grid = new_bundle.spectral_grid
+			k = previous_bundle.get_ref_index(parents).imag[None,:]
+			if self._dispersive():
+				# Dispersive media: k at each node of the medium travelled (the parent rays' medium;
+				# see tracer.dispersion), the rays' ref_index giving it at one wavelength only.
+				side = self._parent_media(previous_bundle, parents, grid)
+				k = N.array([N.imag(N.asarray(m.m(grid))*N.ones(len(grid))) for m in self._materials])[side].T
+			transmittance = N.exp(-4.*N.pi*path_lengths[None,:]*k/grid[:,None])
+			energy = new_bundle.get_energy()
+			scale_spectra(new_bundle, transmittance)
+			self.attenuations = energy - new_bundle.get_energy()
+			return
 		if self.a_c is None:
 			# The medium travelled through is the one of the incoming (parent) ray.
 			energy = optics.attenuations(path_lengths=path_lengths, k=previous_bundle.get_ref_index(parents).imag, lambda_0=new_bundle.get_wavelengths(), energy=new_bundle.get_energy())
@@ -864,6 +796,8 @@ class Absorbant(object):
 			if len(self.a_c)>1:
 				if hasattr(self, '_ref_idxs'):
 					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==self._ref_idxs[1], dtype=int)
+				elif spectral.is_hyperspectral(previous_bundle):
+					which = self._parent_media(previous_bundle, parents, new_bundle.spectral_grid)
 				else:
 					ref_1 = self._materials[1].m(new_bundle.get_wavelengths())
 					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==ref_1, dtype=int)
@@ -871,6 +805,8 @@ class Absorbant(object):
 			else:
 				a_c = self.a_c
 			energy = new_bundle.get_energy()*N.exp(-a_c*path_lengths)
+		# Grey attenuation (a single coefficient): the spectra are scaled like the energy.
+		scale_spectra(new_bundle, N.exp(-a_c*path_lengths) if self.a_c is not None else 1.)
 		self.attenuations = new_bundle.get_energy() - energy
 		new_bundle.set_energy(energy)
 
@@ -887,6 +823,7 @@ class LambertianAbsorbant(Lambertian, Absorbant):
 		outg = Lambertian.__call__(self, geometry, rays, selector)
 		self.attenuate(rays, outg)
 		outg.set_energy(outg.get_energy()*(1.-self._absorptivity))
+		scale_spectra(outg, 1.-self._absorptivity)
 		return outg
 
 class RefractiveAbsorbant(Refractive, Absorbant):
@@ -1053,7 +990,7 @@ class ScatteringPeriodicBoundary(PeriodicBoundary, Scattering):
 								direction=directions[:,nonscat],
 								parents=sel,
 								scat_coeff=new_s_cs)
-			# If the bundle is polychromatic, also get and cancel the spectra
+			# If the bundle is hyperspectral, also get and cancel the spectra
 			if rays.has_property('spectra'):
 				outg._spectra = N.zeros(rays.get_spectra(sel).shape)
 			# Create new bundle with the updated positions and all remaining properties identical:
@@ -1132,6 +1069,8 @@ class RefractiveScattering(Refractive, Scattering):
 		directions, wavelengths, m1, energy = self._get_ray_data(rays, selector)
 		# make scattering bundle:
 		scattered_rays, nonscat = self._make_scattering_bundle(rays, selector, inters, directions)
+		# Hyperspectral rays: the scattered rays keep their spectra (the scattering coefficient and
+		# phase function do not depend on wavelength); the others are reflected or refracted below.
 
 		hits = nonscat.any()
 		scat = scattered_rays is not None
@@ -1207,80 +1146,6 @@ class RefractiveHomogenous(Refractive):
 	def _get_ray_data(self, rays, selector):
 		return rays.get_directions(selector), N.ones(len(selector)), rays.get_ref_index(selector), rays.get_energy(selector)
 
-	def _get_geom_data(self, geometry):
-		return geometry.get_normals(), geometry.get_intersection_points_global()
-
-	def _refract_dirs(self, normals, n1, wavelengths, directions):
-		if self._sigma is not None:
-			th = N.random.normal(scale=self._sigma, size=N.shape(normals[1]))
-			phi = N.random.uniform(low=0., high=2.*N.pi, size=N.shape(normals[1]))
-			normal_errors = N.vstack((N.sin(th) * N.cos(phi), N.sin(th) * N.sin(phi), N.cos(th)))
-
-			# Determine rotation matrices for each normal:
-			rots_norms = rotation_to_z(normals.T)
-			if rots_norms.ndim == 2:
-				rots_norms = [rots_norms]
-
-			# Build the normal_error vectors in the local frame.
-			for i in range(N.shape(normals)[1]):
-				normals[:, i] = N.dot(rots_norms[i], normal_errors[:, i])
-
-		# Check for refractions:
-		# determine indices of refraction on both sides of the intersections
-		n2 = self.toggle_ref_idx(n1, wavelengths)
-
-		# otherwise
-		refr, out_dirs = optics.refractions(n1, n2, \
-											directions, normals)
-
-		return refr, out_dirs, n2
-
-	def _make_output_refraction_bundles(self, inters, directions, normals, energy, rays, selector, refr, out_dirs, R, n2):
-		# The output bundle is generated by stacking together the reflected and
-		# refracted rays in that order.
-		if self._single_ray:
-			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
-			refl = N.random.uniform(size=R.shape) <= R
-			# reflected rays are TIR OR rays selected to go to reflection
-			sel_refl = selector[refl] # indices of the rays in the incoming bundle
-			sel_refr = selector[~refl]
-			dirs_refr = N.zeros((3, len(selector)))
-			dirs_refr[:, refr] = out_dirs
-			dirs_refr = dirs_refr[:, ~refl]
-
-			if len(sel_refl)>0:
-				reflected_rays = rays.inherit(sel_refl, vertices=inters[:, refl],
-										  direction=optics.reflections(
-											  directions[:, refl],
-											  normals[:, refl]),
-										  energy=energy[refl],
-										  parents=selector[refl])
-			else:
-				reflected_rays = None
-
-			if len(sel_refr)>0:
-				refracted_rays = rays.inherit(sel_refr, vertices=inters[:, ~refl],
-										  direction=dirs_refr, parents=selector[~refl],
-										  energy=energy[~refl],
-										  ref_index=n2[~refl])
-			else:
-				refracted_rays = None
-
-
-		else:
-			reflected_rays = rays.inherit(selector, vertices=inters,
-										  direction=optics.reflections(
-											  directions,
-											  normals),
-										  energy=energy * R,
-										  parents=selector)
-
-			refracted_rays = rays.inherit(selector[refr], vertices=inters[:, refr],
-										  direction=out_dirs, parents=selector[refr],
-										  energy=energy[refr] * (1. - R[refr]),
-										  ref_index=n2[refr])
-
-		return reflected_rays,  refracted_rays
 
 class RefractiveAbsorbantHomogenous(RefractiveHomogenous, Absorbant):
 	'''
@@ -1360,186 +1225,6 @@ class RefractiveScatteringHomogenous(RefractiveHomogenous, Scattering):
 	def __call__(self, geometry, rays, selector):
 		return RefractiveScattering.__call__(self, geometry, rays, selector)
 
-	'''
-	def` toggle_media(self, current_ref_idx, current_s_c):
-		"""
-		Determines which refractive index to use based on the refractive index and scattering
-		coefficient of the rays currently travelling through.
-
-		Arguments:
-		current_ref_idx, current_s_c - arrays of the refractive indices and scattering
-		coefficients of the materials each of the rays in a ray bundle is travelling through.
-
-		Returns:
-		An array of length(n) with the index to use for each ray.
-		"""
-		new_idx = self.toggle_ref_idx(current_ref_idx)
-		new_s_c = N.where(current_s_c == self._s_cs[0],
-						  self._s_cs[1], self._s_cs[0])
-
-		return new_idx, new_s_c
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-
-		# General raybundle variables
-		normals = geometry.get_normals()  # one normal per intresection found
-		inters = geometry.get_intersection_points_global()  # one vertex per intresection found
-		directions = rays.get_directions()  # one unit direction vector per ray
-		energy = rays.get_energy()  # value per ray
-
-		# Check for scattering
-		prev_inters = rays.get_vertices(selector)
-		intersection_path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
-		s_cs = rays.get_scat_coeff(selector)
-
-		# Determine which ray gets scattered:
-		scat, scattered_path_lengths = optics.scattering(s_cs, intersection_path_lengths)
-		sel_scat = selector[scat]  # indices of the scattered rays in the whole incident bundle
-		sel_nonscat = selector[~scat]  # indices of the non-scattered rays in the whole incident bundle
-
-		# The output bundle is generated by stacking together the scattered, reflected and
-		# refracted rays in that order.
-
-		# Scattered rays:
-		if len(sel_scat):
-			scat_vertices = prev_inters[:, scat] + scattered_path_lengths[scat] * directions[:, sel_scat]
-			scat_ths, scat_phis = self.phase_function.sample(N.sum(scat))
-			scat_directions = N.array([N.sin(scat_ths) * N.cos(scat_phis),
-									   N.sin(scat_ths) * N.sin(scat_phis),
-									   N.cos(scat_ths)])
-			scat_directions = rotate_z_to_normal(scat_directions,
-												 directions[:, sel_scat])  # rotate  with z pointing in directions
-
-			scattered_rays = rays.inherit(sel_scat, vertices=scat_vertices,
-										  direction=scat_directions,
-										  energy=energy[sel_scat],
-										  parents=sel_scat)
-
-		# Are there non-scattered rays?
-		if len(sel_nonscat):
-			# Check for refractions:
-			n1 = rays.get_ref_index(sel_nonscat)
-			s_cs = rays.get_scat_coeff(sel_nonscat)
-			n2, s_c = self.toggle_media(n1, s_cs)
-			refr, refr_dirs = optics.refractions(n1, n2,
-												 directions[:, sel_nonscat],
-												 normals[:, ~scat])  # refr here notes non TIR situations
-
-			nonscat_inters = inters[:, ~scat]
-
-			all_TIR = not refr.any()
-
-			if all_TIR:  # All TIR in refracted
-				reflected_rays = rays.inherit(sel_nonscat,
-											  vertices=nonscat_inters,
-											  direction=optics.reflections(directions[:, sel_nonscat],
-																		   normals[:, ~scat]),
-											  energy=energy[sel_nonscat],
-											  parents=sel_nonscat)
-
-			else:
-				# Reflected energy:
-				R = N.ones(len(sel_nonscat))
-				R[refr] = optics.fresnel(directions[:, sel_nonscat][:, refr],
-										 normals[:, ~scat][:, refr], n1[refr],
-										 n2[refr])  # TIR are left to 1 magically here.
-
-				if self._single_ray:
-					# Draw probability of reflection or refraction out of the reflected energy of refraction events:
-					refl = N.random.uniform(size=R.shape) <= R
-
-					# Reflected rays are TIR OR rays selected to go to reflection.
-					# Rays reflect all incident energy or transmit fully
-					sel_refl = sel_nonscat[refl]
-					sel_refr = sel_nonscat[~refl]
-
-					reflected_rays = rays.inherit(sel_refl,
-												  vertices=nonscat_inters[:, refl],
-												  direction=optics.reflections(directions[:, sel_refl],
-																			   normals[:, ~scat][:, refl]),
-												  energy=energy[sel_refl],
-												  parents=sel_refl)
-
-					dirs_refr = refr_dirs[:, ~refl[R < 1.]]
-					refracted_rays = rays.inherit(sel_refr,
-												  vertices=nonscat_inters[:, ~refl],
-												  direction=dirs_refr,
-												  parents=sel_refr,
-												  energy=energy[sel_refr],
-												  ref_index=n2[~refl],
-												  scat_coeff=s_c[~refl])
-
-				else:
-					reflected_rays = rays.inherit(sel_nonscat,
-												  vertices=inters,
-												  direction=optics.reflections(directions[:, sel_nonscat], normals),
-												  energy=energy * R,
-												  parents=sel_nonscat)
-
-					refracted_rays = rays.inherit(selector[refr],
-												  vertices=inters[:, refr],
-												  direction=out_dirs,
-												  parents=selector[refr],
-												  energy=energy[refr] * (1 - R[refr]),
-												  ref_index=n2[refr],
-												  scat_coeff=s_c[refr])
-
-		if len(sel_scat):
-			if len(sel_nonscat):
-				if all_TIR:
-					ret_bundle = scattered_rays + reflected_rays
-				else:
-					ret_bundle = scattered_rays + reflected_rays + refracted_rays
-			else:
-				ret_bundle = scattered_rays
-		else:
-			if all_TIR:
-				ret_bundle = reflected_rays
-			else:
-				ret_bundle = reflected_rays + refracted_rays
-		return ret_bundle
-		'''
-
-
-class FresnelConductorHomogenous(object):
-	'''
-	Fresnel equation with a conductive medium instersected. The attenuation is total in a very short range in the intersected metal and refraction is not modelled. Only strictly valid for k2 >> 1 and in situations where the refracted ray is not interacting with the scene again (eg. not traversing thin metal volumes).
-	'''
-	def __init__(self, n1, material):
-		"""
-		Arguments:
-		n1 - scalar representing the homogenous refractive index of a perfect dielectric (incident medium always as we assume skin depth absorption in the conductor).
-		material - a material instance from the optical_constants module.
-		"""
-		self._n1 = n1
-		self._material = material
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-		
-		inters = geometry.get_intersection_points_global()
-		normals = geometry.get_normals()
-
-		# Reflected energy:
-		R_p, R_s, theta_ref = optics.fresnel_conductor(
-				rays.get_directions(selector),
-				normals, 
-				rays.get_wavelengths(selector),
-				self._material, n1=self._n1)
-
-		R = (R_p+R_s)/2. # randomly polarised reflection
-		reflected_rays = rays.inherit(selector, vertices=inters,
-				direction = optics.reflections(
-				rays.get_directions(selector),
-				normals),
-				energy = rays.get_energy(selector)*R,
-				parents = selector)
-		
-		return reflected_rays
-
 
 
 class OpticsCallable(object):
@@ -1561,6 +1246,10 @@ class OpticsCallable(object):
 		return newb
 
 class Accountant(ABC):
+	# Names of the optics attributes passed to count() as keywords, in addition to geometry, rays,
+	# selector and new_bundle (e.g. 'attenuations' of the optics with volume attenuation).
+	extra = ()
+
 	def __init__(self):
 		# Initialise counter
 		self.reset()
@@ -1619,6 +1308,8 @@ class AbsorptionAccountant(Accountant):
 	boundary optics, which do not absorb at the surface and produce several or reordered rays
 	per hit (see _blocked_accountant_classes).
 	"""
+	extra = ('attenuations',)
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Absorber'
@@ -1655,6 +1346,8 @@ class AttenuationAccountant(Accountant):
 	'''
 	This optics manager remembers all of the energy attenuated ray by ray.
 	'''
+	extra = ('attenuations',)
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Attenuator'
@@ -1811,64 +1504,96 @@ class SpectralAccountant(Accountant):
 		Aggregate all hits from all stages of tracing into joined arrays.
 		
 		Returns:
-		wavelengths - wavelength of each ray.
+		wavelengths - wavelength of each ray that hit the surface, in hit order.
 		"""
 		if not len(self._wavelengths):
 			return N.array([])
-		
-		return N.hstack([w for w in self._wavelengths if len(w)])
 
-class PolychromaticAccountant(Accountant):
+		return N.hstack(self._wavelengths)
+
+class HyperspectralAbsorptionAccountant(Accountant):
+	"""
+	Records the spectrum absorbed by the surface at each hit of hyperspectral rays (see
+	tracer.spectral): incident spectrum minus outgoing spectrum, minus the spectral power lost
+	in the medium before the hit (volume attenuation, see Absorbant). Like the
+	AbsorptionAccountant, it pairs each hit with one outgoing ray, so it is not available for
+	refractive and periodic boundary optics (see _blocked_accountant_classes). Hits of rays that
+	are not hyperspectral are not recorded.
+	"""
+	extra = ('spectral_attenuations',)
+
 	def __init__(self):
 		super().__init__()
-		self.shorthand = 'Polychromatic'
+		self.shorthand = 'HyperspectralAbsorber'
 
 	def reset(self):
 		"""Clear the memory of hits (best done before a new trace)."""
-		self._wavelengths = []
+		self._grids = []
 		self._spectra = []
 	
-	def count(self, geometry, rays, selector, new_bundle):
-		oldspectra = rays.get_spectra()[:,selector]
-		self._wavelengths.append(new_bundle.get_wavelengths())
-		self._spectra.append(oldspectra-new_bundle.get_spectra())
+	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
+		if not (spectral.is_hyperspectral(rays) and spectral.is_hyperspectral(new_bundle)):
+			return
+		# The optics may have refined the grid: incident spectra on the outgoing grid (lossless).
+		grid = new_bundle.spectral_grid
+		incident = spectral.resample(rays.get_spectra(selector), rays.spectral_grid, grid)
+		absorbed = incident - new_bundle.get_spectra()
+		if spectral_attenuations is not None:
+			absorbed = absorbed - spectral_attenuations
+		self._grids.append(grid)
+		self._spectra.append(absorbed)
 	
 	def get_data(self):
 		"""
-		Returns:
-		"""
-		if not len(self._wavelengths):
-			return N.array([]), N.array([]).reshape(2,0)
-		
-		return N.concatenate([w for w in self._wavelengths], axis=-1), \
-			N.concatenate([s for s in self._spectra], axis=-1)
+		Aggregate all hits from all stages of tracing.
 
-'''
-deprecated
-class NormalAccountant(Accountant):
+		Returns:
+		grid - the wavelength grid (merged grids of all hits).
+		absorbed - spectral power absorbed at each hit, shape (len(grid), number of hits),
+			piecewise linear on grid; its integral over grid is the absorbed energy.
+		"""
+		if not len(self._grids):
+			return N.array([]), N.zeros((0, 0))
+		grid = spectral.union_grid(self._grids)
+		return grid, N.hstack([spectral.resample(s, g, grid) for g, s in zip(self._grids, self._spectra)])
+
+class HyperspectralAttenuationAccountant(Accountant):
 	"""
+	Records, for hyperspectral rays (see tracer.spectral), the spectral power lost in the medium
+	(volume attenuation, see Absorbant) by each outgoing ray of an attenuating optics, including
+	periodic boundaries. One entry per outgoing ray, like the AttenuationAccountant; nothing is
+	recorded for optics without volume attenuation or rays that are not hyperspectral.
 	"""
+	extra = ('spectral_attenuations',)
+
+	def __init__(self):
+		super().__init__()
+		self.shorthand = 'HyperspectralAttenuator'
+
 	def reset(self):
 		"""Clear the memory of hits (best done before a new trace)."""
-		self._normals = []
-	
-	def count(self, geometry, rays, selector, new_bundle):
-		self._normals.append(geometry.get_normals())
-	
+		self._grids = []
+		self._spectra = []
+
+	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
+		if spectral_attenuations is None or not spectral.is_hyperspectral(new_bundle):
+			return
+		self._grids.append(new_bundle.spectral_grid)
+		self._spectra.append(spectral_attenuations)
+
 	def get_data(self):
 		"""
-		Aggregate all hits from all stages of tracing into joined arrays.
-		
+		Aggregate all hits from all stages of tracing.
+
 		Returns:
-		absorbed - the energy absorbed by each hit-point
-		hits - the corresponding global coordinates for each hit-point.
-		directions - the corresponding unit vector directions for each hit-point.
+		grid - the wavelength grid (merged grids of all hits).
+		attenuated - spectral power lost in the medium by each outgoing ray, shape
+			(len(grid), number of rays), piecewise linear on grid.
 		"""
-		if not len(self._absorbed):
-			return N.array([]).reshape(3,0)
-		
-		return N.hstack([n for n in self._normals if n.shape[1]])
-'''
+		if not len(self._grids):
+			return N.array([]), N.zeros((0, 0))
+		grid = spectral.union_grid(self._grids)
+		return grid, N.hstack([spectral.resample(s, g, grid) for g, s in zip(self._grids, self._spectra)])
 
 class _GeometrySubset(object):
 	"""
@@ -1926,15 +1651,6 @@ class BiFacial(object):
 				o.reset()
 
 # This stuff automatically generates the classes from optical callables using the relevant Accountants.
-'''
-def subclass_from_name(name, parent, optics_class):
-	class NewClass(parent):
-		optics_class = optics_class # this is weird but it works!
-		def __init__(self, *args, **kwargs):
-			parent.__init__(self, self.optics_class, *args, **kwargs)
-	accountant_with_name(name, NewClass, parent)
-'''
-
 def accountant_with_name(name, class_template):
 	classdict = {}
 	for e in class_template.__dict__.items():
@@ -1953,15 +1669,10 @@ def make_mixed_accountant_class(name, accountants, optics_class):
 			# check if we need an additional variable for the count function, used to pass through values from
 			# the OpticsCallable to the accountant
 			for a in self.accountants:
-				kwargs = {'geometry': geometry, 'rays': rays, 'selector': selector, 'new_bundle': new_bundle}
-				vars = list(a.count.__code__.co_varnames[:a.count.__code__.co_argcount])
-				vars.remove('self')
-				for v in vars:
-					# Extra count() arguments are taken from the optics. An optional one the
-					# optics does not provide keeps its default.
-					if v not in kwargs and hasattr(self._opt, v):
-						kwargs[v] = getattr(self._opt, v)
-				a.count(**kwargs)
+				# Extra count() arguments (Accountant.extra) are attributes of the optics; one the optics
+				# does not provide keeps its default.
+				extra = dict((v, getattr(self._opt, v)) for v in a.extra if hasattr(self._opt, v))
+				a.count(geometry=geometry, rays=rays, selector=selector, new_bundle=new_bundle, **extra)
 			return new_bundle
 
 		def reset(self):
@@ -1974,76 +1685,6 @@ def make_mixed_accountant_class(name, accountants, optics_class):
 				output.append(a.get_data())
 			return output
 	accountant_with_name(name, NewClass)
-'''
-def make_spectral_accountant_class(name, parent):
-	class SpectralAccountant(parent):
-		def __init__(self):
-			parent.__init__(self)
-
-		def reset(self):
-			"""Clear the memory of hits (best done before a new trace)."""
-			parent.reset(self)
-			self._wavelengths = []
-
-		def __call__(self, geometry, rays, selector):
-			self._wavelengths.append(rays.get_wavelengths()[selector])
-			newb = parent.__call__(self, geometry, rays, selector)
-			return newb
-			
-		def get_data(self):
-			"""
-			Aggregate all hits from all stages of tracing into joined arrays.
-			
-			Returns:
-
-			"""
-			if not len(self._absorbed):
-				return N.array([])
-			
-			return N.hstack([w for w in self._wavelengths if len(w)])
-
-	accountant_with_name(name, SpectralAccountant, parent)
-
-def make_polychromatic_accountant_class(name, parent):
-	class PolychromaticAccountant(parent):
-		def __init__(self, accountant):
-			parent.__init__(self)
-
-		def reset(self):
-			"""Clear the memory of hits (best done before a new trace)."""
-			parent.reset(self)
-			self._wavelengths = []
-			self._spectra = []
-
-		def __call__(self, geometry, rays, selector):
-			oldspectra = rays.get_spectra()[:,selector]
-			newb = parent.__call__(self, geometry, rays, selector)
-			self._wavelengths.append(newb.get_wavelengths())
-			self._spectra.append(oldspectra-newb.get_spectra())
-			return newb
-			
-		def get_data(self):
-			"""
-			Aggregate all hits from all stages of tracing into joined arrays.
-			
-			Returns:
-			absorbed - the energy absorbed by each hit-point
-			hits - the corresponding global coordinates for each hit-point.
-			directions - the corresponding unit vector directions for each hit-point.
-			wavelengths - values of wavelength that define teh spectrum carried by each ray
-			spectra - normalised spectral power at the values defined by wavelengths.
-			"""
-			if not len(self._absorbed):
-				return N.array([]), N.array([]).reshape(4,0), N.array([]).reshape(4,0)
-			
-			return N.hstack([a for a in self._absorbed]), \
-				N.hstack([h for h in self._hits]), \
-				N.hstack([d for d in self._directions]), \
-				N.concatenate([w for w in self._wavelengths], axis=-1), \
-				N.concatenate([s for s in self._spectra], axis=-1)
-				
-	accountant_with_name(name, PolychromaticAccountant, parent)
-	'''
 # Optics that must not be combined with an AbsorptionAccountant: they do not absorb energy at the
 # surface and produce several (split refraction, periodic copies) or reordered rays per hit, which the
 # per-hit absorption bookkeeping cannot handle. Volume absorption is counted with the Attenuator.
@@ -2057,21 +1698,21 @@ def make_accountant_classes(optical_class):
 		accountant_name = ''.join(names[::-1])
 		newclass = optical_class.__name__ + accountant_name
 		make = make_mixed_accountant_class
-		if block_absorption and AbsorptionAccountant in accs:
+		if block_absorption and (AbsorptionAccountant in accs or HyperspectralAbsorptionAccountant in accs):
 			make = lambda name, accs, optics: _blocked_accountant_classes.__setitem__(name, optics.__name__)
 		make(newclass, accs, optical_class)
-		alias_check = [k for k in aliases.keys() if all(ak in accountant_name for ak in aliases[k])]
+		# Aliases match whole shorthands (Absorber is not HyperspectralAbsorber).
+		alias_check = [k for k in aliases.keys() if all(ak in names for ak in aliases[k])]
 		for k in alias_check:
-			for a in aliases[k]:
-				newclass = newclass.replace(a, '')
-			newclass_alias = newclass+k
+			kept = [n for n in names[::-1] if n not in aliases[k]]
+			newclass_alias = optical_class.__name__ + ''.join(kept) + k
 			make(newclass_alias, accs, optical_class)
 
 def __getattr__(name):
 	"""Explain why an accountant class of a refractive or periodic boundary optics with an absorber does not exist."""
 	if name in _blocked_accountant_classes:
 		raise AttributeError(f"{name} is not available: {_blocked_accountant_classes[name]} surfaces do not absorb energy "
-			"and produce several or reordered rays per hit, which the absorption accountant (Absorber, Receiver, Detector) "
+			"and produce several or reordered rays per hit, which the absorption accountants (Absorber, Receiver, Detector, HyperspectralAbsorber) "
 			"cannot handle. Use an Attenuator for the absorption in the volume, or the Location, Transmitter "
 			"(Location and Scatterer) or Directional accountants.")
 	raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
@@ -2082,26 +1723,28 @@ def __getattr__(name):
 # opposite order of the output because it reads better when declaring
 accountants_raw = Accountant.__subclasses__()
 accountants = []
-# TODO: decide this, split spectral and polychromatic, associate polychromatic with energy processing and change order decided so far.
+# TODO: decide this, split spectral and hyperspectral, associate hyperspectral with energy processing and change order decided so far.
 # Current order: accountants to respect get_all_hits() output convention: energy (absorbed, attenuated, received or scattered), wavelengths or spectra, hits, directions, normals
 ener_accs = ['Absorption', 'Attenuation', 'Reception', 'Scattering']
-spectral_acccs = ['Polychromatic', 'Spectral']
+spectral_acccs = ['HyperspectralAbsorption', 'HyperspectralAttenuation', 'Spectral']
 location_accs = ['Location']
 directions_accs = ['Direction', 'Normal']
 accountant_types = [ener_accs, spectral_acccs, location_accs, directions_accs]
 for at in accountant_types:
 	for a in at:
-		accountants.extend([ax for ax in accountants_raw if a in ax.__name__])
+		# Exact names: e.g. HyperspectralAbsorptionAccountant is not an AbsorptionAccountant.
+		accountants.extend([ax for ax in accountants_raw if ax.__name__ == a + 'Accountant'])
 # Aliases to make declaration easier for common accountants and ensure backward compatibility
 # TODO: Deal with output order. mostly done but needs checking. Alias is always at the end in order of alias.
 aliases = {'Receiver':['Location', 'Absorber'], 'Detector':['Directional','Location','Absorber'], 'Transmitter':['Location','Scatterer']}
 mixed_accountants = []
 for i in range(1, len(accountants)):
 	mix = (list(tup) for tup in combinations(accountants, i))
-	# Polychromatic and spectral should be mutually exclusive
+	# Hyperspectral and spectral should be mutually exclusive
 	for acc in mix:
 		names = [a.__name__ for a in acc]
-		if ('SpectralAccountant' in names) and ('PolychromaticAccountant' in names):
+		# One wavelength per ray and spectra are different ray models.
+		if ('SpectralAccountant' in names) and any(n.startswith('Hyperspectral') for n in names):
 			continue
 		mixed_accountants.append(acc)
 

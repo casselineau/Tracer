@@ -73,6 +73,18 @@ class FiniteFlatGM(FlatGeometryManager):
 	def _in_aperture(self, x, y):
 		return N.ones(x.shape, dtype=bool)
 
+	def _on_surface(self, points):
+		return self._in_aperture(points[0], points[1])
+
+	def _outward_normals(self, points):
+		return self._flat_normals(points.shape[1])
+
+	@staticmethod
+	def _flat_normals(n):
+		normals = N.zeros((3, n))
+		normals[2] = 1.
+		return normals
+
 class RectPlateGM(FiniteFlatGM):
 	"""
 	Trims the infinite flat surface by marking rays whose intersection with
@@ -102,6 +114,16 @@ class RectPlateGM(FiniteFlatGM):
 	def _in_aperture(self, x, y):
 		"""Hits inside the centered rectangle."""
 		return (N.abs(x) <= self._half_dims[0,0]) & (N.abs(y) <= self._half_dims[1,0])
+
+	def _sample_parent(self, n):
+		hw, hh = self._half_dims[0,0], self._half_dims[1,0]
+		points = N.vstack((N.random.uniform(-hw, hw, n), N.random.uniform(-hh, hh, n), N.zeros(n)))
+		return points, self._flat_normals(n), 4.*hw*hh
+
+	def area(self):
+		if type(self)._in_aperture is RectPlateGM._in_aperture:
+			return float(self.width*self.height)
+		return FiniteFlatGM.area(self)
 	
 	def mesh(self, resolution):
 		"""
@@ -379,6 +401,24 @@ class RoundPlateGM(FiniteFlatGM):
 		if self._Ri is not None:
 			inside &= r2 >= self._Ri**2
 		return inside
+
+	def _sample_parent(self, n):
+		Ri = 0. if self._Ri is None else self._Ri
+		rs = N.sqrt(Ri**2 + N.random.uniform(size=n)*(self._Re**2 - Ri**2))
+		phis = N.random.uniform(0., 2.*N.pi, n)
+		points = N.vstack((rs*N.cos(phis), rs*N.sin(phis), N.zeros(n)))
+		return points, self._flat_normals(n), N.pi*(self._Re**2 - Ri**2)
+
+	def _on_surface(self, points):
+		if type(self)._in_aperture is RoundPlateGM._in_aperture:
+			return N.ones(points.shape[1], dtype=bool) # the annulus sampled is the surface
+		return FiniteFlatGM._on_surface(self, points)
+
+	def area(self):
+		if type(self)._in_aperture is RoundPlateGM._in_aperture:
+			Ri = 0. if self._Ri is None else self._Ri
+			return N.pi*(self._Re**2 - Ri**2)
+		return FiniteFlatGM.area(self)
 	
 	def mesh(self, resolution=None):
 		"""

@@ -2,7 +2,7 @@
 Spectra of flux-mapped surfaces, for the results explorer.
 
 Surfaces whose optics record wavelengths (a Spectral accountant: one wavelength per ray, e.g.
-ReflectiveSpectralReceiver) or spectra (a Polychromatic accountant: a spectrum per ray) have a
+ReflectiveSpectralReceiver) or spectra (a HyperspectralAbsorber accountant: a spectrum per ray, see tracer.spectral) have a
 spectrum on every fluxmap cell: the power absorbed in each wavelength band, binned on the cells
 as get_fluxmap() bins the total, divided by the cell area (W/m2 per band). A group of cells
 has the area-weighted average spectrum: sum(flux*area)/sum(area) in each band.
@@ -135,7 +135,7 @@ def spectral_hits(surface):
 	if accs is None or not hasattr(o, 'get_all_hits'):
 		return None
 	names = [type(a).__name__ for a in accs]
-	k_spec = next((i for i, n in enumerate(names) if 'Spectral' in n or 'Polychromatic' in n), None)
+	k_spec = next((i for i, n in enumerate(names) if 'Spectral' in n or 'HyperspectralAbsorption' in n), None)
 	if k_spec is None:
 		return None
 	hits = o.get_all_hits()
@@ -146,7 +146,7 @@ def spectral_hits(surface):
 	if xyz is None:
 		return None
 	data = hits[k_spec]
-	if 'Polychromatic' in names[k_spec]:
+	if 'HyperspectralAbsorption' in names[k_spec]: # (grid, absorbed spectral power per hit)
 		wls, spectra = (N.asarray(d, dtype=float) for d in data)
 		if wls.ndim == 1:
 			wls = N.tile(wls[:, None], (1, len(energy)))
