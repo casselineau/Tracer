@@ -16,15 +16,29 @@ class _HitsGeometry(object):
 	v, d, prm, points - global vertices, directions, parametric distances and hit points of
 	these rays.
 	"""
-	def __init__(self, geometries, counts, v, d, prm, points):
+	def __init__(self, geometries, counts, v, d, prm, points, normals=None, known=None):
+		"""
+		normals, known - normals of these rays already computed (by the compiled closest-hit
+			search), valid for the surfaces k where known[k]; the others are computed here.
+		"""
 		self._geoms = geometries
 		self._counts = counts
 		self._v, self._d, self._prm, self._points = v, d, prm, points
 		self._normals = None
+		self._known_normals, self._known = normals, known
 
 	def get_normals(self):
 		if self._normals is None:
-			self._normals = batch_normals(self._geoms, self._counts, self._v, self._d, self._prm)
+			if self._known is None:
+				self._normals = batch_normals(self._geoms, self._counts, self._v, self._d, self._prm)
+			else:
+				self._normals = self._known_normals
+				missing = [k for k, ok in enumerate(self._known) if not ok and self._counts[k]]
+				if missing:
+					starts = N.concatenate(([0], N.cumsum(self._counts)))
+					rays = N.concatenate([N.arange(starts[k], starts[k+1]) for k in missing])
+					self._normals[:,rays] = batch_normals([self._geoms[k] for k in missing],
+						[self._counts[k] for k in missing], self._v[:,rays], self._d[:,rays], self._prm[rays])
 		return self._normals
 
 	def get_intersection_points_global(self):
@@ -124,7 +138,10 @@ class TracerEngine():
 		the whole bundle), rays_mins, as _intersect_ray(); and any_inter, False if no ray
 		can hit anything (nothing was registered then).
 		"""
-		earliest_surf, rays_mins, any_inter = closest.closest_hit(bundle)
+		if self._want_normals:
+			earliest_surf, rays_mins, any_inter, self._kernel_normals = closest.closest_hit(bundle, normals=True)
+		else:
+			earliest_surf, rays_mins, any_inter = closest.closest_hit(bundle)
 		nsurfs = len(surfaces)
 		relevancy = [None]*nsurfs
 		if not any_inter:
@@ -170,18 +187,32 @@ class TracerEngine():
 				surf._selected = gm._idxs = g['hits'][k]
 				gm._prm, gm._global = prm[sl], points[:,sl]
 				geoms.append(gm)
-			hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points)
+			if self._want_normals:
+				hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points, self._kernel_normals[:,rays],
+					[self._kernel_supported[s] for s in members])
+			else:
+				hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points)
 			if self._optics_xp is not None:
 				hits_geom.xp = self._optics_xp # optics parts evaluated on the GPU (see Reflector)
 				with self._optics_gpu:
 					outg = g['model'](hits_geom, bundle, rays)
 			else:
 				outg = g['model'](hits_geom, bundle, rays) # parents: indices in bundle
-			for k, s in enumerate(members):
-				opt = surfaces[s].get_optics_manager()
-				if isinstance(opt, AccountedOptics) and len(opt.accountants):
-					part = RayBundleView(outg, N.arange(starts[k], starts[k+1]))
-					opt.count(geoms[k], surfaces[s]._current_bundle, surfaces[s]._selected, part)
+			opts = [surfaces[s].get_optics_manager() for s in members]
+			kinds = [tuple(type(a) for a in o.accountants) if isinstance(o, AccountedOptics) else () for o in opts]
+			if len(set(kinds)) == 1 and all(a.splittable for a in kinds[0]):
+				# The same accountants everywhere, recording per-ray arrays: counted once for the
+				# group, and each surface's part appended to its own accountants.
+				for j, cls in enumerate(kinds[0]):
+					acc = cls()
+					acc.count(geometry=hits_geom, rays=bundle, selector=rays, new_bundle=outg)
+					acc.split([o.accountants[j] for o in opts], starts)
+			else:
+				for k, s in enumerate(members):
+					if kinds[k]:
+						part = RayBundleView(outg, N.arange(starts[k], starts[k+1]))
+						opts[k].count(geoms[k], surfaces[s]._current_bundle, surfaces[s]._selected, part)
+			for s in members:
 				surfaces[s].done()
 			g['record'] = len(record)
 			record.append(outg)
@@ -321,6 +352,7 @@ class TracerEngine():
 				raise ValueError(f"optics_device must be None, 'cuda' or 'cuda:<n>', got {optics_device!r}")
 			self._optics_xp = cupy
 			self._optics_gpu = cupy.cuda.Device(int(optics_device.split(':')[1]) if ':' in optics_device else 0)
+		self._want_normals = False
 		if accel and group_optics:
 			# Optical functions shared by several surfaces: their hits are processed in one call.
 			models = [shared_optics(s.get_optics_manager()) for s in surfaces]
@@ -329,6 +361,10 @@ class TracerEngine():
 				if m is not None:
 					users[id(m)] = users.get(id(m), 0) + 1
 			group_of = [m if m is not None and users[id(m)] > 1 else None for m in models]
+			if compiled is not None and any(m is not None for m in group_of):
+				# The compiled search also gives the normals at the hits of the surfaces it supports.
+				self._want_normals = True
+				self._kernel_supported = compiled.kinds >= 0 # not UNSUPPORTED
 		last_full = concatenate_rays([])
 		for i in range(reps):
 			t0 = time.time()

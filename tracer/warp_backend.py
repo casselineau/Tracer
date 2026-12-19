@@ -54,10 +54,10 @@ class Surfaces:
 	excl_kind: wp.array(dtype=wp.int32)
 	excl: wp.array(dtype=wp.vec4d) # circle: cx, cy, r**2; rectangle: cx, cy, half width, half height
 	# Quadrics: candidates kept within clip (x min, x max, y min, ..., z max; infinite: no test)
-	# if has_clip; tol: QuadricGM._prm_tol, _root_rtol**2
+	# if has_clip; tol: QuadricGM._prm_tol, _root_rtol**2, _normal_flip_tol
 	clip: wp.array(dtype=prm8)
 	has_clip: wp.array(dtype=wp.int32)
-	tol: wp.array(dtype=wp.vec2d)
+	tol: wp.array(dtype=wp.vec3d)
 
 @wp.struct
 class KdArrays:
@@ -295,9 +295,34 @@ def surface_hit(sc: Surfaces, s: int, o: wp.vec3d, d: wp.vec3d) -> wp.float64:
 		return quadric_hit(sc, s, kind, vl, dl)
 	return flat_hit(sc, s, vl, dl)
 
+@wp.func
+def hit_normal(sc: Surfaces, s: int, o: wp.vec3d, d: wp.vec3d, t: wp.float64) -> wp.vec3d:
+	# Unit normal at the hit, facing the incoming ray, in global coordinates, with the operations of
+	# FlatGeometryManager.get_normals or GeometryManager.get_normals (sums in their fixed order).
+	R = sc.rot[s]
+	if sc.kind[s] < SPHERE:
+		z = wp.vec3d(R[0, 2], R[1, 2], R[2, 2])
+		if z[0]*d[0] + z[1]*d[1] + z[2]*d[2] > wp.float64(0.):
+			return -z
+		return z
+	q = o - sc.pos[s]
+	vl = wp.vec3d(R[0, 0]*q[0] + R[1, 0]*q[1] + R[2, 0]*q[2], R[0, 1]*q[0] + R[1, 1]*q[1] + R[2, 1]*q[2],
+		R[0, 2]*q[0] + R[1, 2]*q[1] + R[2, 2]*q[2])
+	dl = wp.vec3d(R[0, 0]*d[0] + R[1, 0]*d[1] + R[2, 0]*d[2], R[0, 1]*d[0] + R[1, 1]*d[1] + R[2, 1]*d[2],
+		R[0, 2]*d[0] + R[1, 2]*d[1] + R[2, 2]*d[2])
+	x = wp.vec3d(vl[0] + t*dl[0], vl[1] + t*dl[1], vl[2] + t*dl[2])
+	n = quadric_normal(sc.kind[s], sc.prm[s], x)
+	l = wp.sqrt(n[0]*n[0] + n[1]*n[1] + n[2]*n[2])
+	n = wp.vec3d(n[0]/l, n[1]/l, n[2]/l)
+	if n[0]*dl[0] + n[1]*dl[1] + n[2]*dl[2] > sc.tol[s][2]:
+		n = -n
+	return wp.vec3d(R[0, 0]*n[0] + R[0, 1]*n[1] + R[0, 2]*n[2], R[1, 0]*n[0] + R[1, 1]*n[1] + R[1, 2]*n[2],
+		R[2, 0]*n[0] + R[2, 1]*n[1] + R[2, 2]*n[2])
+
 @wp.kernel
 def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), sc: Surfaces, kd: KdArrays,
-		out_surf: wp.array(dtype=wp.int32), out_t: wp.array(dtype=wp.float64), any_box: wp.array(dtype=wp.int32)):
+		want_normals: int, out_surf: wp.array(dtype=wp.int32), out_t: wp.array(dtype=wp.float64),
+		out_n: wp.array(dtype=wp.vec3d), any_box: wp.array(dtype=wp.int32)):
 	r = wp.tid()
 	o = orig[r]
 	d = dirs[r]
@@ -375,6 +400,11 @@ def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), 
 				t_max = st_max[sp]
 	out_surf[r] = best_s
 	out_t[r] = best_t
+	if want_normals != 0:
+		if best_s >= 0:
+			out_n[r] = hit_normal(sc, best_s, o, d, best_t)
+		else:
+			out_n[r] = wp.vec3d(wp.float64(0.), wp.float64(0.), wp.float64(0.))
 
 def _encode(gm):
 	"""
@@ -501,7 +531,7 @@ def _encode_quadric(gm):
 		return None
 	clip = N.zeros(8)
 	clip[:6] = box
-	return kind, prm, clip, int(has_clip), (gm._prm_tol, gm._root_rtol**2)
+	return kind, prm, clip, int(has_clip), (gm._prm_tol, gm._root_rtol**2, gm._normal_flip_tol)
 
 def default_device():
 	return 'cuda:0' if wp.is_cuda_available() else 'cpu'
@@ -524,7 +554,7 @@ class WarpClosestHit:
 		prms = N.zeros((n, 8))
 		poly_ptr, excl_ptr = N.zeros(n+1, dtype=N.int32), N.zeros(n+1, dtype=N.int32)
 		edges, excl, excl_kind = [], [], []
-		clips, has_clip, tols = N.zeros((n, 8)), N.zeros(n, dtype=N.int32), N.zeros((n, 2))
+		clips, has_clip, tols = N.zeros((n, 8)), N.zeros(n, dtype=N.int32), N.zeros((n, 3))
 		for s, surf in enumerate(surfaces):
 			gm = surf.get_geometry_manager()
 			kinds[s], prms[s], e, h = _encode(gm)
@@ -554,7 +584,7 @@ class WarpClosestHit:
 		sc.excl = A(N.array(excl, dtype=float), wp.vec4d, (-1, 4))
 		sc.clip = A(clips, prm8)
 		sc.has_clip = A(has_clip, wp.int32)
-		sc.tol = A(tols, wp.vec2d)
+		sc.tol = A(tols, wp.vec3d)
 		kd = KdArrays()
 		kd.always = A(kd_tree.always_relevant.astype(N.int32), wp.int32)
 		kd.flag = A(kd_tree.node_flag.astype(N.int32), wp.int32)
@@ -567,7 +597,7 @@ class WarpClosestHit:
 		self._sc, self._kd = sc, kd
 		self._has_always = kd_tree.always_relevant.size > 0
 
-	def closest_hit(self, bundle):
+	def closest_hit(self, bundle, normals=False):
 		"""
 		Nearest hit of each ray among the supported surfaces.
 
@@ -576,15 +606,21 @@ class WarpClosestHit:
 		t - float array (nrays): parametric distance to it (inf if none).
 		any_inter - False if no ray enters the Kd tree and no surface is always tested
 			(KdTree.traversal()'s first output).
+		and if normals: a 3 by nrays array of the unit normals at the hits, facing the incoming rays,
+			as the surfaces' get_normals() return them (zero for rays that hit nothing).
 		"""
 		n = bundle.get_num_rays()
 		if n == 0:
-			return N.full(0, -1, dtype=int), N.zeros(0), self._has_always
+			res = N.full(0, -1, dtype=int), N.zeros(0), self._has_always
+			return res + (N.zeros((3, 0)),) if normals else res
 		dev = self.device
 		o = wp.array(N.ascontiguousarray(bundle.get_vertices().T), dtype=wp.vec3d, device=dev)
 		d = wp.array(N.ascontiguousarray(bundle.get_directions().T), dtype=wp.vec3d, device=dev)
 		out_s = wp.empty(n, dtype=wp.int32, device=dev)
 		out_t = wp.empty(n, dtype=wp.float64, device=dev)
+		out_n = wp.empty(n if normals else 1, dtype=wp.vec3d, device=dev)
 		any_box = wp.zeros(1, dtype=wp.int32, device=dev)
-		wp.launch(closest_hit, dim=n, inputs=[o, d, self._sc, self._kd], outputs=[out_s, out_t, any_box], device=dev)
-		return out_s.numpy().astype(int), out_t.numpy(), bool(any_box.numpy()[0]) or self._has_always
+		wp.launch(closest_hit, dim=n, inputs=[o, d, self._sc, self._kd, int(normals)],
+			outputs=[out_s, out_t, out_n, any_box], device=dev)
+		res = out_s.numpy().astype(int), out_t.numpy(), bool(any_box.numpy()[0]) or self._has_always
+		return res + (out_n.numpy().T,) if normals else res

@@ -1335,6 +1335,21 @@ class Accountant(ABC):
 	# Names of the optics attributes passed to count() as keywords, in addition to geometry, rays,
 	# selector and new_bundle (e.g. 'attenuations' of the optics with volume attenuation).
 	extra = ()
+	# True if count() appends one array per call, its last axis the hits (in selector order), to
+	# list attributes: the engine may then count the hits of several surfaces sharing an optical
+	# function at once and split the record between their accountants (see split()).
+	splittable = False
+
+	def split(self, others, starts):
+		"""
+		Append to the accountants others (of this class) the parts starts[k]:starts[k+1] of the
+		record this accountant made in its last count() (splittable accountants).
+		"""
+		for attr, val in vars(self).items():
+			if isinstance(val, list) and len(val):
+				last = val[-1]
+				for k, other in enumerate(others):
+					getattr(other, attr).append(last[..., starts[k]:starts[k+1]])
 
 	def __init__(self):
 		# Initialise counter
@@ -1360,6 +1375,8 @@ class LocationAccountant(Accountant):
 	This optics manager remembers all of the locations where rays hit it
 	in all iterations.
 	"""
+	splittable = True
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Location'
@@ -1395,6 +1412,8 @@ class AbsorptionAccountant(Accountant):
 	per hit (see _blocked_accountant_classes).
 	"""
 	extra = ('attenuations',)
+
+	splittable = True
 
 	def __init__(self):
 		super().__init__()
@@ -1463,6 +1482,8 @@ class ReceptionAccountant(Accountant):
 	This optics manager remembers all of the incident energies if ray hits in
 	in all iterations.
 	"""
+	splittable = True
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Receptor'
@@ -1491,6 +1512,8 @@ class ScatteringAccountant(Accountant):
 	'''
 	In all iterations, stores the energy that was scattered (here understood as not absorbed) for each ray.
 	'''
+	splittable = True
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Scatterer'
@@ -1520,6 +1543,8 @@ class DirectionAccountant(Accountant):
 	This optics manager remembers all of the incident directions where rays hit
 	in all iterations.
 	"""
+	splittable = True
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Directional'
@@ -1551,6 +1576,8 @@ class NormalAccountant(Accountant):
 	in all iterations.
 	"""
 
+	splittable = True
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Normal'
@@ -1574,6 +1601,8 @@ class NormalAccountant(Accountant):
 		return N.hstack([d for d in self._normals if d.shape[1]])
 
 class SpectralAccountant(Accountant):
+	splittable = True
+
 	def __init__(self):
 		super().__init__()
 		self.shorthand = 'Spectral'

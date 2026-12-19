@@ -19,6 +19,7 @@ from tracer.flat_surface import RectPlateGM, RoundPlateGM, FlatGeometryManager
 from tracer.sphere_surface import SphericalGM
 from tracer.cone import FiniteCone
 from tracer.paraboloid import ParabolicDishGM
+from tracer.cylinder import FiniteCylinder
 import tracer.optics_callables as oc
 
 try:
@@ -33,24 +34,33 @@ except Exception:
 
 def scene(stochastic=False):
 	"""
-	One specular receiver (each surface with its own record) shared by plates, discs and by
-	spheres, cones and dishes of different sizes (their normals evaluated together), plates
-	sharing a one-sided mirror, unshared spheres, under a specular ceiling; or the same with
-	Lambertian receivers.
+	One specular receiver (each surface with its own record of locations, absorbed energy,
+	directions and normals) shared by plates, discs and by spheres, cones and dishes of different
+	sizes (their normals evaluated together), and by half cylinders (not supported by the Warp
+	kernel: normals evaluated apart); plates sharing a one-sided mirror; plates sharing a mirror
+	with different accountants (counted surface by surface); unshared spheres; under a specular
+	ceiling. Or the same with Lambertian receivers.
 	"""
 	rng = N.random.default_rng(3)
-	shared = oc.Receiver(oc.Lambertian(.3) if stochastic else oc.Reflective(.3))
+	shared = oc.accounted(oc.Lambertian(.3) if stochastic else oc.Reflective(.3), 'Location', 'Absorber',
+		'Directional', 'Normal')
+	mirror = oc.Reflective(.2)
 	one_sided = oc.OneSidedReflective(.1)
 	objs = []
 	ceiling = AssembledObject(Surface(FlatGeometryManager(), oc.Reflective(.5)),
 		transform=generate_transform(N.r_[1., 0., 0.], N.pi, N.c_[[0., 0., 6.]]))
 	objs.append(ceiling)
-	for k in range(70):
+	for k in range(80):
 		axis = rng.normal(size=3)
 		frame = generate_transform(axis/N.linalg.norm(axis), rng.uniform(0., N.pi), rng.uniform(-3., 3., (3, 1)))
 		size = rng.uniform(.2, .5)
 		kind = k % 7
-		if kind == 0:
+		if k >= 70:
+			if k % 2:
+				surf = Surface(RectPlateGM(.8, .8), oc.accounted(mirror, *(('Absorber',) if k % 4 == 1 else ('Receiver',))))
+			else:
+				surf = Surface(FiniteCylinder(2.*size, .8, ang_range=[0., N.pi]), oc.copy_optical_manager(shared))
+		elif kind == 0:
 			surf = Surface(RectPlateGM(1., .8), one_sided)
 		elif kind == 1:
 			surf = Surface(SphericalGM(.3), oc.LambertianReceiver(.4) if stochastic else oc.ReflectiveReceiver(.4))
@@ -127,9 +137,11 @@ class TestGroupedTrace(unittest.TestCase):
 
 	@unittest.skipIf(warp is None, 'warp-lang not installed')
 	def test_warp_grouped_same_as_numpy(self):
+		"""Also the normals given by the Warp kernel, on the CPU and the GPU."""
 		asm = scene()
 		ref = trace(asm, group_optics=False)
-		assert_same(self, ref, trace(asm, group_optics=True, backend='warp', device='cpu'))
+		for device in ['cpu'] + (['cuda:0'] if warp.is_cuda_available() else []):
+			assert_same(self, ref, trace(asm, group_optics=True, backend='warp', device=device))
 
 	def test_stochastic_same_totals(self):
 		"""Lambertian receivers: other random draws, the same absorbed energy within its noise."""
