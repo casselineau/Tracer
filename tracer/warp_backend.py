@@ -9,36 +9,42 @@ in float64 and without fused multiply-adds, so the hits are bitwise those of the
 Only the closest-hit search moves to the kernel: optics, sources and the ray tree are
 unchanged, and get the same rays in the same order.
 
-Surfaces of other types (subclasses that redefine their geometry, quadrics clipped other than
-by an axis-aligned box: angular ranges, hexagons, bounding volumes) are intersected by their
-NumPy geometry managers, against every ray, and merged with the
-kernel's result in surface order.
+The kernel reproduces the base surfaces (the plane, and the quadrics of tracer.quadric with
+the get_ABC() formulas of the library) and the clips of tracer.clipping. A geometry manager is
+compiled if it uses these as they are: a class that redefines how it is intersected (other than
+by its clips), or a clip of another type, is intersected by its NumPy geometry manager, against
+every ray, and merged with the kernel's result in surface order.
 """
 import numpy as N
 import warp as wp
 
-from tracer.flat_surface import FlatGeometryManager, FiniteFlatGM, RectPlateGM, RoundPlateGM, \
-	StraightCutRoundPlateGM, PerforatedRectPlateGM, ExtrudedRectPlateGM
-from tracer.triangular_face import TriangularFace
-from tracer.polygon import FlatSimplePolygonGM, PerforatedPolygonGM
-from tracer.sphere_surface import SphericalGM, HemisphereGM, SphericalRectFacet
-from tracer.cylinder import InfiniteCylinder, FiniteCylinder, RectCutCylinder
-from tracer.cone import InfiniteCone, FiniteCone, RectCutCone, ConicalFrustum, RectCutConicalFrustum
-from tracer.paraboloid import Paraboloid, ParabolicDishGM, RectangularParabolicDishGM, ParabolicCylinder, \
-	ParabolicTroughGM
-from tracer.ellipsoid import Ellipsoid, EllipsoidGM
+from tracer.geometry_manager import GeometryManager
+from tracer.flat_surface import FlatGeometryManager
+from tracer.quadric import QuadricGM
+from tracer.sphere_surface import SphericalGM
+from tracer.cylinder import InfiniteCylinder
+from tracer.cone import InfiniteCone
+from tracer.paraboloid import Paraboloid, ParabolicCylinder
+from tracer.ellipsoid import Ellipsoid
+from tracer.quadratic_surface import FlatQuadricSurfaceGM
+from tracer import clipping as CL
+from tracer.boundary_shape import BoundaryBox, BoundarySphere, BoundaryCylinder, BoundaryPlane
 
 wp.config.quiet = True
 # Without contraction, a*b + c rounds a*b first, as NumPy does (CUDA fuses by default).
 wp.set_module_options({'fuse_fp': False})
 
-UNSUPPORTED, PLANE, RECT, ROUND, TRIANGLE, POLYGON = -1, 0, 1, 2, 3, 4
+UNSUPPORTED, PLANE = -1, 0
 # Quadrics: kind >= SPHERE, one per get_ABC() formula
-SPHERE, CYLINDER, CONE, PARABOLOID, PARABOLIC_CYLINDER, ELLIPSOID = 10, 11, 12, 13, 14, 15
+SPHERE, CYLINDER, CONE, PARABOLOID, PARABOLIC_CYLINDER, ELLIPSOID, FLAT_QUADRIC = 10, 11, 12, 13, 14, 15, 16
 EPS = float(N.finfo(float).eps)
-EXCL_CIRCLE, EXCL_RECT = 0, 1
+# Clips (tracer.clipping); the B_ kinds are Bounds, by bounding shape
+C_RECT, C_DISC, C_SLAB, C_POLYGON, C_TRIANGLE, C_HEXAGON, C_SECTOR, B_BOX, B_SPHERE, B_CYLINDER, B_PLANE = range(11)
+# Clip flags: Hole (inverted), strict boundary, Slab low and high limits, Sector wider than pi
+F_HOLE, F_STRICT, F_LOW, F_HIGH, F_WIDE = 1, 2, 4, 8, 16
 STACK = 64 # Kd traversal stack; KdTree depths are far below this
 prm8 = wp.types.vector(length=8, dtype=wp.float64)
+vec5i = wp.types.vector(length=5, dtype=wp.int32)
 stack_i = wp.types.vector(length=STACK, dtype=wp.int32)
 stack_f = wp.types.vector(length=STACK, dtype=wp.float64)
 
@@ -46,18 +52,15 @@ stack_f = wp.types.vector(length=STACK, dtype=wp.float64)
 class Surfaces:
 	rot: wp.array(dtype=wp.mat33d) # surface frame rotation (columns: local axes)
 	pos: wp.array(dtype=wp.vec3d) # surface frame origin
-	kind: wp.array(dtype=wp.int32) # aperture kind, UNSUPPORTED: not tested here
-	prm: wp.array(dtype=prm8) # aperture parameters (see _encode)
-	poly_ptr: wp.array(dtype=wp.int32) # polygon edges of surface s: edges[poly_ptr[s]:poly_ptr[s+1]]
-	edges: wp.array(dtype=wp.vec4d) # x0, y0, x1, y1, ordered as in polygon.in_polygon()
-	excl_ptr: wp.array(dtype=wp.int32) # holes of surface s: excl[excl_ptr[s]:excl_ptr[s+1]]
-	excl_kind: wp.array(dtype=wp.int32)
-	excl: wp.array(dtype=wp.vec4d) # circle: cx, cy, r**2; rectangle: cx, cy, half width, half height
-	# Quadrics: candidates kept within clip (x min, x max, y min, ..., z max; infinite: no test)
-	# if has_clip; tol: QuadricGM._prm_tol, _root_rtol**2, _normal_flip_tol
-	clip: wp.array(dtype=prm8)
-	has_clip: wp.array(dtype=wp.int32)
-	tol: wp.array(dtype=wp.vec3d)
+	kind: wp.array(dtype=wp.int32) # base surface: PLANE, a quadric kind, UNSUPPORTED: not tested here
+	prm: wp.array(dtype=prm8) # base surface parameters (see _encode_base)
+	tol: wp.array(dtype=wp.vec3d) # QuadricGM._prm_tol, _root_rtol**2; _normal_flip_tol
+	clip_ptr: wp.array(dtype=wp.int32) # clips of surface s: clip_*[clip_ptr[s]:clip_ptr[s+1]]
+	clip_info: wp.array(dtype=vec5i) # kind, flags, frame (Transformed, -1: none), i0, i1 (see _encode_clip)
+	clip_prm: wp.array(dtype=prm8)
+	frame_rot: wp.array(dtype=wp.mat33d) # Transformed rotations; Bounds: inverse of the shape frame
+	frame_off: wp.array(dtype=wp.vec3d)
+	edges: wp.array(dtype=wp.vec4d) # polygon edges x0, y0, x1, y1, ordered as in clipping.in_polygon()
 
 @wp.struct
 class KdArrays:
@@ -88,11 +91,11 @@ def nan_min(a: wp.float64, b: wp.float64) -> wp.float64:
 	return b
 
 @wp.func
-def in_polygon(sc: Surfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
-	# polygon.in_polygon(), edge by edge
+def in_polygon(sc: Surfaces, e0: int, e1: int, x: wp.float64, y: wp.float64) -> bool:
+	# clipping.in_polygon(), edge by edge
 	inside = bool(False)
 	on_edge = bool(False)
-	for k in range(sc.poly_ptr[s], sc.poly_ptr[s + 1]):
+	for k in range(e0, e1):
 		e = sc.edges[k]
 		x0 = e[0]
 		y0 = e[1]
@@ -109,39 +112,99 @@ def in_polygon(sc: Surfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
 	return inside or on_edge
 
 @wp.func
-def in_aperture(sc: Surfaces, s: int, x: wp.float64, y: wp.float64) -> bool:
-	kind = sc.kind[s]
-	p = sc.prm[s]
+def le(a: wp.float64, b: wp.float64, strict: bool) -> bool:
+	if strict:
+		return a < b
+	return a <= b
+
+@wp.func
+def in_clip(sc: Surfaces, s: int, c: int, x0: wp.float64, y0: wp.float64, z0: wp.float64) -> bool:
+	# Clip.inside() of clip c of surface s at the local point (x0, y0, z0), same operations
+	info = sc.clip_info[c]
+	kind = info[0]
+	flags = info[1]
+	p = sc.clip_prm[c]
+	strict = (flags & F_STRICT) != 0
+	x = x0
+	y = y0
+	z = z0
+	if info[2] >= 0: # Transformed: rotation (p + offset)
+		Rf = sc.frame_rot[info[2]]
+		of = sc.frame_off[info[2]]
+		px = x0 + of[0]
+		py = y0 + of[1]
+		pz = z0 + of[2]
+		x = Rf[0, 0]*px + Rf[0, 1]*py + Rf[0, 2]*pz
+		y = Rf[1, 0]*px + Rf[1, 1]*py + Rf[1, 2]*pz
+		z = Rf[2, 0]*px + Rf[2, 1]*py + Rf[2, 2]*pz
 	inside = bool(True)
-	if kind == RECT: # RectPlateGM
-		inside = wp.abs(x) <= p[0] and wp.abs(y) <= p[1]
-	elif kind == ROUND: # RoundPlateGM, StraightCutRoundPlateGM
-		r2 = x*x + y*y
-		inside = r2 <= p[0]
-		if p[2] != wp.float64(0.):
-			inside = inside and r2 >= p[1]
-		if p[3] != wp.float64(0.):
-			inside = inside and x <= p[4]
-	elif kind == TRIANGLE: # TriangularFace
+	if kind == C_RECT: # half width, half height, cx, cy
+		inside = le(wp.abs(x - p[2]), p[0], strict) and le(wp.abs(y - p[3]), p[1], strict)
+	elif kind == C_DISC: # radius**2, cx, cy
+		dx = x - p[1]
+		dy = y - p[2]
+		inside = le(dx*dx + dy*dy, p[0], strict)
+	elif kind == C_SLAB: # axis (i0), low, high
+		v = x
+		if info[3] == 1:
+			v = y
+		elif info[3] == 2:
+			v = z
+		if (flags & F_LOW) != 0:
+			inside = le(p[0], v, strict)
+		if inside and (flags & F_HIGH) != 0:
+			inside = le(v, p[1], strict)
+	elif kind == C_POLYGON: # edges[i0:i1]
+		inside = in_polygon(sc, info[3], info[4], x, y)
+	elif kind == C_TRIANGLE: # u, w, u.w, u.u, w.w, denominator
 		pu = x*p[0] + y*p[1]
 		pw = x*p[2] + y*p[3]
 		b0 = (p[4]*pw - p[6]*pu)/p[7]
 		b1 = (p[4]*pu - p[5]*pw)/p[7]
 		inside = b0 >= wp.float64(0.) and b1 >= wp.float64(0.) and b0 + b1 <= wp.float64(1.)
-	elif kind == POLYGON: # FlatSimplePolygonGM
-		inside = in_polygon(sc, s, x, y)
-	if inside:
-		for k in range(sc.excl_ptr[s], sc.excl_ptr[s + 1]):
-			e = sc.excl[k]
-			if sc.excl_kind[k] == EXCL_CIRCLE: # perforations
-				dx = x - e[0]
-				dy = y - e[1]
-				if not (dx*dx + dy*dy >= e[2]):
-					inside = False
-			else: # ExtrudedRectPlateGM
-				if wp.abs(x - e[0]) < e[2] and wp.abs(y - e[1]) < e[3]:
-					inside = False
+	elif kind == C_HEXAGON: # apothem, radius, tan(pi/6)
+		ax = wp.abs(x)
+		inside = ax <= p[0] and wp.abs(y) <= p[1] - p[2]*ax
+	elif kind == C_SECTOR: # cos, sin of phi_min, cos, sin of phi_max
+		from_min = p[0]*y - p[1]*x
+		to_max = x*p[3] - y*p[2]
+		if (flags & F_WIDE) != 0:
+			inside = not (from_min < wp.float64(0.) and to_max < wp.float64(0.))
+		else:
+			inside = from_min >= wp.float64(0.) and to_max >= wp.float64(0.)
+	else: # Bounds: global coordinates, as GeometryManager.to_global()
+		R = sc.rot[s]
+		o = sc.pos[s]
+		gx = R[0, 0]*x + R[0, 1]*y + R[0, 2]*z + o[0]
+		gy = R[1, 0]*x + R[1, 1]*y + R[1, 2]*z + o[1]
+		gz = R[2, 0]*x + R[2, 1]*y + R[2, 2]*z + o[2]
+		if kind == B_BOX: # min point, max point
+			inside = gx >= p[0] and gx <= p[3] and gy >= p[1] and gy <= p[4] and gz >= p[2] and gz <= p[5]
+		elif kind == B_SPHERE: # centre, radius**2
+			dx = gx - p[0]
+			dy = gy - p[1]
+			dz = gz - p[2]
+			inside = p[3] >= dx*dx + dy*dy + dz*dz
+		else: # cylinder (radius**2) or plane: shape frame inverse M (i0) in frame_rot, frame_off
+			M = sc.frame_rot[info[3]]
+			m = sc.frame_off[info[3]]
+			if kind == B_CYLINDER:
+				lx = M[0, 0]*gx + M[0, 1]*gy + M[0, 2]*gz + m[0]
+				ly = M[1, 0]*gx + M[1, 1]*gy + M[1, 2]*gz + m[1]
+				inside = lx*lx + ly*ly <= p[0]
+			else:
+				inside = M[2, 0]*gx + M[2, 1]*gy + M[2, 2]*gz + m[2] >= wp.float64(0.)
+	if (flags & F_HOLE) != 0:
+		inside = not inside
 	return inside
+
+@wp.func
+def in_clips(sc: Surfaces, s: int, x: wp.float64, y: wp.float64, z: wp.float64) -> bool:
+	# clipping.inside_all()
+	for c in range(sc.clip_ptr[s], sc.clip_ptr[s + 1]):
+		if not in_clip(sc, s, c, x, y, z):
+			return False
+	return True
 
 @wp.func
 def flat_hit(sc: Surfaces, s: int, v: wp.vec3d, d: wp.vec3d) -> wp.float64:
@@ -152,7 +215,7 @@ def flat_hit(sc: Surfaces, s: int, v: wp.vec3d, d: wp.vec3d) -> wp.float64:
 	t = -v[2]/d[2]
 	if t < wp.float64(1e-7) or t != t:
 		return inf
-	if in_aperture(sc, s, v[0] + t*d[0], v[1] + t*d[1]):
+	if in_clips(sc, s, v[0] + t*d[0], v[1] + t*d[1], wp.float64(0.)):
 		return t
 	return inf
 
@@ -188,6 +251,10 @@ def quadric_abc(kind: int, p: prm8, v: wp.vec3d, d: wp.vec3d) -> wp.vec3d:
 		A = p[0]*(d[0]*d[0]) + p[1]*(d[1]*d[1]) + p[2]*(d[2]*d[2])
 		B = p[3]*d[0]*v[0] + p[4]*d[1]*v[1] + p[5]*d[2]*v[2]
 		C = p[0]*(v[0]*v[0]) + p[1]*(v[1]*v[1]) + p[2]*(v[2]*v[2]) - wp.float64(1.)
+	elif kind == FLAT_QUADRIC: # p: a, b, c, d, e, f, 2a, 2b
+		A = p[0]*(d[0]*d[0]) + p[1]*(d[1]*d[1]) + p[2]*d[0]*d[1]
+		B = p[6]*d[0]*v[0] + p[7]*d[1]*v[1] + p[2]*(v[0]*d[1] + v[1]*d[0]) + p[3]*d[0] + p[4]*d[1] - d[2]
+		C = p[0]*(v[0]*v[0]) + p[1]*(v[1]*v[1]) + p[2]*v[0]*v[1] + p[3]*v[0] + p[4]*v[1] + p[5] - v[2]
 	return wp.vec3d(A, B, C)
 
 @wp.func
@@ -205,6 +272,9 @@ def quadric_normal(kind: int, p: prm8, x: wp.vec3d) -> wp.vec3d:
 		return wp.vec3d(wp.float64(2.)*x[0]*p[0], wp.float64(0.), wp.float64(-1.))
 	elif kind == ELLIPSOID:
 		return wp.vec3d(wp.float64(2.)*x[0]*p[0], wp.float64(2.)*x[1]*p[1], wp.float64(2.)*x[2]*p[2])
+	elif kind == FLAT_QUADRIC:
+		return wp.vec3d(wp.float64(2.)*x[0]*p[0] + p[2]*x[1] + p[3], wp.float64(2.)*x[1]*p[1] + p[2]*x[0] + p[4],
+			wp.float64(-1.))
 	return x # SPHERE
 
 @wp.func
@@ -213,20 +283,10 @@ def dot3(a: wp.vec3d, b: wp.vec3d) -> wp.float64:
 
 @wp.func
 def quadric_valid(sc: Surfaces, s: int, kind: int, p: prm8, v: wp.vec3d, d: wp.vec3d, t: wp.float64) -> bool:
-	# Beyond _prm_tol, inside the clip box (_inside_local)
+	# Beyond _prm_tol, kept by the clips (_inside_local)
 	if not (t > sc.tol[s][0]):
 		return False
-	if sc.has_clip[s] != 0:
-		c = sc.clip[s]
-		for i in range(3):
-			x = v[i] + d[i]*t
-			lo = c[2*i]
-			hi = c[2*i + 1]
-			if lo != -wp.float64(wp.inf) and not (x >= lo):
-				return False
-			if hi != wp.float64(wp.inf) and not (x <= hi):
-				return False
-	return True
+	return in_clips(sc, s, v[0] + d[0]*t, v[1] + d[1]*t, v[2] + d[2]*t)
 
 @wp.func
 def well_conditioned(sc: Surfaces, s: int, kind: int, p: prm8, v: wp.vec3d, d: wp.vec3d, t: wp.float64) -> bool:
@@ -291,7 +351,7 @@ def surface_hit(sc: Surfaces, s: int, o: wp.vec3d, d: wp.vec3d) -> wp.float64:
 		R[0, 2]*q[0] + R[1, 2]*q[1] + R[2, 2]*q[2])
 	dl = wp.vec3d(R[0, 0]*d[0] + R[1, 0]*d[1] + R[2, 0]*d[2], R[0, 1]*d[0] + R[1, 1]*d[1] + R[2, 1]*d[2],
 		R[0, 2]*d[0] + R[1, 2]*d[1] + R[2, 2]*d[2])
-	if kind >= SPHERE:
+	if kind != PLANE:
 		return quadric_hit(sc, s, kind, vl, dl)
 	return flat_hit(sc, s, vl, dl)
 
@@ -300,7 +360,7 @@ def hit_normal(sc: Surfaces, s: int, o: wp.vec3d, d: wp.vec3d, t: wp.float64) ->
 	# Unit normal at the hit, facing the incoming ray, in global coordinates, with the operations of
 	# FlatGeometryManager.get_normals or GeometryManager.get_normals (sums in their fixed order).
 	R = sc.rot[s]
-	if sc.kind[s] < SPHERE:
+	if sc.kind[s] == PLANE:
 		z = wp.vec3d(R[0, 2], R[1, 2], R[2, 2])
 		if z[0]*d[0] + z[1]*d[1] + z[2]*d[2] > wp.float64(0.):
 			return -z
@@ -414,132 +474,137 @@ def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), 
 		else:
 			out_n[r] = wp.vec3d(wp.float64(0.), wp.float64(0.), wp.float64(0.))
 
-def _encode(gm):
+def _encode_base(gm):
 	"""
-	Aperture of a geometry manager as (kind, prm (8), polygon edges, holes (kind, vec4) list),
-	with the same floating-point values the NumPy code compares with. Exact types only: a
-	subclass may redefine the aperture, so it is UNSUPPORTED (intersected by NumPy).
+	Base surface of a geometry manager as (kind, prm (8), tol (3)), with the values the NumPy code
+	computes, or None if it is not one the kernel reproduces: the class must be intersected by
+	FlatGeometryManager or QuadricGM as they are (its clips aside), with a get_ABC() and
+	_normals_local() of the library.
 	"""
+	t = type(gm)
 	prm = N.zeros(8)
-	edges, holes = [], []
-	cls = type(gm)
-	if cls in (FlatGeometryManager, FiniteFlatGM):
-		kind = PLANE
-	elif cls in (RectPlateGM, PerforatedRectPlateGM, ExtrudedRectPlateGM):
-		kind = RECT
-		prm[:2] = gm._half_dims[0,0], gm._half_dims[1,0]
-	elif cls in (RoundPlateGM, StraightCutRoundPlateGM):
-		kind = ROUND
-		prm[0] = gm._Re**2
-		if gm._Ri is not None:
-			prm[1:3] = gm._Ri**2, 1.
-		if cls is StraightCutRoundPlateGM and gm.x_cut is not None:
-			prm[3:5] = 1., gm.x_cut
-	elif cls is TriangularFace:
-		kind = TRIANGLE
-		u, w = gm._verts[:2,0], gm._verts[:2,1]
-		uw = N.dot(u, w)
-		uu, ww = N.dot(u, u), N.dot(w, w)
-		prm[:] = u[0], u[1], w[0], w[1], uw, uu, ww, uw**2 - uu*ww
-	elif cls in (FlatSimplePolygonGM, PerforatedPolygonGM):
-		kind = POLYGON
-		profile = N.asarray(gm.profile, dtype=float)[:2]
-		ax, ay = profile[0], profile[1]
-		bx, by = N.roll(ax, -1), N.roll(ay, -1)
-		for k in range(profile.shape[1]):
-			x0, y0, x1, y1 = ax[k], ay[k], bx[k], by[k]
-			if (y0 > y1) or (y0 == y1 and x0 > x1):
-				x0, y0, x1, y1 = x1, y1, x0, y0
-			edges.append((x0, y0, x1, y1))
-	else:
-		return UNSUPPORTED, prm, edges, holes
-	if cls in (PerforatedRectPlateGM, PerforatedPolygonGM):
-		radii = N.ravel(gm.extr_radii)
-		for (cx, cy), r2 in zip(N.asarray(gm.extr_centers)[:,:2], radii**2):
-			holes.append((EXCL_CIRCLE, (cx, cy, r2, 0.)))
-	elif cls is ExtrudedRectPlateGM:
-		cx, cy = N.ravel(gm.extr_center)[:2]
-		holes.append((EXCL_RECT, (cx, cy, gm.extr_half_dims[0,0], gm.extr_half_dims[1,0])))
-	return kind, prm, edges, holes
-
-def _encode_quadric(gm):
-	"""
-	Quadric as (kind, prm (8), clip (8), has_clip, (prm_tol, root_rtol**2)), with the values the
-	NumPy code computes (same expressions); None if not supported (exact types only).
-	"""
-	cls = type(gm)
-	prm = N.zeros(8)
-	inf = N.inf
-	box = [-inf, inf, -inf, inf, -inf, inf] # x min, x max, y min, y max, z min, z max
-	def sym(axis, half): # |coord| <= half
-		box[2*axis], box[2*axis+1] = -half, half
-	has_clip = True
-	if cls in (SphericalGM, HemisphereGM, SphericalRectFacet):
-		kind = SPHERE
-		prm[0] = gm.get_radius()**2
-		if cls is SphericalGM:
-			has_clip = False
-		else:
-			box[5] = 0 # z <= 0
-			if cls is SphericalRectFacet:
-				sym(0, gm.lx/2.)
-				sym(1, gm.ly/2.)
-	elif cls in (InfiniteCylinder, FiniteCylinder, RectCutCylinder):
-		kind = CYLINDER
-		prm[0] = gm._R**2
-		if cls is InfiniteCylinder:
-			has_clip = False
-		else:
-			if gm._ang_range[0] > 0. or gm._ang_range[1] < 2.*N.pi:
-				return None # angular range: arctan2 is not reproduced
-			sym(2, gm._half_h)
-			if cls is RectCutCylinder:
-				sym(0, gm.half_dims[0])
-				sym(1, gm.half_dims[1])
-	elif cls in (InfiniteCone, FiniteCone, RectCutCone, ConicalFrustum, RectCutConicalFrustum):
-		kind = CONE
-		prm[:3] = gm.c, gm.c**2, gm.a
-		if cls is InfiniteCone:
-			has_clip = False
-		elif cls in (FiniteCone, RectCutCone):
-			box[4], box[5] = 0, gm.h
-		else:
-			box[4], box[5] = gm.zmin, gm.zmax
-		if cls in (RectCutCone, RectCutConicalFrustum):
-			sym(0, gm.half_dims[0])
-			sym(1, gm.half_dims[1])
-	elif cls in (Paraboloid, ParabolicDishGM, RectangularParabolicDishGM):
-		kind = PARABOLOID
-		prm[:4] = gm.a, gm.b, 2*gm.a, 2*gm.b
-		if cls is Paraboloid:
-			has_clip = False
-		elif cls is ParabolicDishGM:
-			box[4], box[5] = 0, gm._h
-		else:
-			if gm._off_axis_normal is not None:
-				return None # rectangle in a rotated frame
-			sym(0, gm._w)
-			sym(1, gm._h)
-	elif cls in (ParabolicCylinder, ParabolicTroughGM):
-		kind = PARABOLIC_CYLINDER
-		prm[:2] = gm.a, 2*gm.a
-		if cls is ParabolicCylinder:
-			has_clip = False
-		else:
-			sym(1, gm._l/2.)
-			box[4], box[5] = 0., gm._h
-	elif cls in (Ellipsoid, EllipsoidGM):
-		kind = ELLIPSOID
-		prm[:6] = gm.a, gm.b, gm.c, 2*gm.a, 2*gm.b, 2*gm.c
-		has_clip = cls is EllipsoidGM and gm.truncated
-		if has_clip:
-			for axis, lim in enumerate((gm.xlim, gm.ylim, gm.zlim)):
-				box[2*axis], box[2*axis+1] = lim[0], lim[1]
-	else:
+	if t.find_intersections is not GeometryManager.find_intersections or t._to_local is not GeometryManager._to_local:
 		return None
-	clip = N.zeros(8)
-	clip[:6] = box
-	return kind, prm, clip, int(has_clip), (gm._prm_tol, gm._root_rtol**2, gm._normal_flip_tol)
+	if t._intersect_local is FlatGeometryManager._intersect_local:
+		if t._in_aperture is not FlatGeometryManager._in_aperture or t.get_normals is not FlatGeometryManager.get_normals:
+			return None
+		return PLANE, prm, (0., 0., 0.)
+	if t._intersect_local is not QuadricGM._intersect_local or t._inside_local is not QuadricGM._inside_local \
+			or t._well_conditioned is not QuadricGM._well_conditioned or t.get_normals is not GeometryManager.get_normals:
+		return None
+	for base, kind, values in QUADRICS:
+		if t.get_ABC is base.get_ABC and t._normals_local is base._normals_local:
+			v = values(gm)
+			prm[:len(v)] = v
+			return kind, prm, (gm._prm_tol, gm._root_rtol**2, gm._normal_flip_tol)
+	return None
+
+# Quadric kinds: base class (its get_ABC() and _normals_local()), kind, parameters (same expressions)
+QUADRICS = [
+	(SphericalGM, SPHERE, lambda gm: (gm.get_radius()**2,)),
+	(InfiniteCylinder, CYLINDER, lambda gm: (gm._R**2,)),
+	(InfiniteCone, CONE, lambda gm: (gm.c, gm.c**2, gm.a)),
+	(Paraboloid, PARABOLOID, lambda gm: (gm.a, gm.b, 2*gm.a, 2*gm.b)),
+	(ParabolicCylinder, PARABOLIC_CYLINDER, lambda gm: (gm.a, 2*gm.a)),
+	(Ellipsoid, ELLIPSOID, lambda gm: (gm.a, gm.b, gm.c, 2*gm.a, 2*gm.b, 2*gm.c)),
+	(FlatQuadricSurfaceGM, FLAT_QUADRIC, lambda gm: (gm.a, gm.b, gm.c, gm.d, gm.e, gm.f, 2.*gm.a, 2.*gm.b)),
+]
+
+class _Unsupported(Exception):
+	pass
+
+def _encode_clip(clip, frame, out, flags=0, transform=-1):
+	"""
+	Append the record(s) (kind, flags, transform, i0, i1, prm (8)) of a clip to out, a dict of lists:
+	records, frames (rotation, offset), edges. frame: the surface frame (for Bounds). Exact types
+	only: a Clip subclass may redefine inside(). Raises _Unsupported otherwise.
+	"""
+	t = type(clip)
+	prm = N.zeros(8)
+	i0 = i1 = 0
+	strict = F_STRICT if getattr(clip, 'strict', False) else 0
+	def frame_index(R, o):
+		out['frames'].append((N.asarray(R, dtype=float)[:3,:3], N.asarray(o, dtype=float)[:3]))
+		return len(out['frames']) - 1
+	if t is CL.Hole:
+		return _encode_clip(clip.region, frame, out, flags ^ F_HOLE, transform)
+	if t is CL.Transformed:
+		if transform >= 0:
+			raise _Unsupported('nested Transformed clips')
+		return _encode_clip(clip.region, frame, out, flags, frame_index(clip.rotation, clip.offset))
+	if t is CL.Rectangle:
+		kind = C_RECT
+		c = (0., 0.) if clip.center is None else clip.center
+		prm[:4] = clip.half_width, clip.half_height, c[0], c[1]
+	elif t is CL.Disc:
+		kind = C_DISC
+		c = (0., 0.) if clip.center is None else clip.center
+		prm[:3] = clip.radius**2, c[0], c[1]
+	elif t is CL.Slab:
+		kind = C_SLAB
+		i0 = clip.axis
+		if clip.low is not None:
+			flags |= F_LOW
+			prm[0] = clip.low
+		if clip.high is not None:
+			flags |= F_HIGH
+			prm[1] = clip.high
+	elif t is CL.Polygon:
+		kind = C_POLYGON
+		i0 = len(out['edges'])
+		out['edges'].extend(clip.edges())
+		i1 = len(out['edges'])
+	elif t is CL.Triangle:
+		kind = C_TRIANGLE
+		uw, uu, ww, denom = clip.constants()
+		prm[:] = clip.u[0], clip.u[1], clip.w[0], clip.w[1], uw, uu, ww, denom
+	elif t is CL.Hexagon:
+		kind = C_HEXAGON
+		apothem, slope = clip.constants()
+		prm[:3] = apothem, clip.radius, slope
+	elif t is CL.Sector:
+		kind = C_SECTOR
+		c0, s0, c1, s1, wide = clip.constants()
+		prm[:4] = c0, s0, c1, s1
+		if wide:
+			flags |= F_WIDE
+	elif t is CL.Bounds:
+		shape = clip.shape
+		st = type(shape)
+		if st not in (BoundaryBox, BoundarySphere, BoundaryCylinder, BoundaryPlane):
+			raise _Unsupported('bounding shape %s' % st.__name__)
+		shape.transform_frame(frame) # as Bounds.inside(), with the surface frame
+		if st is BoundaryBox:
+			kind = B_BOX
+			prm[:6] = N.r_[shape._minpoint, shape._maxpoint]
+		elif st is BoundarySphere:
+			kind = B_SPHERE
+			prm[:4] = shape._temp_loc[0], shape._temp_loc[1], shape._temp_loc[2], shape._radius**2
+		else:
+			M = N.linalg.inv(shape._temp_frame)
+			kind = B_CYLINDER if st is BoundaryCylinder else B_PLANE
+			i0 = frame_index(M[:3,:3], M[:3,3])
+			if st is BoundaryCylinder:
+				prm[0] = shape._R**2
+	else:
+		raise _Unsupported('clip %s' % t.__name__)
+	out['records'].append(((kind, flags | strict, transform, i0, i1), prm))
+
+def _encode(gm, frame):
+	"""
+	(kind, prm, tol, clip records, frames, edges) of a geometry manager placed at frame, or None if
+	the kernel does not reproduce it (see _encode_base, _encode_clip).
+	"""
+	base = _encode_base(gm)
+	if base is None:
+		return None
+	out = {'records': [], 'frames': [], 'edges': []}
+	try:
+		for clip in gm.get_clips():
+			_encode_clip(clip, frame, out)
+	except _Unsupported:
+		return None
+	return base + (out,)
 
 def default_device():
 	return 'cuda:0' if wp.is_cuda_available() else 'cpu'
@@ -559,21 +624,27 @@ class WarpClosestHit:
 		self.device = default_device() if device is None else device
 		n = len(surfaces)
 		kinds = N.full(n, UNSUPPORTED, dtype=N.int32)
-		prms = N.zeros((n, 8))
-		poly_ptr, excl_ptr = N.zeros(n+1, dtype=N.int32), N.zeros(n+1, dtype=N.int32)
-		edges, excl, excl_kind = [], [], []
-		clips, has_clip, tols = N.zeros((n, 8)), N.zeros(n, dtype=N.int32), N.zeros((n, 3))
+		prms, tols = N.zeros((n, 8)), N.zeros((n, 3))
+		clip_ptr = N.zeros(n+1, dtype=N.int32)
+		info, cprm, frot, foff, edges = [], [], [], [], []
 		for s, surf in enumerate(surfaces):
-			gm = surf.get_geometry_manager()
-			kinds[s], prms[s], e, h = _encode(gm)
-			if kinds[s] == UNSUPPORTED:
-				quadric = _encode_quadric(gm)
-				if quadric is not None:
-					kinds[s], prms[s], clips[s], has_clip[s], tols[s] = quadric
-			edges.extend(e)
-			excl.extend(v for _, v in h)
-			excl_kind.extend(k for k, _ in h)
-			poly_ptr[s+1], excl_ptr[s+1] = len(edges), len(excl)
+			enc = _encode(surf.get_geometry_manager(), surf._temp_frame)
+			if enc is not None:
+				kinds[s], prms[s], tols[s], out = enc
+				nf, ne = len(frot), len(edges)
+				for (kind, flags, tr, i0, i1), p in out['records']:
+					if tr >= 0:
+						tr += nf
+					if kind in (B_CYLINDER, B_PLANE):
+						i0 += nf
+					elif kind == C_POLYGON:
+						i0, i1 = i0 + ne, i1 + ne
+					info.append((kind, flags, tr, i0, i1))
+					cprm.append(p)
+				frot.extend(R for R, _ in out['frames'])
+				foff.extend(o for _, o in out['frames'])
+				edges.extend(out['edges'])
+			clip_ptr[s+1] = len(info)
 		self.kinds = kinds
 		self.unsupported = N.flatnonzero(kinds == UNSUPPORTED)
 
@@ -585,14 +656,13 @@ class WarpClosestHit:
 		sc.pos = A(F[:,:3,3], wp.vec3d)
 		sc.kind = A(kinds, wp.int32)
 		sc.prm = A(prms, prm8)
-		sc.poly_ptr = A(poly_ptr, wp.int32)
-		sc.edges = A(N.array(edges, dtype=float), wp.vec4d, (-1, 4))
-		sc.excl_ptr = A(excl_ptr, wp.int32)
-		sc.excl_kind = A(N.array(excl_kind, dtype=N.int32), wp.int32)
-		sc.excl = A(N.array(excl, dtype=float), wp.vec4d, (-1, 4))
-		sc.clip = A(clips, prm8)
-		sc.has_clip = A(has_clip, wp.int32)
 		sc.tol = A(tols, wp.vec3d)
+		sc.clip_ptr = A(clip_ptr, wp.int32)
+		sc.clip_info = A(N.array(info, dtype=N.int32), vec5i, (-1, 5))
+		sc.clip_prm = A(N.array(cprm, dtype=float), prm8, (-1, 8))
+		sc.frame_rot = A(N.array(frot, dtype=float), wp.mat33d, (-1, 3, 3))
+		sc.frame_off = A(N.array(foff, dtype=float), wp.vec3d, (-1, 3))
+		sc.edges = A(N.array(edges, dtype=float), wp.vec4d, (-1, 4))
 		kd = KdArrays()
 		kd.always = A(kd_tree.always_relevant.astype(N.int32), wp.int32)
 		kd.flag = A(kd_tree.node_flag.astype(N.int32), wp.int32)

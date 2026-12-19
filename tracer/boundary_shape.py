@@ -128,7 +128,8 @@ class BoundarySphere(BoundaryShape):
 		bounding sphere
 		Arguments: bund_vertices - an array of the vertices (see base class)
 		"""
-		return self._radius**2 >= ((bund_vertices - self._temp_loc[:3])**2).sum(axis=1)
+		dx, dy, dz = (bund_vertices - self._temp_loc[:3]).T # summed in a fixed order (compiled clips)
+		return self._radius**2 >= dx**2 + dy**2 + dz**2
 
 	def bounding_rect_for_plane(self, transform):
 		"""
@@ -166,9 +167,11 @@ class BoundaryCylinder(BoundaryShape):
 		Arguments: 
 		vertices - an array of the points to check for inclusion, (n,3)
 		"""
-		local_xy = N.dot(N.linalg.inv(self._temp_frame)[:2],
-			N.vstack((vertices.T, N.ones(vertices.shape[0]))))
-		return N.sum(local_xy**2, axis=0) <= self._R**2
+		M = N.linalg.inv(self._temp_frame)
+		x, y, z = vertices.T # summed in a fixed order (compiled clips), not by BLAS
+		lx = M[0,0]*x + M[0,1]*y + M[0,2]*z + M[0,3]
+		ly = M[1,0]*x + M[1,1]*y + M[1,2]*z + M[1,3]
+		return lx**2 + ly**2 <= self._R**2
 
 class BoundaryPlane(BoundaryShape):
 	def in_bounds(self, vertices):
@@ -179,9 +182,9 @@ class BoundaryPlane(BoundaryShape):
 		Arguments:
 		vertices - an array of the points to check for inclusion, (n,3)
 		"""
-		local_z = N.dot(N.linalg.inv(self._temp_frame)[2], 
-			N.vstack((vertices.T, N.ones(vertices.shape[0]))))
-		return local_z >= 0
+		M = N.linalg.inv(self._temp_frame)
+		x, y, z = vertices.T # summed in a fixed order (compiled clips), not by BLAS
+		return M[2,0]*x + M[2,1]*y + M[2,2]*z + M[2,3] >= 0
 
 
 # vim: ts=4

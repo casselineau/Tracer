@@ -254,10 +254,32 @@ class GeometryManager(object):
 	_normals_local(hits, d) -> normals
 		3 by k (not necessarily unit) normals at the local hit points. The
 		base class normalises them and orients them against the incoming ray.
+
+	Clipping (tracer.clipping): get_clips() lists the regions that keep the hits: those the class
+	builds from its parameters (_clips()) and those added by clipping.clipped() (added_clips).
 	"""
 	# A normal is flipped to face the incoming ray when its dot product with the
 	# ray direction exceeds this value.
 	_normal_flip_tol = 0.
+	added_clips = ()
+
+	def _clips(self):
+		"""The clips of this geometry, from its parameters (tracer.clipping). None by default."""
+		return ()
+
+	def get_clips(self):
+		"""Every clip of this geometry: its own (_clips()) and those added (clipping.clipped())."""
+		return tuple(self._clips()) + tuple(self.added_clips)
+
+	def _clipping_is(self, cls):
+		"""
+		True if this geometry is clipped exactly as the class cls defines it: no subclass redefines
+		its clips or clip test, and no clip was added (for the exact areas and sampling of cls).
+		"""
+		t = type(self)
+		return t._clips is cls._clips and not self.added_clips and \
+			getattr(t, '_in_aperture', None) is getattr(cls, '_in_aperture', None) and \
+			getattr(t, '_inside_local', None) is getattr(cls, '_inside_local', None)
 
 	def find_intersections(self, frame, ray_bundle):
 		"""
@@ -292,11 +314,13 @@ class GeometryManager(object):
 		R = self._working_frame[:3,:3]
 		return _mul_transposed(R, v - self._working_frame[:3,3][:,None]), _mul_transposed(R, d)
 
-	def _to_global(self, points):
+	def to_global(self, points):
 		"""
-		Transform local points (3 by n, or m by 3 by n) to global coordinates.
+		Transform local points (3 by n) to global coordinates, summed in a fixed order (see _mul).
 		"""
-		return N.matmul(self._working_frame[:3,:3], points) + self._working_frame[:3,3][:,None]
+		return _mul(self._working_frame[:3,:3], points) + self._working_frame[:3,3][:,None]
+
+	_to_global = to_global # former name
 
 	def _intersect_local(self, v, d):
 		raise NotImplementedError("Geometry managers must implement _intersect_local()")

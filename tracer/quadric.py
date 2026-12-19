@@ -6,6 +6,7 @@
 
 import numpy as N
 from tracer.geometry_manager import GeometryManager
+from tracer.clipping import inside_all
 
 class QuadricGM(GeometryManager):
     """
@@ -22,11 +23,12 @@ class QuadricGM(GeometryManager):
         (3 by k each), return the (not necessarily unit) normals to the
         surface at the hit points, see GeometryManager.
 
-    and may define, to clip the surface:
+    and may define, to clip the surface, its clips (_clips(), see tracer.clipping), or redefine
 
     _inside_local(coords) - coords is a 2 by 3 by k array with the local
         coordinates of the two candidate intersections of each ray. Returns a
-        2 by k boolean array marking the candidates that are on the surface.
+        2 by k boolean array marking the candidates that are on the surface
+        (by default: those kept by the clips).
 
     _prm_tol - candidate intersections closer than this to the ray vertex
         are discarded.
@@ -36,11 +38,17 @@ class QuadricGM(GeometryManager):
     """
     _prm_tol = 1e-6
     _root_rtol = 1e-6
-    _inside_local = None # no clipping
+
+    def _inside_local(self, coords):
+        """Candidates (2 by 3 by k local coordinates) kept by the clips (tracer.clipping)."""
+        return inside_all(self.get_clips(), coords[:,0], coords[:,1], coords[:,2], self)
+
+    def _clipped(self):
+        return type(self)._inside_local is not QuadricGM._inside_local or bool(self.get_clips())
 
     def _on_surface(self, points):
-        """Area sampling: the parent surface clipped by _inside_local, if any."""
-        if self._inside_local is None:
+        """Area sampling: the parent surface clipped by _inside_local, if clipped."""
+        if not self._clipped():
             return N.ones(points.shape[1], dtype=bool)
         return self._inside_local(points[None])[0]
 
@@ -97,7 +105,7 @@ class QuadricGM(GeometryManager):
         valid = hits > self._prm_tol
         # Local coordinates of both candidates, 2 by 3 by k
         vi, di = v[:,inters], d[:,inters]
-        if self._inside_local is not None:
+        if self._clipped():
             coords = vi + di*hits[:,None,:]
             valid &= self._inside_local(coords)
         # Only the candidate that would be used is checked: the second where valid, then

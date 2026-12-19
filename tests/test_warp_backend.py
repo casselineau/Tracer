@@ -30,9 +30,22 @@ from tracer.cylinder import InfiniteCylinder, FiniteCylinder, RectCutCylinder
 from tracer.cone import FiniteCone, RectCutCone, ConicalFrustum, RectCutConicalFrustum
 from tracer.paraboloid import ParabolicDishGM, RectangularParabolicDishGM, HexagonalParabolicDishGM, ParabolicTroughGM
 from tracer.ellipsoid import Ellipsoid, EllipsoidGM
+from tracer.sphere_surface import CutSphereGM
+from tracer.paraboloid import Paraboloid
+from tracer.quadratic_surface import RectFlatQuadricSurfaceGM
+from tracer.boundary_shape import BoundarySphere, BoundaryCylinder, BoundaryPlane
+from tracer.clipping import clipped, Clip, Hexagon, Hole, Disc, Rectangle, Sector, Slab, Polygon, Transformed
+from tracer.spatial_geometry import rotx
 
 class SubclassedRect(RectPlateGM):
-	"""A subclass may redefine its aperture: intersected by NumPy."""
+	"""A subclass that redefines its aperture test: intersected by NumPy."""
+	def _in_aperture(self, x, y):
+		return RectPlateGM._in_aperture(self, x, y) & (x + y < .5)
+
+class Diagonal(Clip):
+	"""A clip of the user's own: intersected by NumPy."""
+	def inside(self, x, y, z, gm=None):
+		return x + y < .3
 
 def star(n=5, r_out=.6, r_in=.25):
 	ang = N.linspace(0., 2.*N.pi, 2*n + 1)[:-1]
@@ -40,7 +53,7 @@ def star(n=5, r_out=.6, r_in=.25):
 	return N.vstack((rad*N.cos(ang), rad*N.sin(ang)))
 
 def geometries():
-	"""One of each supported geometry, and three unsupported ones, all within 0.8 of the origin."""
+	"""One of each supported geometry, and UNSUPPORTED unsupported ones last, all within 0.8 of the origin."""
 	sq = N.array([[-.5, -.5, .5, .5], [-.5, .5, .5, -.5]])
 	return [RectPlateGM(1., .8), RoundPlateGM(.6), RoundPlateGM(.6, .2), StraightCutRoundPlateGM(.6, .3),
 		TriangularFace(N.array([[.6, -.3], [.1, .5], [0., 0.]])), FlatSimplePolygonGM(star()),
@@ -53,9 +66,18 @@ def geometries():
 		RectCutConicalFrustum(-.3, .3, .3, .5, .6, .6),
 		ParabolicDishGM(1., .5), RectangularParabolicDishGM(.8, .6, .5), ParabolicTroughGM(.8, .4, 1.),
 		Ellipsoid(.4, .3, .2), EllipsoidGM(.5, .3, .4, zlim=[-.2, .3]),
-		FiniteCylinder(.6, .8, ang_range=[0., N.pi]), HexagonalParabolicDishGM(1., .5), SubclassedRect(.9, .9)]
+		FiniteCylinder(.6, .8, ang_range=[0., N.pi]), FiniteCylinder(.6, .8, ang_range=[.4, 5.]),
+		HexagonalParabolicDishGM(1., .5),
+		RectangularParabolicDishGM(.6, .5, .5, off_axis_normal=N.r_[.2, .1, 1.]/N.linalg.norm([.2, .1, 1.])),
+		CutSphereGM(.5, BoundarySphere(N.r_[.3, 0., 0.], .5)), CutSphereGM(.5, BoundaryBox([[-.6, -.3, -.2], [.6, .6, .6]])),
+		CutSphereGM(.5, BoundaryCylinder(.6)), CutSphereGM(.5, BoundaryPlane(N.r_[0., 0., .1], rotx(.4)[:3,:3])),
+		RectFlatQuadricSurfaceGM(.8, .6, 1., -.5, .3, .1, -.2, 0.),
+		clipped(Paraboloid(1., 1.), Hexagon(.6), Hole(Disc(.2, (.05, 0.), strict=True))),
+		clipped(SphericalGM(.5), Transformed(Rectangle(.3, .2, strict=True), rotx(.5)[:3,:3], [0., .1, -.1]), Slab(2, low=-.3)),
+		clipped(RoundPlateGM(.6), Sector(1., 4.), Hole(Polygon(star(4, .3, .1)))),
+		SubclassedRect(.9, .9), clipped(RoundPlateGM(.6), Diagonal())]
 
-UNSUPPORTED = 3 # the last three geometries
+UNSUPPORTED = 2 # the last two geometries
 CYL_FRAME = generate_transform(N.r_[1., 2., .5]/N.linalg.norm([1., 2., .5]), .7, N.c_[[.3, -.2, .5]])
 
 def scene(seed=0, n_random=150):

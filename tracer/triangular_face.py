@@ -8,6 +8,7 @@
 
 import numpy as np
 from .flat_surface import FiniteFlatGM
+from .clipping import Triangle
 
 class TriangularFace(FiniteFlatGM):
 	"""
@@ -32,21 +33,12 @@ class TriangularFace(FiniteFlatGM):
 		"""
 		self._verts = verts
 	
-	def _in_aperture(self, x, y):
+	def _clips(self):
 		"""
-		Hits inside the triangle, using barycentric coordinates [1, 2] of the
-		local hit points with respect to the two user vertices (the third
-		vertex is the origin).
+		The triangle, using barycentric coordinates [1, 2] of the local hit points with respect to
+		the two user vertices (the third vertex is the origin), see clipping.Triangle.
 		"""
-		u, w = self._verts[:2,0], self._verts[:2,1]
-		uw = np.dot(u, w)
-		uu, ww = np.dot(u, u), np.dot(w, w)
-		pu = x*u[0] + y*u[1]
-		pw = x*w[0] + y*w[1]
-		denom = uw**2 - uu*ww
-		b0 = (uw*pw - ww*pu)/denom
-		b1 = (uw*pu - uu*pw)/denom
-		return (b0 >= 0) & (b1 >= 0) & (b0 + b1 <= 1.)
+		return (Triangle(self._verts[:2,0], self._verts[:2,1]),)
 
 		
 	def mesh(self, resolution=None):

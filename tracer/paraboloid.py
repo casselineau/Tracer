@@ -5,6 +5,7 @@
 # [2] http://en.wikipedia.org/wiki/Parabola
 
 import numpy as N
+from tracer.clipping import Slab, Rectangle, Hexagon, Transformed
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 from .spatial_geometry import rotx, roty, rotz
@@ -59,9 +60,9 @@ class ParabolicDishGM(Paraboloid):
 		self._R = float(diameter/2.) # For the mesh
 		self._h = float((diameter/2./par_param)**2)
 	
-	def _inside_local(self, coords):
-		"""Only intersections below the plane cutting the circular aperture."""
-		return (coords[:,2] <= self._h) & (coords[:,2] >= 0)
+	def _clips(self):
+		"""Below the plane cutting the circular aperture."""
+		return (Slab(2, 0., self._h),)
 	
 	def mesh(self, resolution=None):
 		"""
@@ -133,11 +134,9 @@ class HexagonalParabolicDishGM(Paraboloid):
 	
 	_prm_tol = 0.
 
-	def _inside_local(self, coords):
-		"""Only intersections inside the hexagonal aperture."""
-		abs_x = N.abs(coords[:,0])
-		abs_y = N.abs(coords[:,1])
-		return (abs_x <= N.sqrt(3)*self._R/2.) & (abs_y <= self._R - N.tan(N.pi/6.)*abs_x)
+	def _clips(self):
+		"""The hexagonal aperture."""
+		return (Hexagon(self._R),)
 
 	def mesh(self, resolution=None):
 		"""
@@ -195,12 +194,15 @@ class RectangularParabolicDishGM(Paraboloid):
 		par_param = 2.*N.sqrt(focal_length)
 		Paraboloid.__init__(self, par_param, par_param)
 
-	def _inside_local(self, coords):
-		"""Only intersections inside the rectangular aperture."""
+	def _clips(self):
+		"""
+		The rectangular aperture; off axis, in the rectangle's frame (centered on the off-axis
+		section and normal to the off-axis normal).
+		"""
+		rect = Rectangle(self._w, self._h)
 		if self._off_axis_normal is not None:
-			# Rectangle frame: centered on the off-axis section and normal to the off-axis normal.
-			coords = N.matmul(self._rect_rot, coords + N.vstack(self._rect_center))
-		return (N.abs(coords[:,0]) <= self._w) & (N.abs(coords[:,1]) <= self._h)
+			rect = Transformed(rect, self._rect_rot, self._rect_center)
+		return (rect,)
 
 	def mesh(self, resolution=None):
 		"""
@@ -283,9 +285,9 @@ class ParabolicTroughGM(ParabolicCylinder):
 		self._w = float(aperture) # For the mesh
 		self._h = float((aperture/2./par_param)**2)
 	
-	def _inside_local(self, coords):
-		"""Only intersections within the trough length and below the aperture plane."""
-		return (N.abs(coords[:,1]) <= self._l/2.) & (coords[:,2] <= self._h) & (coords[:,2] >= 0.)
+	def _clips(self):
+		"""Within the trough length and below the aperture plane."""
+		return (Slab(1, -self._l/2., self._l/2.), Slab(2, 0., self._h))
 	
 	def mesh(self, resolution=None):
 		"""

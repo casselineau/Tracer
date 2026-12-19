@@ -1,6 +1,7 @@
 # Implements a circular conical surface
 
 import numpy as N
+from tracer.clipping import Slab, Rectangle
 from tracer.quadric import QuadricGM
 import logging
 
@@ -79,20 +80,20 @@ class FiniteCone(InfiniteCone):
 	
 	_prm_tol = 1e-9 # to account for floating point precision issues.
 
-	def _inside_local(self, coords):
-		"""Only intersections between the apex plane and the cone height."""
-		return (coords[:,2] >= 0) & (coords[:,2] <= self.h)
+	def _clips(self):
+		"""Between the apex plane and the cone height."""
+		return (Slab(2, 0., self.h),)
 
 	def _sample_parent(self, n):
 		return self._frustum_sample(n, 0., self.h)
 
 	def _on_surface(self, points):
-		if type(self)._inside_local is FiniteCone._inside_local:
+		if self._clipping_is(FiniteCone):
 			return N.ones(points.shape[1], dtype=bool)
 		return InfiniteCone._on_surface(self, points)
 
 	def area(self):
-		if type(self)._inside_local is FiniteCone._inside_local:
+		if self._clipping_is(FiniteCone):
 			return N.pi*self.r*N.sqrt(self.r**2 + self.h**2)
 		return InfiniteCone.area(self)
 	
@@ -137,10 +138,9 @@ class RectCutCone(FiniteCone):
 		
 	_prm_tol = 1e-8 # to account for floating point precision issues.
 
-	def _inside_local(self, coords):
-		"""Only intersections within the cone height and the wf by hf rectangle."""
-		return FiniteCone._inside_local(self, coords) & (N.abs(coords[:,0]) <= self.half_dims[0]) \
-			& (N.abs(coords[:,1]) <= self.half_dims[1])
+	def _clips(self):
+		"""Within the cone height and the wf by hf rectangle."""
+		return FiniteCone._clips(self) + (Rectangle(self.half_dims[0], self.half_dims[1]),)
 		
 	def mesh(self, resolution=40):
 		"""
@@ -239,20 +239,20 @@ class ConicalFrustum(InfiniteCone):
 		self.z2 = float(z2)
 		self.zmin, self.zmax = N.sort([z1, z2])
 	
-	def _inside_local(self, coords):
-		"""Only intersections between the two slicing planes."""
-		return (coords[:,2] >= self.zmin) & (coords[:,2] <= self.zmax)
+	def _clips(self):
+		"""Between the two slicing planes."""
+		return (Slab(2, self.zmin, self.zmax),)
 
 	def _sample_parent(self, n):
 		return self._frustum_sample(n, self.z1, self.z2)
 
 	def _on_surface(self, points):
-		if type(self)._inside_local is ConicalFrustum._inside_local:
+		if self._clipping_is(ConicalFrustum):
 			return N.ones(points.shape[1], dtype=bool)
 		return InfiniteCone._on_surface(self, points)
 
 	def area(self):
-		if type(self)._inside_local is ConicalFrustum._inside_local:
+		if self._clipping_is(ConicalFrustum):
 			return N.pi*(self.r1 + self.r2)*N.sqrt((self.r2 - self.r1)**2 + (self.z2 - self.z1)**2)
 		return InfiniteCone.area(self)
 
@@ -300,10 +300,9 @@ class RectCutConicalFrustum(ConicalFrustum):
 			logging.error('Bad rectangular cut frustum shape, width and height too small')
 			stop
 
-	def _inside_local(self, coords):
-		"""Only intersections between the slicing planes and inside the w by h rectangle."""
-		return ConicalFrustum._inside_local(self, coords) & (N.abs(coords[:,0]) <= self.half_dims[0]) \
-			& (N.abs(coords[:,1]) <= self.half_dims[1])
+	def _clips(self):
+		"""Between the slicing planes and inside the w by h rectangle."""
+		return ConicalFrustum._clips(self) + (Rectangle(self.half_dims[0], self.half_dims[1]),)
 
 	def mesh(self, resolution=40):
 		"""

@@ -1,4 +1,5 @@
 import numpy as N
+from tracer.clipping import Slab
 from .quadric import QuadricGM
 from .spatial_geometry import rotx, roty, rotz
 
@@ -47,14 +48,11 @@ class EllipsoidGM(Ellipsoid):
 
 	_prm_tol = 1e-7
 
-	def _inside_local(self, coords):
-		"""Only intersections within the truncation limits (if any)."""
-		inside = N.ones((2, coords.shape[2]), dtype=bool)
-		if self.truncated:
-			for axis, lim in enumerate((self.xlim, self.ylim, self.zlim)):
-				if lim is not None:
-					inside &= (coords[:,axis] >= lim[0]) & (coords[:,axis] <= lim[1])
-		return inside
+	def _clips(self):
+		"""Within the truncation limits (if any)."""
+		if not self.truncated:
+			return ()
+		return tuple(Slab(axis, lim[0], lim[1]) for axis, lim in enumerate((self.xlim, self.ylim, self.zlim)) if lim is not None)
 		
 	def mesh(self, resolution=None):
 		"""

@@ -1,4 +1,5 @@
 import numpy as N
+from tracer.clipping import Rectangle
 from .quadric import QuadricGM
 
 class FlatQuadricSurfaceGM(QuadricGM):
@@ -43,9 +44,9 @@ class RectFlatQuadricSurfaceGM(FlatQuadricSurfaceGM):
 		self._half_dims = N.c_[[width, height]]/2.
 		self._w, self._h = width/2., height/2.
 
-	def _inside_local(self, coords):
-		"""Only intersections inside the rectangular frame."""
-		return (N.abs(coords[:,0]) <= self._w) & (N.abs(coords[:,1]) <= self._h)
+	def _clips(self):
+		"""The rectangular frame."""
+		return (Rectangle(self._w, self._h),)
 
 	def mesh(self, resolution=None):
 		"""

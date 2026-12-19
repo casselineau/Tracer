@@ -95,8 +95,8 @@ GEOMETRIES = {
 # Infinite ones, placed once each as walls of the scene (also with angular ranges and other variants)
 INFINITE = [FlatGeometryManager, FiniteFlatGM, InfiniteCylinder, InfiniteCone, Paraboloid, ParabolicCylinder,
 	FlatQuadricSurfaceGM]
-VARIANTS = [lambda s: FiniteCylinder(.6*s, .8*s, ang_range=[0., N.pi]), # angular range: NumPy
-	lambda s: RectangularParabolicDishGM(.8*s, .6*s, .5*s, off_axis_normal=N.r_[.1, 0., 1.]) # off axis: NumPy
+VARIANTS = [lambda s: FiniteCylinder(.6*s, .8*s, ang_range=[0., N.pi]), # angular range
+	lambda s: RectangularParabolicDishGM(.8*s, .6*s, .5*s, off_axis_normal=N.r_[.1, 0., 1.]) # off axis
 	] if 'off_axis_normal' in inspect.signature(RectangularParabolicDishGM.__init__).parameters else \
 	[lambda s: FiniteCylinder(.6*s, .8*s, ang_range=[0., N.pi])]
 
@@ -354,6 +354,11 @@ class TestGeometries(CoverageCase):
 			if len(r) and len(r[0]):
 				hit.add(type(s.get_geometry_manager()))
 		self.assertEqual(set(GEOMETRIES) - hit, set(), 'geometries never hit')
+		if DEVICES: # every geometry of the library, variants included, is compiled by the Warp kernel
+			from tracer.warp_backend import _encode
+			left = [type(s.get_geometry_manager()).__name__ for s in asm.get_surfaces()
+				if _encode(s.get_geometry_manager(), s._temp_frame) is None]
+			self.assertEqual(left, [], 'not compiled')
 		self.assert_identical(ref, trace(asm, geometry_rays(), reps=10), 'numpy grouped')
 		for dev in DEVICES:
 			self.assert_identical(ref, trace(asm, geometry_rays(), reps=10, backend='warp', device=dev), 'warp ' + dev)

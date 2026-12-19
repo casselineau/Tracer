@@ -1,6 +1,7 @@
 import numpy as N
 from tracer.geometry_manager import GeometryManager
 from tracer.flat_surface import FiniteFlatGM
+from tracer.clipping import Polygon, Disc, Hole, in_polygon # in_polygon: former location
 import shapely as S
 
 
@@ -18,9 +19,9 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		self.profile = profile
 		FiniteFlatGM.__init__(self)
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the polygon or on its boundary (see in_polygon())."""
-		return in_polygon(N.asarray(self.profile, dtype=float)[:2], x, y)
+	def _clips(self):
+		"""The polygon, boundary included (see clipping.in_polygon())."""
+		return (Polygon(self.profile),)
 
 	def _sample_parent(self, n):
 		xmin, ymin, xmax, ymax = self._polygon().bounds
@@ -28,7 +29,7 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		return points, self._flat_normals(n), (xmax - xmin)*(ymax - ymin)
 
 	def area(self):
-		if type(self)._in_aperture is FlatSimplePolygonGM._in_aperture:
+		if self._clipping_is(FlatSimplePolygonGM):
 			return self._polygon().area
 		return FiniteFlatGM.area(self)
 
@@ -70,32 +71,6 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		return mesh
 
 
-def in_polygon(profile, x, y):
-	"""
-	Points (x, y arrays) inside a simple polygon or on its boundary.
-
-	profile - (2, m) vertices in sequence (either orientation; closed or not).
-	Even-odd crossing rule with half-open edges ((a_y > y) != (b_y > y)), plus the points
-	exactly on an edge (zero cross product within the edge's box). The same arithmetic, edge by
-	edge, can be reproduced exactly in compiled kernels.
-	"""
-	x, y = N.asarray(x, dtype=float), N.asarray(y, dtype=float)
-	ax, ay = profile[0], profile[1]
-	bx, by = N.roll(ax, -1), N.roll(ay, -1)
-	inside = N.zeros(N.broadcast(x, y).shape, dtype=bool)
-	on_edge = N.zeros_like(inside)
-	for k in range(profile.shape[1]):
-		x0, y0, x1, y1 = ax[k], ay[k], bx[k], by[k]
-		if (y0 > y1) or (y0 == y1 and x0 > x1): # same arithmetic for an edge in either direction
-			x0, y0, x1, y1 = x1, y1, x0, y0
-		if y0 != y1:
-			straddle = (y0 > y) != (y1 > y)
-			x_cross = x0 + (y - y0)*(x1 - x0)/(y1 - y0)
-			inside ^= straddle & (x < x_cross)
-		on_edge |= ((x1 - x0)*(y - y0) - (y1 - y0)*(x - x0) == 0.) & \
-			(x >= min(x0, x1)) & (x <= max(x0, x1)) & (y >= y0) & (y <= y1)
-	return inside | on_edge
-
 class PerforatedPolygonGM(FlatSimplePolygonGM):
 
 	def __init__(self, profile, extr_centers, extr_radii):
@@ -107,12 +82,10 @@ class PerforatedPolygonGM(FlatSimplePolygonGM):
 		self.extr_radii = extr_radii
 		FlatSimplePolygonGM.__init__(self, profile)
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the polygon and outside all circular perforations."""
-		inside = FlatSimplePolygonGM._in_aperture(self, x, y)
-		for (cx, cy), r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)):
-			inside &= (x - cx)**2 + (y - cy)**2 >= r**2
-		return inside
+	def _clips(self):
+		"""The polygon, without the circular perforations (their boundaries stay on the surface)."""
+		return FlatSimplePolygonGM._clips(self) + tuple(Hole(Disc(r, c, strict=True))
+			for c, r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)))
 
 	def mesh(self, resolution=None):
 		tri_resolution = 2

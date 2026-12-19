@@ -4,6 +4,7 @@
 # [1] http://www.siggraph.org/education/materials/HyperGraph/raytrace/rtinter1.htm
 
 import numpy as N
+from tracer.clipping import Slab, Rectangle, Bounds
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 
@@ -55,7 +56,7 @@ class SphericalGM(QuadricGM):
 		return self._rad*normals, normals, 4.*N.pi*self._rad**2
 
 	def area(self):
-		if self._inside_local is None:
+		if not self._clipped():
 			return 4.*N.pi*self._rad**2
 		return QuadricGM.area(self)
 
@@ -117,9 +118,9 @@ class HemisphereGM(SphericalGM):
 	"""
 	resolution_axes = None # its mesh() takes one number
 
-	def _inside_local(self, coords):
-		"""Only intersections in the lower hemisphere (local z <= 0)."""
-		return coords[:,2] <= 0
+	def _clips(self):
+		"""The lower hemisphere (local z <= 0)."""
+		return (Slab(2, high=0.),)
 
 	def area(self):
 		return 2.*N.pi*self._rad**2
@@ -167,23 +168,12 @@ class CutSphereGM(SphericalGM):
 		SphericalGM.__init__(self, radius)
 		self._bound = bounding_volume
 	
-	def find_intersections(self, frame, ray_bundle):
-		if self._bound is not None:
-			self._bound.transform_frame(frame)
-		return SphericalGM.find_intersections(self, frame, ray_bundle)
-	
 	def _on_surface(self, points):
 		raise NotImplementedError("CutSphereGM area sampling needs the global frame of its bounding volume")
 
-	def _inside_local(self, coords):
-		"""
-		Only intersections inside the bounding volume, which is defined in
-		global coordinates.
-		"""
-		if self._bound is None:
-			return N.ones((2, coords.shape[2]), dtype=bool)
-		glob = self._to_global(coords) # 2 by 3 by k
-		return self._bound.in_bounds(glob.transpose(0,2,1).reshape(-1,3)).reshape(2,-1)
+	def _clips(self):
+		"""Inside the bounding volume (moved with the surface, tested in global coordinates)."""
+		return () if self._bound is None else (Bounds(self._bound),)
 
 	def get_scene_graph(self, resolution=None, frame=None):
 		"""
@@ -256,9 +246,9 @@ class SphericalRectFacet(SphericalGM):
 		self.lx = lx
 		self.ly = ly
 
-	def _inside_local(self, coords):
-		"""Lower hemisphere intersections inside the lx by ly rectangle."""
-		return (coords[:,2] <= 0) & (N.abs(coords[:,0]) <= self.lx/2.) & (N.abs(coords[:,1]) <= self.ly/2.)
+	def _clips(self):
+		"""Lower hemisphere, inside the lx by ly rectangle."""
+		return (Slab(2, high=0.), Rectangle(self.lx/2., self.ly/2.))
 
 	def mesh(self, resolution):
 		"""
