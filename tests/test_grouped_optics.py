@@ -1,0 +1,132 @@
+"""
+Optics shared by several surfaces (optics_callables: Receiver(), accounted(), copy_optical_manager())
+and their hits processed in one call per iteration (TracerEngine.ray_tracer(group_optics=True)).
+Deterministic optics: the same ray tree and the same record of each surface as one call per surface.
+"""
+import unittest
+import logging
+
+import numpy as N
+
+from tracer.surface import Surface
+from tracer.object import AssembledObject
+from tracer.assembly import Assembly
+from tracer.ray_bundle import RayBundle
+from tracer.tracer_engine import TracerEngine
+from tracer.boundary_shape import BoundaryBox
+from tracer.spatial_geometry import generate_transform
+from tracer.flat_surface import RectPlateGM, FlatGeometryManager
+from tracer.sphere_surface import SphericalGM
+import tracer.optics_callables as oc
+
+try:
+	import warp
+except ImportError:
+	warp = None
+
+def scene(stochastic=False):
+	"""
+	Plates sharing one specular receiver (each with its own record), plates sharing a one-sided
+	mirror, unshared spheres, under a specular ceiling; or the same with Lambertian receivers.
+	"""
+	rng = N.random.default_rng(3)
+	shared = oc.Receiver(oc.Lambertian(.3) if stochastic else oc.Reflective(.3))
+	one_sided = oc.OneSidedReflective(.1)
+	objs = []
+	ceiling = AssembledObject(Surface(FlatGeometryManager(), oc.Reflective(.5)),
+		transform=generate_transform(N.r_[1., 0., 0.], N.pi, N.c_[[0., 0., 6.]]))
+	objs.append(ceiling)
+	for k in range(40):
+		axis = rng.normal(size=3)
+		frame = generate_transform(axis/N.linalg.norm(axis), rng.uniform(0., N.pi), rng.uniform(-3., 3., (3, 1)))
+		if k % 4 == 3:
+			surf = Surface(SphericalGM(.3), oc.LambertianReceiver(.4) if stochastic else oc.ReflectiveReceiver(.4))
+			bounds = BoundaryBox([[-.3]*3, [.3]*3])
+		else:
+			surf = Surface(RectPlateGM(1., .8), oc.copy_optical_manager(shared) if k % 4 else one_sided)
+			bounds = BoundaryBox([[-.7]*3, [.7]*3])
+		objs.append(AssembledObject(surf, bounds=bounds, transform=frame))
+	return Assembly(objects=objs)
+
+def rays(n=20000):
+	rng = N.random.default_rng(4)
+	v = N.vstack((rng.uniform(-3., 3., (2, n)), N.full(n, 5.5)))
+	d = N.vstack((rng.normal(0., .3, (2, n)), -N.ones(n)))
+	d /= N.linalg.norm(d, axis=0)
+	return RayBundle(v, d, energy=N.ones(n))
+
+def trace(asm, **kw):
+	for s in asm.get_surfaces():
+		opt = s.get_optics_manager()
+		if hasattr(opt, 'reset'):
+			opt.reset()
+	N.random.seed(5)
+	e = TracerEngine(asm, loglevel=logging.NOTSET)
+	e.ray_tracer(rays(), reps=20, min_energy=1e-9, tree=True, accel=True, **kw)
+	records = [s.get_optics_manager().get_all_hits() if hasattr(s.get_optics_manager(), 'get_all_hits') else None
+		for s in asm.get_surfaces()]
+	return e.tree, records
+
+def assert_same(test, a, b):
+	tree_a, rec_a = a
+	tree_b, rec_b = b
+	test.assertEqual(tree_a.num_bunds(), tree_b.num_bunds())
+	for level in range(tree_a.num_bunds()):
+		for get in ('get_vertices', 'get_directions', 'get_energy') + (('get_parents',) if level else ()):
+			N.testing.assert_array_equal(getattr(tree_b[level], get)(), getattr(tree_a[level], get)(), err_msg='level %i %s' % (level, get))
+	for s, (ra, rb) in enumerate(zip(rec_a, rec_b)):
+		if ra is None:
+			continue
+		for da, db in zip(ra, rb):
+			N.testing.assert_array_equal(db, da, err_msg='record of surface %i' % s)
+
+class TestSharedOptics(unittest.TestCase):
+	def test_object_based_receiver(self):
+		a, b = oc.LambertianReceiver(.3), oc.Receiver(oc.Lambertian(.3))
+		self.assertEqual([type(x) for x in a.accountants], [type(x) for x in b.accountants])
+		self.assertEqual([type(x) for x in oc.accounted(oc.Lambertian(.3), 'Location', 'Absorber').accountants],
+			[type(x) for x in a.accountants])
+		with self.assertRaises(ValueError):
+			oc.accounted(oc.Lambertian(.3), 'Nonsense')
+		with self.assertRaises(ValueError):
+			oc.Receiver(oc.RefractiveHomogenous(1., 1.5))
+
+	def test_copies_share_the_function(self):
+		a = oc.LambertianReceiver(.3)
+		b = oc.copy_optical_manager(a)
+		self.assertIs(b.get_optics(), a.get_optics())
+		self.assertTrue(all(x is not y for x, y in zip(a.accountants, b.accountants)))
+		self.assertIs(oc.shared_optics(b), a.get_optics())
+
+	def test_what_is_grouped(self):
+		self.assertIsNotNone(oc.shared_optics(oc.Reflective(.1)))
+		self.assertIsNotNone(oc.shared_optics(oc.Transparent()))
+		self.assertIsNone(oc.shared_optics(oc.RefractiveHomogenous(1., 1.5)))
+		self.assertIsNone(oc.shared_optics(oc.LambertianAbsorbant(.1, 1.))) # overrides the call
+
+class TestGroupedTrace(unittest.TestCase):
+	def test_same_as_one_call_per_surface(self):
+		asm = scene()
+		ref = trace(asm, group_optics=False)
+		self.assertGreater(ref[0].num_bunds(), 3)
+		self.assertTrue(any(len(r[0]) for r in ref[1] if r is not None)) # receivers were hit
+		assert_same(self, ref, trace(asm, group_optics=True))
+
+	@unittest.skipIf(warp is None, 'warp-lang not installed')
+	def test_warp_grouped_same_as_numpy(self):
+		asm = scene()
+		ref = trace(asm, group_optics=False)
+		assert_same(self, ref, trace(asm, group_optics=True, backend='warp', device='cpu'))
+
+	def test_stochastic_same_totals(self):
+		"""Lambertian receivers: other random draws, the same absorbed energy within its noise."""
+		asm = scene(stochastic=True)
+		tot = []
+		for group in (False, True):
+			_, rec = trace(asm, group_optics=group)
+			tot.append(sum(r[0].sum() for r in rec if r is not None))
+		self.assertNotEqual(tot[0], tot[1]) # the draws differ
+		self.assertLess(abs(tot[1] - tot[0])/tot[0], .02)
+
+if __name__ == '__main__':
+	unittest.main()

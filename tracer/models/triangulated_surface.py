@@ -1,4 +1,3 @@
-import copy
 import os
 import tarfile
 import urllib.request
@@ -8,6 +7,7 @@ from ..object import AssembledObject
 from ..surface import Surface
 from ..triangular_face import TriangularFace
 from ..boundary_shape import BoundaryBox
+from ..optics_callables import copy_optical_manager
 from ray_trace_utils import mesh_io
 
 def triangle_frames(vertices, faces):
@@ -70,9 +70,9 @@ class TriangulatedSurface(AssembledObject):
         transform - a 4x4 array representing the homogenous transformation 
             matrix of this object relative to the coordinate system of its 
             container
-        copy_optics - if True, each face gets its own deep copy of optics, so that an
-            optics recording hits keeps those of each face apart (needed for fluxmaps).
-            False: all faces share optics.
+        copy_optics - if True, each face gets its own accountants (copy_optical_manager), so
+            that an optics recording hits keeps those of each face apart (needed for fluxmaps);
+            the optical function itself is shared. False: all faces share optics.
         resolution - mesh and fluxmap resolution of each face (points per edge, see
             TriangularFace.mesh()): 2 draws each triangle as one face with one flux value.
             None: the scene's.
@@ -89,7 +89,7 @@ class TriangulatedSurface(AssembledObject):
         rows, pos, rots, edges_local = triangle_frames(vertices, faces)
 
         face_list = [Surface(TriangularFace(edges_local[face_ix].T),
-            copy.deepcopy(optics) if copy_optics else optics,
+            copy_optical_manager(optics) if copy_optics else optics,
             location=pos[face_ix], rotation=rots[face_ix], resolution=resolution,
             name='face %i' % rows[face_ix], fixed_color=fixed_color) for face_ix in range(len(rows))]
         self.face_index = rows

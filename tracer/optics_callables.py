@@ -13,6 +13,7 @@ from ray_trace_utils.vector_manipulations import rotate_z_to_normal
 from ray_trace_utils.sampling import Henyey_Greenstein
 from abc import ABC, abstractmethod
 from itertools import combinations
+import copy
 from copy import deepcopy
 
 import sys, inspect
@@ -39,12 +40,18 @@ hyperspectral rays: see tracer.dispersion.
 """
 def copy_optical_manager(opt):
 	'''
-	To easily make copies of the same setup for several objects
+	Optics for another surface, from the same setup: the same optical function (shared, so that
+	the engine processes the hits of all these surfaces in one call), with new accountants
+	(each surface keeps its own record). Optics without accountants are returned as they are.
 	'''
-	newopt = deepcopy(opt)
-	if hasattr(newopt, 'reset'):
-		newopt.reset()
-	return newopt
+	if isinstance(opt, AccountedOptics):
+		return opt.with_new_accountants()
+	if isinstance(opt, OpticsCallable):
+		newopt = deepcopy(opt)
+		if hasattr(newopt, 'reset'):
+			newopt.reset()
+		return newopt
+	return opt
 
 def scale_spectra(outg, factor):
 	"""
@@ -166,7 +173,8 @@ class Reflector(object):
 		directions, weight = self.distribution.sample(hit, normals)
 		factor = rf.combine(self.absorptance.reflected_fraction(hit), weight)
 		if self.one_sided:
-			proj = N.sum(hit.directions*geometry.up()[:,None], axis=0)
+			up = geometry.up()
+			proj = N.sum(hit.directions*(up[:,None] if up.ndim == 1 else up), axis=0) # per ray if several surfaces
 			factor = factor*(proj <= 0)
 		return rf.outgoing(hit, factor, vertices=geometry.get_intersection_points_global(), direction=directions)
 
@@ -1245,6 +1253,64 @@ class OpticsCallable(object):
 		newb = self._opt(geometry, rays, selector)
 		return newb
 
+class AccountedOptics(OpticsCallable):
+	"""
+	An optical function with accountants recording its hits. The factory classes (e.g.
+	LambertianReceiver) build their optical function from their arguments; Receiver(optics),
+	Detector(optics), Transmitter(optics) and accounted(optics, ...) wrap a given one, which several
+	surfaces can share (see copy_optical_manager), each with its own accountants.
+	"""
+	def __init__(self, optics, accountants):
+		"""optics - an optical function (instance); accountants - Accountant classes."""
+		self._opt = optics
+		self.accountants = [a() for a in accountants]
+
+	def __call__(self, geometry, rays, selector):
+		new_bundle = OpticsCallable.__call__(self, geometry, rays, selector)
+		self.count(geometry, rays, selector, new_bundle)
+		return new_bundle
+
+	def count(self, geometry, rays, selector, new_bundle):
+		"""Record a hit, with the outgoing bundle the optical function produced for it."""
+		for a in self.accountants:
+			# Extra count() arguments (Accountant.extra) are attributes of the optics; one the optics
+			# does not provide keeps its default.
+			extra = dict((v, getattr(self._opt, v)) for v in a.extra if hasattr(self._opt, v))
+			a.count(geometry=geometry, rays=rays, selector=selector, new_bundle=new_bundle, **extra)
+
+	def with_new_accountants(self):
+		"""The same optical function (shared) with new, empty accountants."""
+		new = copy.copy(self)
+		new.accountants = [type(a)() for a in self.accountants]
+		return new
+
+	def reset(self):
+		for a in self.accountants:
+			a.reset()
+
+	def get_all_hits(self):
+		return [a.get_data() for a in self.accountants]
+
+def shared_optics(optics):
+	"""
+	The optical function of a surface's optics if the engine may process the hits of all the
+	surfaces sharing it in one call, else None. That needs an optical function that produces one
+	outgoing ray per hit, in order, from the hits' rays, normals, points and up direction only
+	(Reflector and its presets, Transparent, without an overriding __call__), and optics that do
+	not record per-call state of it (accountant extras).
+	"""
+	if isinstance(optics, AccountedOptics):
+		if type(optics).__call__ is not AccountedOptics.__call__:
+			return None
+		model = optics._opt
+		if any(hasattr(model, v) for a in optics.accountants for v in a.extra):
+			return None
+	elif isinstance(optics, OpticsCallable):
+		return None
+	else:
+		model = optics
+	return model if type(model).__call__ in (Reflector.__call__, Transparent.__call__) else None
+
 class Accountant(ABC):
 	# Names of the optics attributes passed to count() as keywords, in addition to geometry, rays,
 	# selector and new_bundle (e.g. 'attenuations' of the optics with volume attenuation).
@@ -1655,35 +1721,13 @@ def accountant_with_name(name, class_template):
 	classdict = {}
 	for e in class_template.__dict__.items():
 		classdict.update({e[0]:e[1]})
-	globals()[name] = type(name, (OpticsCallable,), classdict)
+	globals()[name] = type(name, (AccountedOptics,), classdict)
 
 def make_mixed_accountant_class(name, accountants, optics_class):
-	class NewClass(OpticsCallable):
+	class NewClass(AccountedOptics):
 		optics_class = optics_class # this is very weird but it works! If we do not do this, we cannot pass the optics_class argument as a class name.
 		def __init__(self, *args, **kwargs):
-			OpticsCallable.__init__(self, self.optics_class, *args, **kwargs)
-			self.accountants = [a() for a in accountants]
-
-		def __call__(self, geometry, rays, selector):
-			new_bundle = OpticsCallable.__call__(self, geometry, rays, selector)
-			# check if we need an additional variable for the count function, used to pass through values from
-			# the OpticsCallable to the accountant
-			for a in self.accountants:
-				# Extra count() arguments (Accountant.extra) are attributes of the optics; one the optics
-				# does not provide keeps its default.
-				extra = dict((v, getattr(self._opt, v)) for v in a.extra if hasattr(self._opt, v))
-				a.count(geometry=geometry, rays=rays, selector=selector, new_bundle=new_bundle, **extra)
-			return new_bundle
-
-		def reset(self):
-			for a in self.accountants:
-				a.reset()
-
-		def get_all_hits(self):
-			output = []
-			for a in self.accountants:
-				output.append(a.get_data())
-			return output
+			AccountedOptics.__init__(self, self.optics_class(*args, **kwargs), accountants)
 	accountant_with_name(name, NewClass)
 # Optics that must not be combined with an AbsorptionAccountant: they do not absorb energy at the
 # surface and produce several (split refraction, periodic copies) or reordered rays per hit, which the
@@ -1749,12 +1793,47 @@ for i in range(1, len(accountants)):
 		mixed_accountants.append(acc)
 
 # The following lines run the accountant making stuff upon loading the module.
-not_optics = ['Accountant', 'BiFacial', 'AngularVariation'] # to exclude these classes from the factory
+not_optics = ['Accountant', 'BiFacial', 'AngularVariation', 'AccountedOptics'] # to exclude these classes from the factory
 # Find all classes from this module that are optics
 names = inspect.getmembers(sys.modules[__name__], lambda member: inspect.isclass(member) and member.__module__ == __name__ and not any(no in member.__name__ for no in not_optics))
 # Make all accountants combinations for each optics class
 for name, obj in names:
 	optics_class = locals()[name]
 	make_accountant_classes(optics_class)
+
+def accounted(optics, *shorthands):
+	"""
+	An optical function (instance) with accountants, given by their shorthands (Absorber,
+	Location, Directional, ...) or aliases (Receiver, Detector, Transmitter), in any order: e.g.
+	accounted(Lambertian(0.1), 'Receiver') records like LambertianReceiver(0.1), and several
+	surfaces can share the optical function, each with its own record:
+		lamb = Lambertian(0.1)
+		Surface(geom1, Receiver(lamb)); Surface(geom2, Receiver(lamb))
+	get_all_hits() returns the data in the same order as the factory classes.
+	"""
+	names = []
+	for sh in shorthands:
+		names.extend(aliases.get(sh, [sh]))
+	by_name = dict((a().shorthand, a) for a in accountants)
+	unknown = [n for n in names if n not in by_name]
+	if unknown:
+		raise ValueError('Unknown accountant(s) %s; known: %s and aliases %s' % (unknown, sorted(by_name), sorted(aliases)))
+	accs = [a for a in accountants if a().shorthand in names]
+	if isinstance(optics, no_absorption_accountant) and any(a in accs for a in (AbsorptionAccountant, HyperspectralAbsorptionAccountant)):
+		raise ValueError('%s surfaces do not absorb energy and produce several or reordered rays per hit: '
+			'no absorption accountant (see _blocked_accountant_classes)' % type(optics).__name__)
+	return AccountedOptics(optics, accs)
+
+def Receiver(optics):
+	"""optics with Location and Absorber accountants (see accounted())."""
+	return accounted(optics, 'Receiver')
+
+def Detector(optics):
+	"""optics with Directional, Location and Absorber accountants (see accounted())."""
+	return accounted(optics, 'Detector')
+
+def Transmitter(optics):
+	"""optics with Location and Scatterer accountants (see accounted())."""
+	return accounted(optics, 'Transmitter')
 
 # vim: ts=4

@@ -6,6 +6,9 @@ the CPU and the GPU, on the Stage 0 plates and heliostat field scenes, and on a 
 (tubes: 400 finite cylinders under 400 spheres). The same seed is used for
 each run, so stochastic optics draw the same numbers: the ray trees must be identical.
 The Kd tree is built once per scene, and its build time is reported apart.
+Each scene is traced as built (one receiver per surface) and with one optical function shared by
+the receivers of equal parameters (copy_optical_manager: one optics call per iteration for all
+of them, each surface keeping its own record).
 """
 import sys, os, time, logging, importlib.util
 import numpy as N
@@ -73,6 +76,21 @@ def field(nrays):
 	bund = buie_sunshape(nrays, N.c_[300*sv + cent], N.array(-sv), radius, CSR=0.01, flux=1000., pre_process_CSR=False)
 	return plant, bund
 
+def share_optics(asm):
+	"""Optics with identical parameters (same class, same pickled state) share one optical function."""
+	import pickle
+	import tracer.optics_callables as oc
+	first = {}
+	for surf in asm.get_surfaces():
+		opt = surf.get_optics_manager()
+		model = opt.get_optics() if isinstance(opt, oc.AccountedOptics) else opt
+		key = (type(opt).__name__, pickle.dumps(model))
+		if key in first:
+			surf._opt = oc.copy_optical_manager(first[key]) if isinstance(opt, oc.AccountedOptics) else first[key]
+		else:
+			first[key] = opt
+	return len(first)
+
 def trace(asm, bund, kd, **kw):
 	e = TracerEngine(asm, loglevel=logging.NOTSET)
 	N.random.seed(1)
@@ -101,9 +119,16 @@ if __name__ == '__main__':
 		from tracer.warp_backend import WarpClosestHit
 		unsup = len(WarpClosestHit(asm.get_surfaces(), kd, 'cpu').unsupported)
 		print(f'{name}: {n} surfaces ({unsup} intersected with NumPy), {nrays} rays, Kd tree build {t_kd:.2f}s')
-		t_np, ref = trace(asm, bund, kd)
-		print(f'  numpy        {t_np:7.3f}s  ({ref.num_bunds()} bundles)')
-		for dev in devices:
-			trace(asm, bund, kd, backend='warp', device=dev) # compile / load, warm-up
-			t_w, tr = trace(asm, bund, kd, backend='warp', device=dev)
-			print(f'  warp {dev:7s} {t_w:7.3f}s  ({t_np/t_w:.1f}x), identical tree: {same(ref, tr)}')
+		t_base = None
+		for optics in ('one per surface', 'shared'):
+			if optics == 'shared':
+				print(f'  {share_optics(asm)} shared optical functions:')
+			else:
+				print(f'  one optics per surface:')
+			t_np, ref = trace(asm, bund, kd)
+			t_base = t_base or t_np
+			print(f'    numpy        {t_np:7.3f}s  ({t_base/t_np:.1f}x) ({ref.num_bunds()} bundles)')
+			for dev in devices:
+				trace(asm, bund, kd, backend='warp', device=dev) # compile / load, warm-up
+				t_w, tr = trace(asm, bund, kd, backend='warp', device=dev)
+				print(f'    warp {dev:7s} {t_w:7.3f}s  ({t_base/t_w:.1f}x), identical tree: {same(ref, tr)}')
