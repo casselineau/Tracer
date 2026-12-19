@@ -622,6 +622,7 @@ class WarpClosestHit:
 		device - Warp device: 'cpu', 'cuda', 'cuda:0', ... Default: the first GPU if any.
 		"""
 		self.device = default_device() if device is None else device
+		self._surfaces, self._kd_tree, self._cpu = surfaces, kd_tree, None
 		n = len(surfaces)
 		kinds = N.full(n, UNSUPPORTED, dtype=N.int32)
 		prms, tols = N.zeros((n, 8)), N.zeros((n, 3))
@@ -674,6 +675,20 @@ class WarpClosestHit:
 		kd.bmax = wp.vec3d(*map(float, kd_tree.maxpoint))
 		self._sc, self._kd = sc, kd
 		self._has_always = kd_tree.always_relevant.size > 0
+
+	# Below this many rays, a GPU launch (and its copies) costs more than the CPU kernel
+	SMALL = 20000
+
+	def for_rays(self, n):
+		"""
+		This search, or for fewer than SMALL rays on a GPU, its twin on the CPU (built once): the
+		kernel gives the same hits on every device, and small calls are faster on the CPU.
+		"""
+		if n >= self.SMALL or self.device == 'cpu':
+			return self
+		if self._cpu is None:
+			self._cpu = WarpClosestHit(self._surfaces, self._kd_tree, 'cpu')
+		return self._cpu
 
 	def closest_hit(self, bundle, normals=False):
 		"""

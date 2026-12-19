@@ -30,7 +30,7 @@ def scene_media(surfaces):
 
 def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
 		tree=False, guide=None, nee=False, roulette=None, adjoint=True, caustics=None, photons=None,
-		mode='exact'):
+		mode='exact', backend='numpy', device=None):
 	"""
 	Trace one batch of backward rays from a sensor and score the emitters they reach.
 
@@ -43,7 +43,9 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	sensor - a sensor (SurfaceSensor, PinholeCamera, OrthographicCamera) generating the rays.
 	emitters - list of emitters (SurfaceEmitter of surfaces of the scene, DirectionalEmitter,
 		PointEmitter, EnvironmentEmitter).
-	reps, min_energy, accel, Kd_Tree, tree - passed to TracerEngine.ray_tracer.
+	reps, min_energy, accel, Kd_Tree, tree, backend, device - passed to TracerEngine.ray_tracer
+		(also for the light tracing of caustics). With backend='warp', the shadow rays of nee and
+		caustics use the trace's compiled closest-hit search too: same hits as with NumPy.
 	guide - None, or alpha: probability of guiding the diffuse reflections of the Lambertian
 		optics of the scene towards the guidable emitters (one-sample MIS, see
 		tracer.backward.guiding), for optics that do not have a guide of their own.
@@ -101,7 +103,9 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 			by_surface[id(e.surface)] = e
 	at_infinity = [e for e in emitters if e.at_infinity and not e.delta]
 	kd_tree = (lambda: Kd_Tree if Kd_Tree is not None else getattr(engine, 'Kd_Tree', None)) if accel else None
-	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree) if nee else None
+	engine.compiled_hit = None # set by the traces below (backend='warp'), for the shadow rays
+	compiled = lambda: getattr(engine, 'compiled_hit', None)
+	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree, compiled) if nee else None
 
 	def escape(rays):
 		selector = N.arange(rays.get_num_rays())
@@ -131,7 +135,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		pmap = None if not photons else PhotonMap(photons, sensor.spectral_grid)
 		# light tracing first: its photons are used by the backward rays
 		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap,
-			scattering).run()
+			scattering, backend, device).run()
 		split = Split(pmap)
 		start.bundle._create_property('caustic_state', N.zeros(start.bundle.get_num_rays(), dtype=int))
 	elif photons:
@@ -154,7 +158,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		holder = [start.bundle]
 		start.bundle = None
 		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
-			Kd_Tree=Kd_Tree, escape=escape, keep_last=False)
+			Kd_Tree=Kd_Tree, escape=escape, keep_last=False, backend=backend, device=device)
 	finally:
 		for s, o in zip(surfaces, originals):
 			s._opt = o

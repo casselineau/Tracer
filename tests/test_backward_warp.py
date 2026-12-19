@@ -1,0 +1,104 @@
+"""Backward tracing with backend='warp': the trace and its shadow rays (NEE, caustics) find the same hits."""
+import unittest
+import numpy as N
+
+from tracer.surface import Surface
+from tracer.flat_surface import RectPlateGM, RoundPlateGM
+from tracer.sphere_surface import SphericalGM
+from tracer.paraboloid import HexagonalParabolicDishGM
+from tracer.object import AssembledObject
+from tracer.boundary_shape import BoundaryBox
+from tracer.assembly import Assembly
+from tracer.tracer_engine import TracerEngine
+from tracer.spatial_geometry import rotx
+from tracer.clipping import Clip, clipped
+from tracer import optics_callables as oc
+from tracer.backward import SurfaceSensor, SurfaceEmitter, PinholeCamera
+from tracer.backward.emitters import PointEmitter
+from tracer.backward.nee import NEE
+
+try:
+	import warp as wp
+	DEVICES = ['cpu'] + (['cuda:0'] if wp.is_cuda_available() else [])
+except ImportError:
+	wp, DEVICES = None, []
+
+class Diagonal(Clip):
+	"""A clip of the user's own: its surface is intersected by NumPy."""
+	def inside(self, x, y, z, gm=None):
+		return x + y < .2
+
+def occluders_scene():
+	lamp = Surface(RoundPlateGM(.3), oc.LambertianReceiver(1.), location=N.r_[0., 0., 3.])
+	floor = Surface(RectPlateGM(12., 12.), oc.Lambertian(.4))
+	receiver = Surface(RectPlateGM(.5, .5), oc.LambertianReceiver(1.), location=N.r_[1., .5, 2.])
+	objs = [AssembledObject(surfs=[s]) for s in (lamp, floor, receiver)]
+	for k, x in enumerate(N.linspace(-2., 2., 5)):
+		for j, y in enumerate(N.linspace(-2., 2., 5)):
+			gm = [RectPlateGM(.6, .6), HexagonalParabolicDishGM(.6, .5), clipped(RoundPlateGM(.3), Diagonal())][(k + j) % 3]
+			p = Surface(gm, oc.Lambertian(.5), location=N.r_[x, y, 1.])
+			objs.append(AssembledObject(surfs=[p], bounds=[BoundaryBox(N.array([[x-.31, y-.31, .9], [x+.31, y+.31, 1.1]]))]))
+	return Assembly(objects=objs), lamp, receiver
+
+@unittest.skipIf(wp is None, 'warp-lang not installed')
+class TestBackwardWarp(unittest.TestCase):
+	def same(self, run):
+		ref = run('numpy', None)
+		self.assertGreater(N.abs(ref).sum(), 0.)
+		for dev in DEVICES:
+			with self.subTest(device=dev):
+				N.testing.assert_array_equal(run('warp', dev), ref)
+
+	def test_nee_shadow_rays(self):
+		"""Surface and point lights through occluders, one of them intersected by NumPy."""
+		asm, lamp, receiver = occluders_scene()
+		engine = TracerEngine(asm)
+		ems = [SurfaceEmitter(lamp, exitance=1000., side='back'), PointEmitter(N.r_[-1., 1., 2.5], 50.)]
+		def run(backend, device):
+			N.random.seed(44)
+			from tracer.backward import backward_trace
+			return backward_trace(engine, SurfaceSensor(receiver, 3000, side='back'), ems, nee=True, accel=True,
+				reps=10, backend=backend, device=device).values
+		self.same(run)
+
+	def test_kernel_used(self):
+		"""During a warp trace, the shadow rays go through the trace's compiled search."""
+		asm, lamp, receiver = occluders_scene()
+		engine = TracerEngine(asm)
+		calls = []
+		orig = NEE._compiled_first_hits
+		def spy(self, closest, bundle):
+			calls.append(len(closest.unsupported))
+			return orig(self, closest, bundle)
+		NEE._compiled_first_hits = spy
+		try:
+			from tracer.backward import backward_trace
+			backward_trace(engine, SurfaceSensor(receiver, 500, side='back'), [SurfaceEmitter(lamp, exitance=1000., side='back')],
+				nee=True, accel=True, reps=5, backend='warp', device=DEVICES[0])
+		finally:
+			NEE._compiled_first_hits = orig
+		self.assertTrue(calls)
+		self.assertEqual(set(calls), {8}) # the Diagonal-clipped plates
+
+	def test_caustics(self):
+		"""Light tracing (and its shadow rays to the camera) and the backward paths."""
+		lamp = Surface(RoundPlateGM(.9), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
+		floor = Surface(RectPlateGM(6., 6.), oc.Lambertian(.3))
+		ball = Surface(SphericalGM(.4), oc.Reflective(.1), location=N.r_[.6, 0., .5])
+		glass = Surface(SphericalGM(.35), oc.RefractiveHomogenous(1., 1.5), location=N.r_[-.6, 0., .45])
+		wall = Surface(RectPlateGM(6., 3.), oc.Reflective(.1), location=N.r_[0., 1.5, 1.5], rotation=rotx(N.pi/2.)[:3,:3])
+		boxes = [[[-.95, -.95, 1.95], [.95, .95, 2.05]], [[-3.1, -3.1, -.05], [3.1, 3.1, .05]], [[.15, -.45, .05], [1.05, .45, .95]],
+			[[-1., -.4, .05], [-.2, .4, .85]], [[-3.1, 1.45, -.05], [3.1, 1.55, 3.05]]]
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s], bounds=[BoundaryBox(N.array(b))])
+			for s, b in zip((lamp, floor, ball, glass, wall), boxes)]))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(8, 6), spp=50, ref_index=1.)
+		def run(backend, device):
+			N.random.seed(49)
+			from tracer.backward import backward_trace
+			return backward_trace(engine, cam, [em], nee=True, reps=30, roulette=.05, caustics=5000, accel=True,
+				backend=backend, device=device).values
+		self.same(run)
+
+if __name__ == '__main__':
+	unittest.main()

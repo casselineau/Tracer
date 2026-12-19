@@ -5,7 +5,8 @@ At each non-delta interaction of a backward path (and at a surface sensor's own 
 a direction towards the light is drawn and the light it sees is scored directly, through a shadow
 ray (first hit along the direction, computed on copies of the geometry managers so that the
 engine's trace is undisturbed; with the engine's Kd-tree when the trace uses accel, so that each
-shadow ray tests only the surfaces of the tree leaves it crosses):
+shadow ray tests only the surfaces of the tree leaves it crosses; with the engine's compiled
+closest-hit search when the trace uses backend='warp', which finds the same hits):
 
 - non-delta lights (surface emitters, directional emitters with an angular extent): one
   direction per hit from the mixture of these lights (one picked at random), scored with the
@@ -30,9 +31,12 @@ class NEE(object):
 	tally - the Tally receiving the scores.
 	kd_tree - None (every shadow ray tests every surface), or a function returning the engine's
 		KdTree of these surfaces (or None while it is not built).
+	compiled - None, or a function returning the engine's compiled closest-hit search of these
+		surfaces (warp_backend.WarpClosestHit; None while the trace has not built one).
 	"""
-	def __init__(self, surfaces, emitters, by_surface, tally, kd_tree=None):
+	def __init__(self, surfaces, emitters, by_surface, tally, kd_tree=None, compiled=None):
 		self.kd_tree = kd_tree
+		self.compiled = compiled
 		self.surfaces = surfaces
 		self.lights = [e for e in emitters if e.guidable and not e.delta]
 		self.delta_lights = [e for e in emitters if e.delta]
@@ -63,6 +67,9 @@ class NEE(object):
 	def first_hits(self, points, directions):
 		"""Index of the first surface hit along each ray (-1: none) and its distance."""
 		bundle = RayBundle(vertices=points, directions=directions)
+		closest = None if self.compiled is None else self.compiled()
+		if closest is not None:
+			return self._compiled_first_hits(closest, bundle)
 		best = N.full(points.shape[1], N.inf)
 		idx = N.full(points.shape[1], -1)
 		tree = None if self.kd_tree is None else self.kd_tree()
@@ -88,6 +95,21 @@ class NEE(object):
 			i = idx[rays]
 			i[closer] = k
 			idx[rays] = i
+		return idx, best
+
+	def _compiled_first_hits(self, closest, bundle):
+		"""first_hits() with the compiled search; the surfaces it does not support with NumPy."""
+		idx, best, any_inter = closest.for_rays(bundle.get_num_rays()).closest_hit(bundle)
+		if not any_inter:
+			return idx, best
+		for k in closest.unsupported:
+			s = self.surfaces[k]
+			prm = copy.copy(s.get_geometry_manager()).find_intersections(s._temp_frame, bundle)
+			prm = N.where(prm == 0., N.inf, prm)
+			# Same outcome as the sequential loop: an equal hit goes to the lower index.
+			closer = (prm < best) | ((prm == best) & (k < idx))
+			best[closer] = prm[closer]
+			idx[closer] = k
 		return idx, best
 
 	def connect(self, rays, selector, points, f_cos, pdf_bsdf):

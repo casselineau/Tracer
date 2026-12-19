@@ -138,10 +138,11 @@ class TracerEngine():
 		the whole bundle), rays_mins, as _intersect_ray(); and any_inter, False if no ray
 		can hit anything (nothing was registered then).
 		"""
+		search = closest.for_rays(bundle.get_num_rays()) # small bundles: on the CPU, same hits
 		if self._want_normals:
-			earliest_surf, rays_mins, any_inter, self._kernel_normals = closest.closest_hit(bundle, normals=True)
+			earliest_surf, rays_mins, any_inter, self._kernel_normals = search.closest_hit(bundle, normals=True)
 		else:
-			earliest_surf, rays_mins, any_inter = closest.closest_hit(bundle)
+			earliest_surf, rays_mins, any_inter = search.closest_hit(bundle)
 		nsurfs = len(surfaces)
 		relevancy = [None]*nsurfs
 		if not any_inter:
@@ -304,6 +305,9 @@ class TracerEngine():
 		self.reps = reps
 		self.minener = min_energy
 		self.tree = RayTree()
+		# The compiled closest-hit search of this trace (backend='warp'), also used by callers that
+		# cast rays of their own during the trace (backward tracing's shadow rays). None otherwise.
+		self.compiled_hit = None
 		bund = bundle
 		initial_energy = N.sum(bundle.get_energy())
 		del bundle # bund is replaced at each iteration: the caller's bundle need not stay alive here
@@ -335,7 +339,7 @@ class TracerEngine():
 			compiled = None
 			if backend == 'warp':
 				from tracer.warp_backend import WarpClosestHit
-				compiled = WarpClosestHit(surfaces, self.Kd_Tree, device)
+				compiled = self.compiled_hit = WarpClosestHit(surfaces, self.Kd_Tree, device)
 				logging.log(self.loglevel, f'Warp closest hit on {compiled.device}; '
 					f'{len(compiled.unsupported)} of {num_surfs} surfaces intersected with NumPy')
 		else: # these are legacy arrays from the original code from Y. Meller. The objective is that the objects, through their own_rays and surface_for_next_iteration methods, drive the next bundle restrictions. It requires object-specific interaction managementm which is less relevant if we use a generic binary tree type acceleration.

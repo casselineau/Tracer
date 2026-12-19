@@ -185,16 +185,17 @@ class CausticTracer(object):
 	n_rays - rays per light-traced emitter.
 	"""
 	def __init__(self, engine, camera, emitters, tally, n_rays, reps=100, min_energy=1e-10, accel=False,
-			Kd_Tree=None, photon_map=None, scattering=False):
+			Kd_Tree=None, photon_map=None, scattering=False, backend='numpy', device=None):
 		self.engine, self.camera, self.tally = engine, camera, tally
 		self.scattering = scattering # the scene has scattering media: the rays need scat_coeff
 		self.photon_map = photon_map
 		self.emitters = [e for e in emitters if light_traced(e)]
 		self.n_rays = int(n_rays)
 		self.reps, self.min_energy, self.accel, self.Kd_Tree = reps, min_energy, accel, Kd_Tree
+		self.backend, self.device = backend, device
 		surfaces = engine._asm.get_surfaces()
 		kd = (lambda: Kd_Tree if Kd_Tree is not None else getattr(engine, 'Kd_Tree', None)) if accel else None
-		self.shadow = NEE(surfaces, [], {}, None, kd)
+		self.shadow = NEE(surfaces, [], {}, None, kd, lambda: getattr(engine, 'compiled_hit', None))
 		cam = camera
 		W, H = cam.resolution
 		self.f, self.r, self.u = cam._frame()
@@ -223,7 +224,7 @@ class CausticTracer(object):
 					bundle._create_property('scat_coeff', N.full(n, 0. if s_c is None else float(s_c)))
 				bundle._create_property('caustic_k', N.zeros(n, dtype=int))
 				self.engine.ray_tracer(bundle, reps=self.reps, min_energy=self.min_energy, tree=False,
-					accel=self.accel, Kd_Tree=self.Kd_Tree, keep_last=False)
+					accel=self.accel, Kd_Tree=self.Kd_Tree, keep_last=False, backend=self.backend, device=self.device)
 		finally:
 			for s, o in zip(surfaces, originals):
 				s._opt = o
