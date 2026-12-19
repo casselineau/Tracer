@@ -134,6 +134,43 @@ class RayBundle:
 		attributes were set (vertices, directions).
 		"""
 		return self.get_vertices().shape[1]
+
+	def set_medium(self, medium, selector=None):
+		"""
+		Put the rays (all, or selector) in a medium (tracer.media.Medium; a number is taken as
+		Medium(number)): their medium tag, and the ref_index (and scat_coeff if the medium scatters or
+		the rays have one) consistent with it.
+		"""
+		from tracer.media import Medium, UNTAGGED
+		if not isinstance(medium, Medium):
+			medium = Medium(medium)
+		n = self.get_num_rays()
+		sel = N.arange(n) if selector is None else N.arange(n)[selector]
+		from tracer.media import prop
+		if prop(self, 'medium_tag') is None:
+			if not self.has_property('medium_tag'):
+				self._create_property('medium_tag', None)
+			self.set_medium_tag(N.full(n, UNTAGGED, dtype=int))
+		self.set_medium_tag(medium.tag, sel)
+		ref = medium.ref_index(self, sel)
+		if prop(self, 'ref_index') is None:
+			self.set_ref_index(N.zeros(n, dtype=N.result_type(ref, float)))
+		elif N.iscomplexobj(ref) and not N.iscomplexobj(self.get_ref_index()):
+			self.set_ref_index(self.get_ref_index().astype(complex))
+		self.set_ref_index(ref, sel)
+		if medium.scattering is not None or prop(self, 'scat_coeff') is not None:
+			if prop(self, 'scat_coeff') is None:
+				if not self.has_property('scat_coeff'):
+					self._create_property('scat_coeff', None)
+				self.set_scat_coeff(N.zeros(n))
+			self.set_scat_coeff(medium.scat_coeff, sel)
+
+	def get_media(self, selector=None):
+		"""The media (tracer.media.Medium) of the rays, None for untagged rays (a list)."""
+		from tracer.media import Medium, tags_of
+		n = self.get_num_rays()
+		tags = tags_of(self, N.arange(n) if selector is None else N.arange(n)[selector])
+		return [None if t < 0 else Medium.of(t) for t in tags]
 	
 	def inherit(self, selector=N.s_[:], vertices=None, direction=None, energy=None,
 		parents=None, ref_index=None, spectral_grid=None, **kwds):
@@ -187,6 +224,7 @@ class RayBundle:
 		grid = spectral.common_grid([self, added])
 		newbund.spectral_grid = grid
 
+		_default_properties([self, added])
 		for attr in self._check_attr:
 			if hasattr(self, attr) and hasattr(added, attr):
 				# Create the property if its not in the base set:
@@ -375,6 +413,7 @@ def concatenate_rays(bundles):
 	newbund = RayBundle()
 	grid = spectral.common_grid(bundles)
 	newbund.spectral_grid = grid
+	_default_properties(bundles)
 	for attr in bundles[0]._check_attr:
 		if hasattr(bundles[0], attr):
 			# The new bundle only starts with the basic set, here we equalize:
@@ -403,6 +442,20 @@ def _keep_dtype(old, new):
 	if new is not None and getattr(old, 'dtype', None) == N.float32 and getattr(new, 'dtype', None) != N.float32:
 		return N.asarray(new, dtype=N.float32)
 	return new
+
+# Properties with a value for rays that lack them: kept when bundles with and without them are joined.
+DEFAULTS = {'medium_tag': -1} # untagged (tracer.media)
+
+def _default_properties(bundles):
+	"""Give the bundles lacking a property of DEFAULTS that another has the default value (in place)."""
+	for prop, value in DEFAULTS.items():
+		attr = '_' + prop
+		if any(getattr(b, attr, None) is not None for b in bundles):
+			for b in bundles:
+				if getattr(b, attr, None) is None and _num_rays(b) > 0:
+					if not b.has_property(prop):
+						b._create_property(prop, None)
+					b.__dict__[attr] = N.full(_num_rays(b), value, dtype=int)
 
 def _num_rays(bundle):
 	v = getattr(bundle, '_vertices', None)

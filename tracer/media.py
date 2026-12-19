@@ -1,0 +1,305 @@
+"""
+Media: what fills the space between surfaces, and what it does to the rays crossing it.
+
+A Medium has a refractive index (a number, complex for absorption, or a material with
+m(wavelengths)), and optionally an attenuation coefficient and a scattering part. Media are
+interned by value: Medium(1.5, attenuation=200.) created twice is the same medium (the same tag).
+
+Rays carry the tag of their medium (ray property medium_tag, -1: untagged; see
+RayBundle.set_medium and get_media). At a surface, the medium each incoming ray came through is
+resolved (resolve()): from its tag, or for untagged rays once, from its ref_index (and scat_coeff)
+as before media existed. The volume of that medium acts on the path the ray travelled to the
+surface: scattering may stop it before the surface (scatter()), and the path is attenuated
+(attenuate()). Then the surface law acts on the rays that reach it (optics_callables).
+
+Media switch only where rays cross refractive interfaces, which declare the media on their two
+sides; volumes are not described as geometry. A ray tagged with a medium a surface does not
+border is an error (an inconsistent scene), and so is an untagged ray that the values do not
+place on one side.
+
+Tags are indices in this process's registry of media: rays pickled to another process keep
+their tags only if that process created the same media in the same order (fork does).
+"""
+import numpy as N
+from ray_trace_utils.sampling import Henyey_Greenstein
+from tracer import spectral, dispersion, optics
+
+UNTAGGED = -1
+
+class HenyeyGreenstein(object):
+	"""
+	Scattering of a medium: free paths exponentially distributed with the coefficient coeff
+	(1/length), and directions from the Henyey-Greenstein phase function of asymmetry g (-1..1).
+	"""
+	def __init__(self, coeff, g=0.):
+		self.coeff = float(coeff)
+		self.g = float(g)
+		self._phase = Henyey_Greenstein(self.g)
+
+	def key(self):
+		return ('HenyeyGreenstein', self.coeff, self.g)
+
+	def sample(self, n):
+		"""Polar and azimuthal angles (about the incident direction) of n scattered rays."""
+		return self._phase.sample(n)
+
+	def __repr__(self):
+		return 'HenyeyGreenstein(%r, g=%r)' % (self.coeff, self.g)
+
+def _index_key(index):
+	if dispersion.is_material(index):
+		return ('material', id(index))
+	return ('number', complex(index))
+
+class Medium(object):
+	"""
+	index - refractive index: a number (complex: the imaginary part is the absorption index k), or a
+		material with m(wavelengths) giving complex indices (dispersion, see tracer.dispersion).
+	attenuation - None: from the absorption index k, per wavelength, exp(-4 pi k s/lambda) over a
+		path s (no attenuation for a real index); a number: a grey coefficient mu, exp(-mu s).
+	scattering - None, or HenyeyGreenstein(coeff, g).
+	scaling - path lengths are multiplied by it (scaled scenes, coefficients in physical units).
+	"""
+	_registry = []
+	_by_key = {}
+
+	def __new__(cls, index=1., attenuation=None, scattering=None, scaling=1.):
+		if attenuation is not None:
+			attenuation = float(attenuation)
+			if attenuation == 0. and not dispersion.is_material(index) and complex(index).imag == 0.:
+				attenuation = None # the same medium: no attenuation either way
+		key = (_index_key(index), attenuation, None if scattering is None else scattering.key(), float(scaling))
+		medium = cls._by_key.get(key)
+		if medium is None:
+			medium = object.__new__(cls)
+			medium.index, medium.attenuation, medium.scattering, medium.scaling = index, attenuation, scattering, float(scaling)
+			medium.tag = len(cls._registry)
+			cls._registry.append(medium)
+			cls._by_key[key] = medium
+		return medium
+
+	def __reduce__(self):
+		return (Medium, (self.index, self.attenuation, self.scattering, self.scaling))
+
+	def __repr__(self):
+		parts = [repr(self.index)]
+		if self.attenuation is not None:
+			parts.append('attenuation=%r' % self.attenuation)
+		if self.scattering is not None:
+			parts.append('scattering=%r' % (self.scattering,))
+		if self.scaling != 1.:
+			parts.append('scaling=%r' % self.scaling)
+		return 'Medium(%s)' % ', '.join(parts)
+
+	@staticmethod
+	def of(tag):
+		"""The medium of a tag."""
+		return Medium._registry[tag]
+
+	@property
+	def dispersive(self):
+		return dispersion.is_material(self.index)
+
+	def m(self, wavelengths):
+		"""Complex refractive indices at the wavelengths (array)."""
+		wavelengths = N.asarray(wavelengths, dtype=float)
+		if self.dispersive:
+			return N.asarray(self.index.m(wavelengths))*N.ones(wavelengths.shape, dtype=complex)
+		return N.full(wavelengths.shape, complex(self.index))
+
+	@property
+	def scat_coeff(self):
+		return 0. if self.scattering is None else self.scattering.coeff
+
+	def ref_index(self, rays, selector):
+		"""
+		ref_index of rays (selector of rays) entering this medium: the index (as given, for a
+		number), at the rays' wavelengths for a material; for hyperspectral rays the convention of
+		tracer.dispersion.
+		"""
+		n = len(selector)
+		if not self.dispersive:
+			return N.full(n, self.index)
+		if spectral.is_hyperspectral(rays):
+			lam = dispersion.tag_wavelengths(rays.get_spectra(selector), rays.spectral_grid)
+			return self.m(lam)
+		return self.m(rays.get_wavelengths(selector))
+
+def prop(rays, name, selector=None):
+	"""Ray property name (of the selected rays), or None if the rays do not carry it."""
+	if not rays.has_property(name):
+		return None
+	try:
+		return getattr(rays, 'get_' + name)(selector)
+	except (KeyError, AttributeError):
+		return None
+
+def tags_of(rays, selector):
+	"""Medium tags of the rays (UNTAGGED where none)."""
+	t = prop(rays, 'medium_tag', selector)
+	return N.full(len(selector), UNTAGGED) if t is None else N.asarray(t)
+
+def _legacy_side(media, rays, selector):
+	"""
+	Side (index in media, two media) of untagged rays from their values, as before media existed:
+	the refractive index tells the sides apart if it differs (a ray not in media[0] is in media[1]),
+	otherwise the scattering coefficient; ambiguous: ValueError.
+	"""
+	n = len(selector)
+	a, b = media
+	poly = spectral.is_hyperspectral(rays)
+	if poly:
+		grid = rays.spectral_grid
+		lam = dispersion.tag_wavelengths(rays.get_spectra(selector), grid)
+		ma, mb = a.m(lam), b.m(lam)
+	elif a.dispersive or b.dispersive:
+		wl = rays.get_wavelengths(selector)
+		ma, mb = a.m(wl), b.m(wl)
+	else:
+		ma, mb = N.full(n, complex(a.index)), N.full(n, complex(b.index))
+	if N.any(ma != mb):
+		if prop(rays, 'ref_index') is None:
+			raise ValueError('Rays without medium tag or ref_index reach a surface between %r and %r: give them a medium '
+				'(RayBundle.set_medium)' % (a, b))
+		ref = rays.get_ref_index(selector)
+		if poly and (a.dispersive or b.dispersive):
+			side = N.full(n, -1)
+			for lam_t in (lam, N.full(n, grid[0])): # either convention, see tracer.dispersion
+				for k, m in enumerate(media):
+					side = N.where((side == -1) & N.isclose(ref, m.m(lam_t), rtol=1e-12, atol=0.), k, side)
+			if N.any(side == -1):
+				raise ValueError('Hyperspectral rays with a ref_index matching neither medium of %r, %r (see '
+					'tracer.dispersion for the convention in dispersive media): %s' % (a, b, N.unique(ref[side == -1])[:5]))
+			return side
+		return N.where(ref == ma, 0, 1)
+	if a.scat_coeff != b.scat_coeff and prop(rays, 'scat_coeff') is not None:
+		return N.where(N.real(rays.get_scat_coeff(selector)) != a.scat_coeff, 1, 0)
+	if a is b:
+		return N.zeros(n, dtype=int)
+	raise ValueError('Untagged rays reach a surface between %r and %r, which their ref_index and scat_coeff cannot tell '
+		'apart: give the rays a medium (RayBundle.set_medium)' % (a, b))
+
+def resolve(media, rays, selector):
+	"""
+	Index in media (the media a surface borders: two for an interface, one for a surface in a single
+	medium) of the medium each ray (selector of rays) came through. Tagged rays: their tag, which
+	must be one of media (ValueError otherwise). Untagged rays: by value (see _legacy_side); with a
+	single medium, that medium.
+	"""
+	n = len(selector)
+	tags = tags_of(rays, selector)
+	side = N.full(n, -1)
+	for k, m in enumerate(media):
+		side[tags == m.tag] = k
+	stray = (tags != UNTAGGED) & (side == -1)
+	if stray.any():
+		raise ValueError('Rays in %s reach a surface bordering %s only: the scene is inconsistent (see tracer.media)'
+			% (', '.join(repr(Medium.of(t)) for t in N.unique(tags[stray])), ', '.join(repr(m) for m in media)))
+	untagged = N.flatnonzero(side == -1)
+	if len(untagged):
+		if len(media) == 1:
+			side[untagged] = 0
+		else:
+			side[untagged] = _legacy_side(media, rays, selector[untagged]) if len(untagged) < n else \
+				_legacy_side(media, rays, selector)
+	return side
+
+def scatter(media, side, rays, selector, inters, keep_path_lengths=False):
+	"""
+	Scattering before the surface: the rays (selector of rays, in media[side]) travelling from their
+	vertices to inters (3 by n) scatter on the way with the probability of their medium.
+
+	Returns scat (n, bool), the scattering points (3 by scat.sum()), the scattered directions and,
+	with keep_path_lengths, the path left to the next scattering of the rays that reach the surface
+	(physical units; see optics.scattering), or None if no medium scatters.
+	"""
+	coeffs = N.array([m.scat_coeff for m in media])
+	if not N.any(coeffs[side] > 0.) and not keep_path_lengths:
+		return N.zeros(len(selector), dtype=bool), None, None, None
+	scaling = N.array([m.scaling for m in media])[side]
+	prev = rays.get_vertices(selector)
+	lengths = N.sqrt(N.sum((inters - prev)**2, axis=0))*scaling
+	sigma = coeffs[side]
+	s_c = prop(rays, 'scat_coeff', selector)
+	if s_c is not None:
+		if not N.isrealobj(s_c): # path left to the next scattering, from a periodic boundary
+			sigma = sigma + 1j*N.imag(s_c)
+	out = optics.scattering(sigma, lengths, keep_path_lengths)
+	scat, paths = out[0], out[1]
+	to_scatter = out[2] if keep_path_lengths else None
+	paths = paths/scaling
+	if not scat.any():
+		return scat, None, None, to_scatter
+	d = rays.get_directions(selector)
+	points = prev[:,scat] + paths[scat]*d[:,scat]
+	s_side = side[scat]
+	ths, phis = N.zeros(len(s_side)), N.zeros(len(s_side))
+	for k, m in enumerate(media): # draws medium by medium, in the surface's order
+		these = s_side == k
+		if these.any():
+			ths[these], phis[these] = m.scattering.sample(N.sum(these))
+	from ray_trace_utils.vector_manipulations import rotate_z_to_normal
+	dirs = N.array([N.sin(ths)*N.cos(phis), N.sin(ths)*N.sin(phis), N.cos(ths)])
+	dirs = rotate_z_to_normal(dirs, d[:,scat]) # about the incident directions
+	return scat, points, dirs, to_scatter
+
+def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
+	"""
+	Attenuate new_bundle (in place) along the path from the vertex of each parent ray in
+	previous_bundle to path_ends (default: the new vertices), in the medium media[parent_side] of
+	the parent. Returns the energy lost by each new ray, and for hyperspectral rays the spectral
+	power lost (None otherwise).
+	"""
+	parents = new_bundle.get_parents()
+	prev = previous_bundle.get_vertices(parents)
+	ends = new_bundle.get_vertices() if path_ends is None else path_ends
+	lengths = N.sqrt(N.sum((ends - prev)**2, axis=0))
+	scaling = N.array([m.scaling for m in media])[parent_side]
+	if N.any(scaling != 1.):
+		lengths = lengths*scaling
+	poly = spectral.is_hyperspectral(new_bundle)
+	spectra_before = new_bundle.get_spectra() if poly else None
+	energy = new_bundle.get_energy()
+	grey = N.array([m.attenuation is not None for m in media])[parent_side]
+	mu = N.array([0. if m.attenuation is None else m.attenuation for m in media])[parent_side]
+	absorbing = N.array([m.attenuation is None and (m.dispersive or complex(m.index).imag != 0.) for m in media])
+	n = len(parents)
+	if poly:
+		# As before media: a grey coefficient scales the spectra and the energy alike; an absorption
+		# index per wavelength, the energy then being the integral of the new spectra.
+		grid = new_bundle.spectral_grid
+		T = N.ones((len(grid), n))
+		new_energy = energy.copy()
+		if grey.any():
+			Tg = N.exp(-mu[grey]*lengths[grey])
+			T[:,grey] = Tg[None,:]
+			new_energy[grey] = energy[grey]*Tg
+		k_rays = absorbing[parent_side]
+		if k_rays.any():
+			k = N.array([N.imag(m.m(grid)) for m in media])[parent_side[k_rays]].T # (n_wl, n_k)
+			T[:,k_rays] = N.exp(-4.*N.pi*lengths[None,k_rays]*k/grid[:,None])
+		if grey.any() or k_rays.any():
+			new_bundle.set_spectra(spectra_before*T) # new array; the bundle keeps its precision
+			if k_rays.any():
+				new_energy[k_rays] = spectral.integrate(new_bundle.get_spectra()[:,k_rays], grid)
+			new_bundle.set_energy(new_energy)
+		return energy - new_energy, spectra_before - new_bundle.get_spectra()
+	T = N.ones(n)
+	if grey.any():
+		T[grey] = N.exp(-mu[grey]*lengths[grey])
+	k_rays = absorbing[parent_side]
+	new_energy = energy*T
+	if k_rays.any():
+		wl = new_bundle.get_wavelengths()[k_rays]
+		k = N.zeros(N.sum(k_rays))
+		for j, m in enumerate(media):
+			these = parent_side[k_rays] == j
+			if these.any():
+				k[these] = N.imag(m.m(wl[these]))
+		new_energy[k_rays] = optics.attenuations(lengths[k_rays], k, wl, energy[k_rays])
+	if grey.any() and prop(new_bundle, 'spectra') is not None:
+		from tracer.optics_callables import scale_spectra
+		scale_spectra(new_bundle, T)
+	lost = energy - new_energy
+	new_bundle.set_energy(new_energy)
+	return lost, None
