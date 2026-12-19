@@ -193,6 +193,7 @@ class TracerEngine():
 					[self._kernel_supported[s] for s in members])
 			else:
 				hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points)
+			hits_geom.surfaces = [surfaces[s] for s in members]
 			if self._optics_xp is not None:
 				hits_geom.xp = self._optics_xp # optics parts evaluated on the GPU (see Reflector)
 				with self._optics_gpu:
@@ -238,6 +239,18 @@ class TracerEngine():
 			order.append(N.arange(first, first + count))
 		order = N.concatenate(order)
 		return full.inherit(order), weak[order]
+
+	def build_kd_tree(self, accel=True, **kwargs):
+		"""
+		Build the Kd tree of the assembly as ray_tracer(accel=accel, Kd_Tree=None, **kwargs) does
+		(accel: True or 'fast'), store it as self.Kd_Tree and return it: to reuse it in several traces.
+		"""
+		num_surfs = len(self._asm.get_surfaces())
+		max_depth = 8+1.3*N.log(num_surfs)
+		logging.log(self.loglevel, 'Maximum Kd tree depth %i'%max_depth)
+		kwargs.setdefault('min_leaf', 1)
+		self.Kd_Tree = KdTree(self._asm, max_depth, loglevel=self.loglevel, fast=accel == 'fast', **kwargs)
+		return self.Kd_Tree
 
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None,
 			keep_last=True, backend='numpy', device=None, group_optics=True, optics_device=None, **kwargs):
@@ -323,17 +336,7 @@ class TracerEngine():
 
 		if accel:
 			if Kd_Tree is None:
-				max_depth = 8+1.3*N.log(num_surfs)
-				logging.log(self.loglevel, 'Maximum Kd tree depth %i'%max_depth)
-				min_leaf = 1
-				fast = False
-				if accel == 'fast':
-					fast = True
-
-				if 'min_leaf' in kwargs:
-					self.Kd_Tree = KdTree(self._asm, max_depth, loglevel = self.loglevel, fast = fast, **kwargs)
-				else:
-					self.Kd_Tree = KdTree(self._asm, max_depth, loglevel = self.loglevel, fast = fast, min_leaf = 1, **kwargs)
+				self.build_kd_tree(accel, **kwargs)
 			else:
 				self.Kd_Tree = Kd_Tree
 			compiled = None

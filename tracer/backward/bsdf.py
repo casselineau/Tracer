@@ -162,7 +162,8 @@ class ReflectorAdapter(DeltaAdapter):
 		# one-sided reflectors absorb rays arriving from the back: no light reflected there
 		self._front = 1.
 		if getattr(self.optics, 'one_sided', False) and geometry is not None:
-			self._front = N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis=0) <= 0.
+			up = geometry.up() # one direction, or one per hit (surfaces processed together)
+			self._front = N.sum(rays.get_directions(selector)*(up[:,None] if up.ndim == 1 else up), axis=0) <= 0.
 		if not self._spectral:
 			return
 		if spectral.is_hyperspectral(rays):

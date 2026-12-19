@@ -1319,6 +1319,9 @@ def shared_optics(optics):
 	(Reflector and its presets, Transparent, without an overriding __call__), and optics that do
 	not record per-call state of it (accountant extras).
 	"""
+	hook = getattr(type(optics), 'shared_function', None)
+	if hook is not None: # wrappers that know their shared function (backward.wrappers.AdjointOptics)
+		return hook(optics)
 	if isinstance(optics, AccountedOptics):
 		if type(optics).__call__ is not AccountedOptics.__call__:
 			return None

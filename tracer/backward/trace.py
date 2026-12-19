@@ -30,7 +30,7 @@ def scene_media(surfaces):
 
 def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
 		tree=False, guide=None, nee=False, roulette=None, adjoint=True, caustics=None, photons=None,
-		mode='exact', backend='numpy', device=None):
+		mode='exact', backend='numpy', device=None, group_optics=True, optics_device=None):
 	"""
 	Trace one batch of backward rays from a sensor and score the emitters they reach.
 
@@ -46,6 +46,11 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	reps, min_energy, accel, Kd_Tree, tree, backend, device - passed to TracerEngine.ray_tracer
 		(also for the light tracing of caustics). With backend='warp', the shadow rays of nee and
 		caustics use the trace's compiled closest-hit search too: same hits as with NumPy.
+	group_optics, optics_device - passed to TracerEngine.ray_tracer. With group_optics (and accel),
+		the surfaces sharing an optical function are processed together (see
+		wrappers.AdjointOptics, groups): one next-event estimation for all their hits. The random
+		numbers are then drawn in another order than surface by surface: the same estimate, other
+		samples.
 	guide - None, or alpha: probability of guiding the diffuse reflections of the Lambertian
 		optics of the scene towards the guidable emitters (one-sample MIS, see
 		tracer.backward.guiding), for optics that do not have a guide of their own.
@@ -102,8 +107,13 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 				raise ValueError('SurfaceEmitter surface is not part of the traced assembly')
 			by_surface[id(e.surface)] = e
 	at_infinity = [e for e in emitters if e.at_infinity and not e.delta]
-	kd_tree = (lambda: Kd_Tree if Kd_Tree is not None else getattr(engine, 'Kd_Tree', None)) if accel else None
+	if accel and Kd_Tree is None:
+		Kd_Tree = engine.build_kd_tree(accel) # one tree for all the traces and shadow rays of this call
+	kd_tree = (lambda: Kd_Tree) if accel else None
 	engine.compiled_hit = None # set by the traces below (backend='warp'), for the shadow rays
+	if backend == 'warp' and accel and nee and start.vertex0 is not None:
+		from tracer.warp_backend import WarpClosestHit # shadow rays from the sensor, before any trace
+		engine.compiled_hit = WarpClosestHit(surfaces, Kd_Tree, device)
 	compiled = lambda: getattr(engine, 'compiled_hit', None)
 	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree, compiled) if nee else None
 
@@ -146,8 +156,10 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 
 	originals = [s._opt for s in surfaces]
 	try:
+		groups = {} if group_optics and accel else None
 		for s in surfaces:
-			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold, split, id(s))
+			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold, split, id(s),
+				groups)
 		if estimator is not None and start.vertex0 is not None:
 			rays, points, f_cos, pdf = start.vertex0
 			estimator.connect(rays, N.arange(rays.get_num_rays()), points, f_cos, pdf)
@@ -158,7 +170,8 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		holder = [start.bundle]
 		start.bundle = None
 		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
-			Kd_Tree=Kd_Tree, escape=escape, keep_last=False, backend=backend, device=device)
+			Kd_Tree=Kd_Tree, escape=escape, keep_last=False, backend=backend, device=device,
+			group_optics=group_optics, optics_device=optics_device)
 	finally:
 		for s, o in zip(surfaces, originals):
 			s._opt = o

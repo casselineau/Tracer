@@ -8,7 +8,7 @@ optics draws is the physical incident one. AdjointOptics corrects the weight (se
 tracer.backward.bsdf), and adds emission scoring, next-event estimation and Russian roulette.
 """
 import numpy as N
-from tracer.optics_callables import OpticsCallable, BiFacial, scale_spectra
+from tracer.optics_callables import OpticsCallable, BiFacial, scale_spectra, shared_optics
 from tracer.backward.bsdf import adapter_for
 from tracer.backward import caustics
 
@@ -50,9 +50,15 @@ class AdjointOptics(object):
 		rays track their path state, drop the emission of light-traced emitters reached as a caustic,
 		and take the radiance of the photons (if any) at their first non-delta vertex after delta ones.
 	key - the surface's key in the photon map (id of the surface).
+	groups - None, or a dict shared by the AdjointOptics of one trace: surfaces whose optics share
+		an optical function the engine can process for several surfaces at once (see
+		optics_callables.shared_optics) then share one AdjointGroup, which the engine calls once
+		for the hits of all of them (TracerEngine.ray_tracer(group_optics=True)): one next-event
+		estimation, adjoint correction and roulette for all these hits, each surface scoring its own
+		emission. Not with a photon map (its radiance is per surface).
 	"""
 	def __init__(self, optics, emitter=None, tally=None, adjoint=True, nee=None, roulette=None, caustics=None,
-			key=None):
+			key=None, groups=None):
 		self.original = optics
 		self.caustics = caustics
 		self.key = key
@@ -60,6 +66,15 @@ class AdjointOptics(object):
 		self.tally = tally
 		self.nee = nee
 		self.roulette = roulette
+		self.group = None
+		if groups is not None and not isinstance(optics, BiFacial) and \
+				(caustics is None or caustics.photon_map is None):
+			bare = bare_optics(optics)
+			if shared_optics(bare) is not None:
+				self.group = groups.get(id(bare))
+				if self.group is None:
+					self.group = groups[id(bare)] = AdjointGroup(bare, tally, adjoint, nee, roulette, caustics)
+				self.group.emitters[key] = emitter
 		if isinstance(optics, BiFacial):
 			self._opt = BiFacial(AdjointOptics(optics.OpticsCallable_front, tally=tally, adjoint=adjoint, nee=nee,
 				caustics=caustics, key=key), AdjointOptics(optics.OpticsCallable_back, tally=tally, adjoint=adjoint,
@@ -73,16 +88,27 @@ class AdjointOptics(object):
 			if replacement is not None:
 				self._opt = replacement
 
+	def shared_function(self):
+		"""The AdjointGroup of this surface (see groups), or None: for the engine's grouping."""
+		return self.group
+
 	def __call__(self, geometry, rays, selector):
+		if self.emitter is not None and len(selector):
+			self._score_emission(self.emitter, geometry.get_intersection_points_global(), rays, selector)
+		return self._finish(geometry, rays, selector, self._opt(geometry, rays, selector))
+
+	def _score_emission(self, emitter, points, rays, selector):
+		"""Score the radiance of emitter at the hits (points) of the rays selector."""
+		L = emitter.radiance(points, rays.get_directions(selector))
+		if self.nee is not None:
+			L = L*self.nee.mis_weight(rays, selector, emitter)
+		if self.caustics is not None and caustics.light_traced(emitter):
+			L = L*~self.caustics.dropped(rays.get_caustic_state(selector)) # counted by light tracing
+		self.tally.score_emission(rays, selector, L, emitter.spectrum)
+
+	def _finish(self, geometry, rays, selector, outg):
+		"""Adjoint correction, next-event estimation, path state and roulette of the outgoing rays."""
 		n = len(selector)
-		if self.emitter is not None and n:
-			L = self.emitter.radiance(geometry.get_intersection_points_global(), rays.get_directions(selector))
-			if self.nee is not None:
-				L = L*self.nee.mis_weight(rays, selector, self.emitter)
-			if self.caustics is not None and caustics.light_traced(self.emitter):
-				L = L*~self.caustics.dropped(rays.get_caustic_state(selector)) # counted by light tracing
-			self.tally.score_emission(rays, selector, L, self.emitter.spectrum)
-		outg = self._opt(geometry, rays, selector)
 		a = self.adapter
 		if a is not None and n:
 			a.prepare(rays, selector, geometry)
@@ -138,3 +164,25 @@ class AdjointOptics(object):
 		else:
 			factor = (L*N.ones(len(selector)))[m]
 		self.tally.score_emission(rays, selector[m], factor)
+
+class AdjointGroup(AdjointOptics):
+	"""
+	The AdjointOptics of the surfaces sharing an optical function, called by the engine once for
+	the hits of all of them (geometry: the engine's group geometry, with the surfaces and their hit
+	counts). The same steps as AdjointOptics: the emission of each surface scored with its own
+	emitter, then the optical function, adjoint correction, next-event estimation and roulette
+	for all the hits at once.
+	"""
+	def __init__(self, optics, tally, adjoint, nee, roulette, caustics):
+		AdjointOptics.__init__(self, optics, tally=tally, adjoint=adjoint, nee=nee, roulette=roulette, caustics=caustics)
+		self.emitters = {} # surface key (id) -> its SurfaceEmitter, or None
+
+	def __call__(self, geometry, rays, selector):
+		points = geometry.get_intersection_points_global()
+		starts = N.concatenate(([0], N.cumsum(geometry._counts)))
+		for k, s in enumerate(geometry.surfaces):
+			e = self.emitters.get(id(s))
+			if e is not None and starts[k+1] > starts[k]:
+				part = slice(starts[k], starts[k+1])
+				self._score_emission(e, points[:,part], rays, selector[part])
+		return self._finish(geometry, rays, selector, self._opt(geometry, rays, selector))

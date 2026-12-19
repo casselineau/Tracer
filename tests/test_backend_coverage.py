@@ -171,7 +171,7 @@ OPTICS = {
 }
 # Optics classes not traced on their own: building blocks (no optical function of their own) and
 # the backward tracing wrappers (tests/test_backward.py), which wrap each surface's optics apart.
-NOT_MODELS = {'OpticsCallable', 'Absorbant', 'Scattering', '_GeometrySubset', 'AdjointOptics', '_LightOptics'}
+NOT_MODELS = {'OpticsCallable', 'Absorbant', 'Scattering', '_GeometrySubset', 'AdjointOptics', 'AdjointGroup', '_LightOptics'}
 PARTS = {rf.Constant, rf.Angular, rf.AngularSpectral, rf.Spectral, rf.FresnelConductor, rf.Specular, rf.Diffuse,
 	rf.SpecularDiffuse, rf.SemiDiffuse, rf.SlopeError, brdf.BRDFTable, brdf.BSDFTable, brdf.CookTorranceBRDF,
 	brdf.MERLSampler}
