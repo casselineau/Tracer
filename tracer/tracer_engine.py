@@ -5,6 +5,7 @@ from tracer.ray_bundle import RayBundle, RayBundleView, concatenate_rays
 from tracer.trace_tree import RayTree
 from tracer.accel_tree import KdTree
 from tracer.optics_callables import shared_optics, AccountedOptics
+from tracer.geometry_manager import batch_normals
 import time
 import logging
 
@@ -12,16 +13,22 @@ class _HitsGeometry(object):
 	"""
 	The selected hits of several surfaces, in surface order, as one geometry for an optical
 	function shared by these surfaces (see TracerEngine.ray_tracer(group_optics=True)).
+	v, d, prm, points - global vertices, directions, parametric distances and hit points of
+	these rays.
 	"""
-	def __init__(self, geometries, counts):
+	def __init__(self, geometries, counts, v, d, prm, points):
 		self._geoms = geometries
 		self._counts = counts
+		self._v, self._d, self._prm, self._points = v, d, prm, points
+		self._normals = None
 
 	def get_normals(self):
-		return N.hstack([g.get_normals() for g in self._geoms])
+		if self._normals is None:
+			self._normals = batch_normals(self._geoms, self._counts, self._v, self._d, self._prm)
+		return self._normals
 
 	def get_intersection_points_global(self):
-		return N.hstack([g.get_intersection_points_global() for g in self._geoms])
+		return self._points
 
 	def up(self):
 		"""Up direction of the surface of each hit (3 by n)."""
@@ -141,26 +148,36 @@ class TracerEngine():
 				surfaces[s].register_hits(RayBundleView(bundle, rel))
 		return earliest_surf, relevancy, rays_mins, True
 
-	def _group_outgoing(self, bundle, surfaces, groups, record, weak_ray_pos, min_energy):
+	def _group_outgoing(self, bundle, rays_mins, surfaces, groups, record, weak_ray_pos, min_energy):
 		"""
 		One call of each shared optical function for the hits of all its surfaces (groups: see
 		ray_tracer), appended to record and weak_ray_pos (the record index of group g is stored
-		as g[3]); each surface's accountants count their own part.
+		as g['record']); the surfaces are selected together (hit points, normals), and each
+		surface's accountants count their part.
 		"""
-		for key, g in groups.items():
-			model, members, rays_idx = g[0], g[1], g[2]
-			counts = [len(r) for r in rays_idx]
-			geom = _HitsGeometry([surfaces[s].get_geometry_manager() for s in members], counts)
-			outg = model(geom, bundle, N.concatenate(rays_idx)) # parents: indices in bundle
-			start = 0
-			for s, count in zip(members, counts):
+		for g in groups.values():
+			members = g['surfaces']
+			counts = [len(h) for h in g['hits']]
+			rays = N.concatenate(g['rays'])
+			v, d, prm = bundle.get_vertices()[:,rays], bundle.get_directions()[:,rays], rays_mins[rays]
+			points = v + prm*d # as GeometryManager.select_rays
+			starts = N.concatenate(([0], N.cumsum(counts)))
+			geoms = []
+			for k, s in enumerate(members):
+				# Surface.select_rays, with the group's values
+				surf, sl = surfaces[s], slice(starts[k], starts[k+1])
+				gm = surf.get_geometry_manager()
+				surf._selected = gm._idxs = g['hits'][k]
+				gm._prm, gm._global = prm[sl], points[:,sl]
+				geoms.append(gm)
+			outg = g['model'](_HitsGeometry(geoms, counts, v, d, prm, points), bundle, rays) # parents: indices in bundle
+			for k, s in enumerate(members):
 				opt = surfaces[s].get_optics_manager()
 				if isinstance(opt, AccountedOptics) and len(opt.accountants):
-					part = RayBundleView(outg, N.arange(start, start + count))
-					opt.count(surfaces[s].get_geometry_manager(), surfaces[s]._current_bundle, surfaces[s]._selected, part)
-				start += count
+					part = RayBundleView(outg, N.arange(starts[k], starts[k+1]))
+					opt.count(geoms[k], surfaces[s]._current_bundle, surfaces[s]._selected, part)
 				surfaces[s].done()
-			g.append(len(record))
+			g['record'] = len(record)
 			record.append(outg)
 			weak_ray_pos.append(outg.get_energy() <= min_energy)
 
@@ -172,7 +189,7 @@ class TracerEngine():
 		pieces - per surface hit, in surface order: (record index, ray count) or (('group', key), count).
 		"""
 		starts = N.concatenate(([0], N.cumsum([r.get_num_rays() for r in record])))
-		next_ray = dict((key, starts[g[3]]) for key, g in groups.items())
+		next_ray = dict((key, starts[g['record']]) for key, g in groups.items())
 		order = []
 		for where, count in pieces:
 			if isinstance(where, tuple):
@@ -337,15 +354,15 @@ class TracerEngine():
 					continue
 					
 				hits = N.flatnonzero(intersections)
-				surfaces[surf_idx].select_rays(hits, rays_mins[hits if rel is None else rel[hits]])
-				if grouping:
+				if grouping and group_of[surf_idx] is not None:
 					model = group_of[surf_idx]
-					if model is not None:
-						g = groups.setdefault(id(model), [model, [], []])
-						g[1].append(surf_idx)
-						g[2].append(hits if rel is None else rel[hits])
-						pieces.append((('group', id(model)), len(hits)))
-						continue # processed with the other surfaces of the group, below
+					g = groups.setdefault(id(model), {'model': model, 'surfaces': [], 'hits': [], 'rays': []})
+					g['surfaces'].append(surf_idx)
+					g['hits'].append(hits)
+					g['rays'].append(hits if rel is None else rel[hits])
+					pieces.append((('group', id(model)), len(hits)))
+					continue # selected and processed with the other surfaces of the group, below
+				surfaces[surf_idx].select_rays(hits, rays_mins[hits if rel is None else rel[hits]])
 				new_outg = surfaces[surf_idx].get_outgoing()
 				
 				# Fix parent indexing to refer to the full original bundle:
@@ -383,7 +400,7 @@ class TracerEngine():
 					offset += new_outg.get_num_rays()					
 
 			if groups:
-				self._group_outgoing(bund, surfaces, groups, record, weak_ray_pos, min_energy)
+				self._group_outgoing(bund, rays_mins, surfaces, groups, record, weak_ray_pos, min_energy)
 			# Single concatenation of all outgoing rays, then split into the next bundle
 			# (rays above min_energy, in surface order) and the weak rays.
 			# Peak memory: per-surface bundles + one concatenated copy + the culled bundle.

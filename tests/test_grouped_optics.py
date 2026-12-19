@@ -15,8 +15,10 @@ from tracer.ray_bundle import RayBundle
 from tracer.tracer_engine import TracerEngine
 from tracer.boundary_shape import BoundaryBox
 from tracer.spatial_geometry import generate_transform
-from tracer.flat_surface import RectPlateGM, FlatGeometryManager
+from tracer.flat_surface import RectPlateGM, RoundPlateGM, FlatGeometryManager
 from tracer.sphere_surface import SphericalGM
+from tracer.cone import FiniteCone
+from tracer.paraboloid import ParabolicDishGM
 import tracer.optics_callables as oc
 
 try:
@@ -26,8 +28,10 @@ except ImportError:
 
 def scene(stochastic=False):
 	"""
-	Plates sharing one specular receiver (each with its own record), plates sharing a one-sided
-	mirror, unshared spheres, under a specular ceiling; or the same with Lambertian receivers.
+	One specular receiver (each surface with its own record) shared by plates, discs and by
+	spheres, cones and dishes of different sizes (their normals evaluated together), plates
+	sharing a one-sided mirror, unshared spheres, under a specular ceiling; or the same with
+	Lambertian receivers.
 	"""
 	rng = N.random.default_rng(3)
 	shared = oc.Receiver(oc.Lambertian(.3) if stochastic else oc.Reflective(.3))
@@ -36,16 +40,20 @@ def scene(stochastic=False):
 	ceiling = AssembledObject(Surface(FlatGeometryManager(), oc.Reflective(.5)),
 		transform=generate_transform(N.r_[1., 0., 0.], N.pi, N.c_[[0., 0., 6.]]))
 	objs.append(ceiling)
-	for k in range(40):
+	for k in range(70):
 		axis = rng.normal(size=3)
 		frame = generate_transform(axis/N.linalg.norm(axis), rng.uniform(0., N.pi), rng.uniform(-3., 3., (3, 1)))
-		if k % 4 == 3:
+		size = rng.uniform(.2, .5)
+		kind = k % 7
+		if kind == 0:
+			surf = Surface(RectPlateGM(1., .8), one_sided)
+		elif kind == 1:
 			surf = Surface(SphericalGM(.3), oc.LambertianReceiver(.4) if stochastic else oc.ReflectiveReceiver(.4))
-			bounds = BoundaryBox([[-.3]*3, [.3]*3])
 		else:
-			surf = Surface(RectPlateGM(1., .8), oc.copy_optical_manager(shared) if k % 4 else one_sided)
-			bounds = BoundaryBox([[-.7]*3, [.7]*3])
-		objs.append(AssembledObject(surf, bounds=bounds, transform=frame))
+			gm = (RectPlateGM(1., .8), RoundPlateGM(size), SphericalGM(size), FiniteCone(size, size*1.5),
+				ParabolicDishGM(2.*size, .5))[kind - 2]
+			surf = Surface(gm, oc.copy_optical_manager(shared))
+		objs.append(AssembledObject(surf, bounds=BoundaryBox([[-.8]*3, [.8]*3]), transform=frame))
 	return Assembly(objects=objs)
 
 def rays(n=20000):

@@ -3,6 +3,8 @@
 # This is an abstract class defining the interface.
 # TODO: explore abstract meta-classes in Python.
 
+import copy
+import numbers
 import numpy as N
 
 class Nodes(object):
@@ -139,6 +141,98 @@ def _mul_transposed(R, x):
 	"""
 	return N.stack([R[0,j]*x[0] + R[1,j]*x[1] + R[2,j]*x[2] for j in range(3)])
 
+def _mul(R, x):
+	"""R x for a 3 by 3 R and 3 by n x, summed in a fixed order (see _mul_transposed)."""
+	return N.stack([R[i,0]*x[0] + R[i,1]*x[1] + R[i,2]*x[2] for i in range(3)])
+
+_TRACE_STATE = ('_working_frame', '_working_bundle', '_idxs', '_prm', '_global')
+
+def _same(a, b):
+	if a is b:
+		return True
+	if isinstance(a, N.ndarray) or isinstance(b, N.ndarray):
+		return isinstance(a, N.ndarray) and isinstance(b, N.ndarray) and a.shape == b.shape and N.array_equal(a, b)
+	try:
+		return bool(a == b)
+	except Exception:
+		return False
+
+def _per_ray_proxy(geoms, counts):
+	"""
+	A copy of geoms[0] whose numeric attributes that differ between geoms (all of the same class)
+	are arrays with one value per ray (counts rays of each), so that the class's own methods
+	(e.g. _normals_local) evaluate the rays of all of them at once, with the same operations.
+	None if another attribute differs.
+	"""
+	proxy = copy.copy(geoms[0])
+	for attr, val in vars(geoms[0]).items():
+		if attr in _TRACE_STATE:
+			continue
+		vals = [vars(g).get(attr, None) for g in geoms]
+		if all(_same(val, v) for v in vals[1:]):
+			continue
+		if all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in vals):
+			setattr(proxy, attr, N.repeat(N.array(vals, dtype=float), counts))
+		else:
+			return None
+	return proxy
+
+def batch_normals(geoms, counts, v, d, prm):
+	"""
+	The unit normals, facing the incoming rays, at the hits of several geometry managers (each
+	with its working frame), as their get_normals() would return them, concatenated.
+	Flat surfaces, and surfaces of a class using GeometryManager.get_normals (quadrics), are
+	evaluated together, with the same operations; others call their get_normals().
+
+	Arguments:
+	geoms - the geometry managers, with their selected rays (select_rays()).
+	counts - number of selected rays of each.
+	v, d, prm - global vertices and directions (3 by n) and parametric distances (n) of all
+		these rays, in the same order.
+	"""
+	from tracer.flat_surface import FlatGeometryManager
+	n = sum(counts)
+	out = N.empty((3, n))
+	starts = N.concatenate(([0], N.cumsum(counts)))
+	kinds = {}
+	for k, g in enumerate(geoms):
+		if not counts[k]:
+			continue
+		method = type(g).get_normals
+		if method is FlatGeometryManager.get_normals:
+			key = 'flat'
+		elif method is GeometryManager.get_normals:
+			key = type(g)
+		else:
+			key = ('own', k)
+		kinds.setdefault(key, []).append(k)
+	for key, members in kinds.items():
+		rays = N.concatenate([N.arange(starts[k], starts[k+1]) for k in members])
+		c = [counts[k] for k in members]
+		F = N.repeat(N.array([geoms[k]._working_frame for k in members]), c, axis=0) # per ray
+		dd = d[:,rays]
+		if key == 'flat':
+			z = F[:,:3,2].T
+			norms = z.copy()
+			norms[:, z[0]*dd[0] + z[1]*dd[1] + z[2]*dd[2] > 0.] *= -1 # FlatGeometryManager.get_normals
+			out[:,rays] = norms
+			continue
+		proxy = None if isinstance(key, tuple) else _per_ray_proxy([geoms[k] for k in members], c)
+		if proxy is None:
+			for k in members:
+				out[:,starts[k]:starts[k+1]] = geoms[k].get_normals()
+			continue
+		# GeometryManager.get_normals, with the frame of each ray
+		R = F[:,:3,:3]
+		mul_t = lambda x: N.stack([R[:,0,j]*x[0] + R[:,1,j]*x[1] + R[:,2,j]*x[2] for j in range(3)])
+		vl = mul_t(v[:,rays] - F[:,:3,3].T)
+		dl = mul_t(dd)
+		normals = type(proxy)._normals_local(proxy, vl + prm[rays]*dl, dl)
+		normals = normals/N.sqrt(N.sum(normals**2, axis=0))
+		normals[:, N.sum(normals*dl, axis=0) > proxy._normal_flip_tol] *= -1.
+		out[:,rays] = N.stack([R[:,i,0]*normals[0] + R[:,i,1]*normals[1] + R[:,i,2]*normals[2] for i in range(3)])
+	return out
+
 class GeometryManager(object):
 	"""
 	Base class of all geometry managers. It owns the coordinate handling of the
@@ -252,7 +346,7 @@ class GeometryManager(object):
 		normals = self._normals_local(v + self._prm*d, d)
 		normals = normals/N.sqrt(N.sum(normals**2, axis=0))
 		normals[:, N.sum(normals*d, axis=0) > self._normal_flip_tol] *= -1.
-		return N.dot(self._working_frame[:3,:3], normals)
+		return _mul(self._working_frame[:3,:3], normals)
 
 	def done(self):
 		"""

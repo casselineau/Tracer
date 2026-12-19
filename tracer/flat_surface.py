@@ -30,7 +30,8 @@ class FlatGeometryManager(GeometryManager):
 		the working bundle, facing the incoming rays.
 		"""
 		z = self._working_frame[:3,2]
-		backside = N.dot(z, self._working_bundle.get_directions()[:,self._idxs]) > 0.
+		d = self._working_bundle.get_directions()[:,self._idxs]
+		backside = z[0]*d[0] + z[1]*d[1] + z[2]*d[2] > 0. # fixed order, see geometry_manager._mul
 		norms = N.repeat(z[:,None], len(backside), axis=1)
 		norms[:,backside] *= -1
 		return norms
