@@ -621,6 +621,14 @@ class RoughRefractive(Refractor):
 		self._materials = [material_1, material_2]
 
 
+def grouped_calls():
+	"""
+	Calls of the optical functions the engine may call once for the hits of all the surfaces sharing
+	them (see shared_optics): outgoing rays in hit order, from the hits only.
+	"""
+	return (Reflector.__call__, Transparent.__call__, LambertianAbsorbant.__call__, Refractor.__call__,
+		Periodic.__call__)
+
 class OpticsCallable(object):
 
 	def __init__(self, optics, *args, **kwargs):
@@ -656,12 +664,16 @@ class AccountedOptics(OpticsCallable):
 		self.count(geometry, rays, selector, new_bundle)
 		return new_bundle
 
-	def count(self, geometry, rays, selector, new_bundle):
-		"""Record a hit, with the outgoing bundle the optical function produced for it."""
+	def count(self, geometry, rays, selector, new_bundle, extras=None):
+		"""
+		Record a hit, with the outgoing bundle the optical function produced for it. extras - the
+		optics attributes passed to the accountants (Accountant.extra), if not the optics' own (the
+		engine's part of a shared function's call, see optics_extras()).
+		"""
+		if extras is None:
+			extras = optics_extras(self._opt, self.accountants)
 		for a in self.accountants:
-			# Extra count() arguments (Accountant.extra) are attributes of the optics; one the optics
-			# does not provide keeps its default.
-			extra = dict((v, getattr(self._opt, v)) for v in a.extra if hasattr(self._opt, v))
+			extra = dict((v, extras[v]) for v in a.extra if v in extras)
 			a.count(geometry=geometry, rays=rays, selector=selector, new_bundle=new_bundle, **extra)
 
 	def with_new_accountants(self):
@@ -677,13 +689,23 @@ class AccountedOptics(OpticsCallable):
 	def get_all_hits(self):
 		return [a.get_data() for a in self.accountants]
 
+def optics_extras(optics, accountants):
+	"""
+	The extra count() arguments (Accountant.extra) of accountants: attributes of the optics, per
+	outgoing ray (None ones and those the optics does not have are left out: the default is kept).
+	"""
+	names = set(v for a in accountants for v in a.extra)
+	return dict((v, getattr(optics, v)) for v in names if getattr(optics, v, None) is not None)
+
 def shared_optics(optics):
 	"""
 	The optical function of a surface's optics if the engine may process the hits of all the
-	surfaces sharing it in one call, else None. That needs an optical function that produces one
-	outgoing ray per hit, in order, from the hits' rays, normals, points and up direction only
-	(Reflector and its presets, Transparent, without an overriding __call__), and optics that do
-	not record per-call state of it (accountant extras).
+	surfaces sharing it in one call, else None. That needs an optical function whose outgoing rays
+	are in hit order (one or more per hit, with their parents), computed from the hits' rays,
+	normals, points and up direction only: Reflector (with or without a medium), Transparent,
+	Refractor (one ray per hit) and Periodic, and their presets that do not override the call
+	(LambertianAbsorbant too). Accountant extras (attenuations) are per outgoing ray: each surface
+	gets its part.
 	"""
 	hook = getattr(type(optics), 'shared_function', None)
 	if hook is not None: # wrappers that know their shared function (backward.wrappers.AdjointOptics)
@@ -692,15 +714,14 @@ def shared_optics(optics):
 		if type(optics).__call__ is not AccountedOptics.__call__:
 			return None
 		model = optics._opt
-		if any(hasattr(model, v) for a in optics.accountants for v in a.extra):
-			return None
 	elif isinstance(optics, OpticsCallable):
 		return None
 	else:
 		model = optics
-	if getattr(model, 'medium', None) is not None: # a volume in front (attenuations): per surface
+	call = type(model).__call__
+	if call is Refractor.__call__ and not model.single_ray: # two rays per hit: per surface (CPU)
 		return None
-	return model if type(model).__call__ in (Reflector.__call__, Transparent.__call__) else None
+	return model if call in grouped_calls() else None
 
 class Accountant(ABC):
 	# Names of the optics attributes passed to count() as keywords, in addition to geometry, rays,
@@ -710,6 +731,9 @@ class Accountant(ABC):
 	# list attributes: the engine may then count the hits of several surfaces sharing an optical
 	# function at once and split the record between their accountants (see split()).
 	splittable = False
+	# What the record's last axis follows: 'hits' (the incident rays, in selector order) or
+	# 'outgoing' (the outgoing rays): the engine splits a group's record accordingly.
+	per = 'hits'
 
 	def split(self, others, starts):
 		"""
@@ -823,6 +847,8 @@ class AttenuationAccountant(Accountant):
 	This optics manager remembers all of the energy attenuated ray by ray.
 	'''
 	extra = ('attenuations',)
+	splittable = True
+	per = 'outgoing'
 
 	def __init__(self):
 		super().__init__()
@@ -884,6 +910,7 @@ class ScatteringAccountant(Accountant):
 	In all iterations, stores the energy that was scattered (here understood as not absorbed) for each ray.
 	'''
 	splittable = True
+	per = 'outgoing'
 
 	def __init__(self):
 		super().__init__()
@@ -1051,6 +1078,8 @@ class HyperspectralAttenuationAccountant(Accountant):
 	recorded for optics without volume attenuation or rays that are not hyperspectral.
 	"""
 	extra = ('spectral_attenuations',)
+	splittable = True
+	per = 'outgoing'
 
 	def __init__(self):
 		super().__init__()
@@ -1060,12 +1089,22 @@ class HyperspectralAttenuationAccountant(Accountant):
 		"""Clear the memory of hits (best done before a new trace)."""
 		self._grids = []
 		self._spectra = []
+		self._counted = False
 
 	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
-		if spectral_attenuations is None or not spectral.is_hyperspectral(new_bundle):
+		self._counted = not (spectral_attenuations is None or not spectral.is_hyperspectral(new_bundle))
+		if not self._counted:
 			return
 		self._grids.append(new_bundle.spectral_grid)
 		self._spectra.append(spectral_attenuations)
+
+	def split(self, others, starts):
+		if not self._counted:
+			return
+		for k, other in enumerate(others):
+			if starts[k+1] > starts[k]:
+				other._grids.append(self._grids[-1])
+				other._spectra.append(self._spectra[-1][:, starts[k]:starts[k+1]])
 
 	def get_data(self):
 		"""
@@ -1096,6 +1135,10 @@ class _GeometrySubset(object):
 
 	def get_normals(self):
 		return self._geometry.get_normals()[:,self._idx]
+
+	def up(self):
+		up = self._geometry.up()
+		return up[:,self._idx] if N.ndim(up) == 2 else up # per hit for the hits of several surfaces
 
 	def __getattr__(self, name):
 		return getattr(self._geometry, name)

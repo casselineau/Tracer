@@ -131,8 +131,14 @@ class TestSharedOptics(unittest.TestCase):
 	def test_what_is_grouped(self):
 		self.assertIsNotNone(oc.shared_optics(oc.Reflective(.1)))
 		self.assertIsNotNone(oc.shared_optics(oc.Transparent()))
-		self.assertIsNone(oc.shared_optics(oc.RefractiveHomogenous(1., 1.5)))
-		self.assertIsNone(oc.shared_optics(oc.LambertianAbsorbant(.1, 1.))) # overrides the call
+		self.assertIsNotNone(oc.shared_optics(oc.RefractiveHomogenous(1., 1.5))) # outgoing rays in hit order
+		self.assertIsNotNone(oc.shared_optics(oc.LambertianAbsorbant(.1, 1.)))
+		self.assertIsNotNone(oc.shared_optics(oc.ScatteringAbsorbantPeriodicBoundary(2., .3, .5, .2)))
+		self.assertIsNone(oc.shared_optics(oc.RefractiveHomogenous(1., 1.5, single_ray=False))) # two rays per hit
+		class Own(oc.Reflector):
+			def __call__(self, geometry, rays, selector):
+				return oc.Reflector.__call__(self, geometry, rays, selector)
+		self.assertIsNone(oc.shared_optics(Own())) # overrides the call
 
 class TestGroupedTrace(unittest.TestCase):
 	def test_same_as_one_call_per_surface(self):
@@ -141,6 +147,53 @@ class TestGroupedTrace(unittest.TestCase):
 		self.assertGreater(ref[0].num_bunds(), 3)
 		self.assertTrue(any(len(r[0]) for r in ref[1] if r is not None)) # receivers were hit
 		assert_same(self, ref, trace(asm, group_optics=True))
+
+	def test_media_same_as_one_call_per_surface(self):
+		"""
+		Plates sharing an absorbing periodic boundary (two outgoing rays per hit, attenuations per
+		outgoing ray): the same ray tree and records grouped or not (no random draws).
+		"""
+		from tracer.periodic import Periodic
+		from tracer.media import Medium
+		shared = oc.accounted(Periodic(.05, Medium(1., attenuation=.4)), 'Location', 'Attenuator', 'Scatterer')
+		mixed = oc.accounted(shared.get_optics(), 'Attenuator') # other accountants: counted per surface
+		rng = N.random.default_rng(6)
+		objs = []
+		for k in range(40):
+			frame = generate_transform(N.r_[1., 0., 0.], rng.uniform(-.3, .3), N.c_[rng.uniform(-2., 2., 2).tolist() + [3. - .12*k]])
+			opt = oc.copy_optical_manager(mixed if k % 9 == 0 else shared)
+			objs.append(AssembledObject(Surface(RectPlateGM(1.5, 1.5), opt), bounds=BoundaryBox([[-.8, -.8, -.3], [.8, .8, .3]]),
+				transform=frame))
+		asm = Assembly(objects=objs)
+		ref = trace(asm, group_optics=False)
+		self.assertTrue(any(len(r[0]) for r in ref[1] if r is not None)) # attenuations recorded
+		assert_same(self, ref, trace(asm, group_optics=True))
+
+	def test_refraction_same_totals(self):
+		"""Glass spheres sharing an absorbing Refractor: the same attenuated energy within its noise."""
+		from tracer.refraction import Refractor
+		from tracer.media import Medium
+		shared = oc.accounted(Refractor((Medium(1.), Medium(1.5, attenuation=.8))), 'Location', 'Attenuator', 'Scatterer')
+		rng = N.random.default_rng(7)
+		objs = [AssembledObject(Surface(SphericalGM(.4), oc.copy_optical_manager(shared)), bounds=BoundaryBox([[-.5]*3, [.5]*3]),
+			transform=generate_transform(N.r_[0., 0., 1.], 0., N.c_[rng.uniform(-2.5, 2.5, 3)])) for k in range(40)]
+		asm = Assembly(objects=objs)
+		tot = []
+		for group in (False, True):
+			N.random.seed(5)
+			e = TracerEngine(asm, loglevel=logging.NOTSET)
+			for s in asm.get_surfaces():
+				s.get_optics_manager().reset()
+			b = rays()
+			b.set_ref_index(N.ones(b.get_num_rays()))
+			e.ray_tracer(b, reps=30, min_energy=1e-9, tree=False, accel=True, group_optics=group)
+			recs = [s.get_optics_manager().get_all_hits() for s in asm.get_surfaces()]
+			for att, out, loc in recs: # per surface: one attenuation and one outgoing ray per hit
+				self.assertEqual(loc.shape[-1], len(att))
+				self.assertEqual(len(att), len(out))
+			tot.append(sum(r[0].sum() for r in recs))
+		self.assertGreater(tot[0], 100.)
+		self.assertLess(abs(tot[1] - tot[0])/tot[0], .03)
 
 	@unittest.skipIf(warp is None, 'warp-lang not installed')
 	def test_warp_grouped_same_as_numpy(self):

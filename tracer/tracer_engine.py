@@ -4,7 +4,7 @@ import numpy as N
 from tracer.ray_bundle import RayBundle, RayBundleView, concatenate_rays
 from tracer.trace_tree import RayTree
 from tracer.accel_tree import KdTree
-from tracer.optics_callables import shared_optics, AccountedOptics
+from tracer.optics_callables import shared_optics, AccountedOptics, optics_extras
 from tracer.geometry_manager import batch_normals
 import time
 import logging
@@ -203,20 +203,28 @@ class TracerEngine():
 					outg = g['model'](hits_geom, bundle, rays)
 			else:
 				outg = g['model'](hits_geom, bundle, rays) # parents: indices in bundle
+			out_starts = self._outgoing_starts(outg, rays, starts)
+			g['out_counts'] = N.diff(out_starts)
 			opts = [surfaces[s].get_optics_manager() for s in members]
 			kinds = [tuple(type(a) for a in o.accountants) if isinstance(o, AccountedOptics) else () for o in opts]
+			accs = [a for o in opts if isinstance(o, AccountedOptics) for a in o.accountants]
+			extras = optics_extras(g['model'], accs) # per outgoing ray (attenuations)
 			if len(set(kinds)) == 1 and all(a.splittable for a in kinds[0]):
 				# The same accountants everywhere, recording per-ray arrays: counted once for the
-				# group, and each surface's part appended to its own accountants.
+				# group, and each surface's part (of its hits or outgoing rays) appended to its own
+				# accountants.
 				for j, cls in enumerate(kinds[0]):
 					acc = cls()
-					acc.count(geometry=hits_geom, rays=bundle, selector=rays, new_bundle=outg)
-					acc.split([o.accountants[j] for o in opts], starts)
+					acc.count(geometry=hits_geom, rays=bundle, selector=rays, new_bundle=outg,
+						**dict((v, extras[v]) for v in cls.extra if v in extras))
+					acc.split([o.accountants[j] for o in opts], out_starts if cls.per == 'outgoing' else starts)
 			else:
 				for k, s in enumerate(members):
 					if kinds[k]:
-						part = RayBundleView(outg, N.arange(starts[k], starts[k+1]))
-						opts[k].count(geoms[k], surfaces[s]._current_bundle, surfaces[s]._selected, part)
+						sl = slice(out_starts[k], out_starts[k+1])
+						part = RayBundleView(outg, N.arange(sl.start, sl.stop))
+						opts[k].count(geoms[k], surfaces[s]._current_bundle, surfaces[s]._selected, part,
+							extras=dict((v, a[..., sl]) for v, a in extras.items()))
 			for s in members:
 				surfaces[s].done()
 			g['record'] = len(record)
@@ -224,17 +232,35 @@ class TracerEngine():
 			weak_ray_pos.append(outg.get_energy() <= min_energy)
 
 	@staticmethod
+	def _outgoing_starts(outg, rays, starts):
+		"""
+		Boundaries of the surfaces' outgoing rays in a group's outgoing bundle (in hit order: the rays
+		of the k-th surface, whose hits are rays[starts[k]:starts[k+1]], are contiguous).
+		"""
+		parents = outg.get_parents()
+		if len(parents) == len(rays) and N.array_equal(parents, rays): # one ray per hit
+			return starts
+		where = N.empty(int(rays.max()) + 1 if len(rays) else 0, dtype=int)
+		where[rays] = N.arange(len(rays))
+		member = N.searchsorted(starts, where[parents], side='right') - 1
+		if N.any(N.diff(member) < 0):
+			raise ValueError('Grouped optics must give their outgoing rays in hit order')
+		return N.concatenate(([0], N.cumsum(N.bincount(member, minlength=len(starts) - 1))))
+
+	@staticmethod
 	def _surface_order(full, weak, record, groups, pieces):
 		"""
 		The concatenated outgoing rays (and weak flags) back in surface order: each group's rays
 		were appended, in surface order within the group, after the other surfaces' rays.
-		pieces - per surface hit, in surface order: (record index, ray count) or (('group', key), count).
+		pieces - per surface hit, in surface order: (record index, ray count) or (('group', key, k), None)
+			for the k-th surface of a group.
 		"""
 		starts = N.concatenate(([0], N.cumsum([r.get_num_rays() for r in record])))
 		next_ray = dict((key, starts[g['record']]) for key, g in groups.items())
 		order = []
 		for where, count in pieces:
 			if isinstance(where, tuple):
+				count = groups[where[1]]['out_counts'][where[2]]
 				first = next_ray[where[1]]
 				next_ray[where[1]] = first + count
 			else:
@@ -429,7 +455,7 @@ class TracerEngine():
 					g['surfaces'].append(surf_idx)
 					g['hits'].append(hits)
 					g['rays'].append(hits if rel is None else rel[hits])
-					pieces.append((('group', id(model)), len(hits)))
+					pieces.append((('group', id(model), len(g['surfaces']) - 1), None))
 					continue # selected and processed with the other surfaces of the group, below
 				surfaces[surf_idx].select_rays(hits, rays_mins[hits if rel is None else rel[hits]])
 				new_outg = surfaces[surf_idx].get_outgoing()
