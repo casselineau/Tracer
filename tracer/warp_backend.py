@@ -356,14 +356,22 @@ def closest_hit(orig: wp.array(dtype=wp.vec3d), dirs: wp.array(dtype=wp.vec3d), 
 		if any_box[0] == 0:
 			any_box[0] = 1 # benign race: every writer writes 1
 		st_node = stack_i()
-		st_min = stack_f()
-		st_max = stack_f()
 		sp = int(0)
 		node = int(0)
+		st_min = stack_f()
+		st_max = stack_f()
 		# Front to back, same branch rules as KdTree.traversal()
 		while True:
-			if best_t < t_min: # every remaining leaf starts beyond the best hit (ties still visited)
-				break
+			if best_t < t_min: # this cell starts beyond the best hit (ties still visited)
+				# The others are checked one by one: a ray in a split plane (0*inf: nan) leaves the
+				# stack unsorted by entry distance.
+				if sp == 0:
+					break
+				sp -= 1
+				node = st_node[sp]
+				t_min = st_min[sp]
+				t_max = st_max[sp]
+				continue
 			f = kd.flag[node]
 			if f != 3:
 				sp_pos = kd.split[node]

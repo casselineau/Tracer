@@ -104,6 +104,28 @@ def rays(seed=1, n=4000):
 	d = N.hstack((d, N.tile(R[:,2:3], (1, m))*rng.choice([-1., 1.], m)))
 	return RayBundle(v, d, energy=N.ones(v.shape[1]))
 
+def stress_rays(kd, shift, n=20000, seed=2):
+	"""Rays from points exactly on the Kd tree's split planes, and from far away, towards the scene."""
+	rng = N.random.default_rng(seed)
+	inner = N.flatnonzero(kd.node_flag < 3)
+	nodes = rng.choice(inner, n)
+	axis = kd.node_flag[nodes].astype(int)
+	v = rng.uniform(-4.5, 4.5, (3, n)) + shift
+	v[axis, N.arange(n)] = kd.node_split[nodes] # on the plane, bitwise
+	d = rng.normal(size=(3, n))
+	kind = rng.integers(0, 6, n)
+	d[axis[kind == 1], N.flatnonzero(kind == 1)] = 0. # in the plane
+	d[:, kind == 2] = 0. # along another axis
+	other = (axis[kind == 2] + 1) % 3
+	d[other, N.flatnonzero(kind == 2)] = rng.choice([-1., 1.], len(other))
+	tiny = N.flatnonzero(kind == 3) # a component below float32's range, or in its subnormals
+	d[axis[tiny], tiny] = rng.choice([1e-300, -1e-300, 1e-40, -1e-40, 1e-45], len(tiny))
+	d /= N.linalg.norm(d, axis=0)
+	far = N.flatnonzero(kind == 4) # from 1e4 away, aimed at the scene
+	target = rng.uniform(-4., 4., (3, len(far))) + shift
+	v[:, far] = target - 1e4*d[:, far]
+	return RayBundle(v, d, energy=N.ones(n))
+
 def devices():
 	return ['cpu'] + (['cuda:0'] if wp.is_cuda_available() else [])
 
@@ -139,6 +161,39 @@ class TestWarpBackend(unittest.TestCase):
 					a, b = self.ref[level], engine.tree[level]
 					for get in ('get_vertices', 'get_directions', 'get_energy') + (('get_parents',) if level else ()):
 						N.testing.assert_array_equal(getattr(b, get)(), getattr(a, get)(), err_msg='level %i %s' % (level, get))
+
+	def test_stress_rays(self):
+		"""
+		The kernel finds the hits of NumPy's traversal (no early exit) on rays made to stress the Kd
+		tree traversal: origins exactly on split planes, with directions random, axis-aligned, in
+		the plane, or with a component that underflows float32; origins far from the scene; and the
+		same in a scene moved far from the origin.
+		"""
+		from tracer.warp_backend import WarpClosestHit
+		for offset in (None, N.r_[1.2e5, -3.4e4, 2.1e3]):
+			if offset is None:
+				asm, kd = self.asm, self.kd
+			else:
+				asm = Assembly(subassemblies=[scene()])
+				asm.set_location(offset)
+				engine = TracerEngine(asm, loglevel=logging.NOTSET)
+				engine.ray_tracer(rays(), reps=1, accel=True)
+				kd = engine.Kd_Tree
+			stress = stress_rays(kd, N.zeros((3, 1)) if offset is None else offset[:,None])
+			engine = TracerEngine(asm, loglevel=logging.NOTSET)
+			surfs = asm.get_surfaces()
+			np_surf, _, np_t = engine._intersect_ray(stress, surfs, kd.traversal(stress)[1])
+			for surf in surfs:
+				surf.done()
+			for dev in devices():
+				with self.subTest(device=dev, offset=offset is not None):
+					ch = WarpClosestHit(surfs, kd, dev)
+					# Rays whose first hit is a surface the kernel supports (or none)
+					sup = (np_surf < 0) | (ch.kinds[N.maximum(np_surf, 0)] >= 0)
+					self.assertGreater((np_surf[sup] >= 0).sum(), len(np_surf)//2) # many hits
+					got = ch.closest_hit(stress)
+					N.testing.assert_array_equal(got[0][sup], np_surf[sup])
+					N.testing.assert_array_equal(got[1][sup], np_t[sup])
 
 	def test_needs_accel(self):
 		engine = TracerEngine(self.asm, loglevel=logging.NOTSET)
