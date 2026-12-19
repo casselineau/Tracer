@@ -438,7 +438,7 @@ class TestRefractive(OpticsTestCase):
 		gm, sel = hit(bund)
 		out = oc.Refractive(StubMaterial(1.), StubMaterial(1.5), single_ray=False)(gm, bund, sel)
 		R = ((1. - 1.5)/(1. + 1.5))**2
-		N.testing.assert_allclose(out.get_energy(), N.r_[R, R, 1. - R, 1. - R])
+		N.testing.assert_allclose(out.get_energy(), N.r_[R, 1. - R, R, 1. - R]) # hit order
 
 	def test_single_ray_reflected_fraction(self):
 		n = 20000

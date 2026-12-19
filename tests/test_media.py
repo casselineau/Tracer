@@ -4,7 +4,6 @@ import numpy as N
 
 from tracer.media import Medium, HenyeyGreenstein, resolve, scatter, attenuate, UNTAGGED
 from tracer.ray_bundle import RayBundle, concatenate_rays
-from tracer import optics_callables as oc
 
 class Glass(object):
 	"""A dispersive material: n(lambda) = 1.5 + 4000/lambda**2 + 1e-6j*lambda."""
@@ -39,7 +38,14 @@ class TestMedium(unittest.TestCase):
 		self.assertIs(Medium(1., scattering=hg), Medium(1., scattering=HenyeyGreenstein(5., .7)))
 		g = Glass()
 		self.assertIs(Medium(g), Medium(g))
-		self.assertIsNot(Medium(g), Medium(Glass())) # materials: by identity
+		self.assertIs(Medium(g), Medium(Glass())) # materials: by class and state
+		class Tabulated(object):
+			def __init__(self, n):
+				self.wl, self.n = N.r_[400., 800.], N.r_[n, n]
+			def m(self, wl):
+				return N.interp(wl, self.wl, self.n)
+		self.assertIs(Medium(Tabulated(1.5)), Medium(Tabulated(1.5)))
+		self.assertIsNot(Medium(Tabulated(1.5)), Medium(Tabulated(1.6)))
 		import pickle
 		self.assertIs(pickle.loads(pickle.dumps(a)), a)
 
@@ -92,62 +98,66 @@ class TestResolve(unittest.TestCase):
 			resolve((Medium(1.), Medium(1., attenuation=5.)), b, N.arange(4))
 
 class TestVolume(unittest.TestCase):
-	def test_scatter_as_before(self):
-		"""Same draws, same scattering points and directions as optics_callables.Scattering."""
-		old = oc.RefractiveScatteringHomogenous(1., 1.5, 2., .5, .7, -.3)
+	def test_scatter(self):
+		"""Scattered fraction 1 - exp(-sigma L), scattering points on the path, mean cosine g (Henyey-Greenstein)."""
 		media = (Medium(1., scattering=HenyeyGreenstein(2., .7)), Medium(1.5, scattering=HenyeyGreenstein(.5, -.3)))
-		b = rays(2000, ref_index=N.where(N.arange(2000) % 3, 1., 1.5))
-		b._create_property('scat_coeff', N.where(N.arange(2000) % 3, 2., .5))
-		sel = N.arange(0, 2000, 2)
-		inters = b.get_vertices(sel) + 3.*b.get_directions(sel)
-		N.random.seed(3)
-		ref, nonscat = old._make_scattering_bundle(b, sel, inters, b.get_directions(sel))
+		n = 200000
+		b = rays(n, ref_index=N.where(N.arange(n) % 2, 1., 1.5))
+		sel = N.arange(n)
+		L = .8
+		inters = b.get_vertices() + L*b.get_directions()
 		N.random.seed(3)
 		side = resolve(media, b, sel)
 		scat, points, dirs, _ = scatter(media, side, b, sel, inters)
-		N.testing.assert_array_equal(scat, ~nonscat)
-		N.testing.assert_array_equal(points, ref.get_vertices())
-		N.testing.assert_array_equal(dirs, ref.get_directions())
+		for k, (sigma, g) in enumerate(((2., .7), (.5, -.3))):
+			these = side == k
+			p = 1. - N.exp(-sigma*L)
+			self.assertLess(abs(scat[these].mean() - p), 5.*N.sqrt(p*(1. - p)/these.sum()))
+			s_k = these[scat]
+			cos = N.sum(dirs[:,s_k]*b.get_directions(sel[scat][s_k]), axis=0)
+			self.assertLess(abs(cos.mean() - g), 5.*cos.std()/N.sqrt(len(cos)))
+		t = N.sum((points - b.get_vertices(sel[scat]))*b.get_directions(sel[scat]), axis=0)
+		self.assertTrue(((t >= 0.) & (t <= L*(1. + 1e-12))).all())
+		N.testing.assert_allclose(N.linalg.norm(dirs, axis=0), 1., rtol=1e-12)
 
-	def check_attenuation(self, old, media, prev, sel, rtol=0.):
+	def attenuated(self, media, prev, sel):
 		new = prev.inherit(sel, vertices=prev.get_vertices(sel) + .3*prev.get_directions(sel), parents=sel)
-		a, b = new.inherit(), new.inherit()
-		old.attenuate(prev, a)
-		lost, spectral_lost = attenuate(media, resolve(media, prev, sel), prev, b)
-		N.testing.assert_allclose(b.get_energy(), a.get_energy(), rtol=rtol, atol=0.)
-		N.testing.assert_allclose(lost, old.attenuations, rtol=0., atol=rtol*N.abs(a.get_energy()).max())
-		if old.spectral_attenuations is not None:
-			N.testing.assert_array_equal(b.get_spectra(), a.get_spectra())
-			N.testing.assert_array_equal(spectral_lost, old.spectral_attenuations)
+		before = new.inherit()
+		lost, spectral_lost = attenuate(media, resolve(media, prev, sel), prev, new)
+		N.testing.assert_allclose(lost, before.get_energy() - new.get_energy(), rtol=1e-12, atol=1e-15)
+		return before, new, spectral_lost, .3
 
-	def test_attenuation_as_before(self):
+	def test_attenuation(self):
 		sel = N.arange(0, 400, 3)
+		first = N.arange(400)[sel] % 2 == 1 # rays in the first medium
 		ref = N.where(N.arange(400) % 2, 1., 1.5)
-		# Grey coefficients
-		old = oc.RefractiveAbsorbantHomogenous(1., 1.5, attenuation_coefficient_1=.5, attenuation_coefficient_2=2.)
-		self.check_attenuation(old, (Medium(1., attenuation=.5), Medium(1.5, attenuation=2.)), rays(400, ref_index=ref), sel)
-		old = oc.RefractiveAbsorbantHomogenous(1., 1.5, attenuation_coefficient_2=2., scaling=10.)
-		self.check_attenuation(old, (Medium(1., scaling=10.), Medium(1.5, attenuation=2., scaling=10.)),
-			rays(400, ref_index=ref), sel)
+		# Grey coefficients (scaled lengths)
+		for scaling in (1., 10.):
+			before, new, _, L = self.attenuated((Medium(1., attenuation=.5, scaling=scaling),
+				Medium(1.5, attenuation=2., scaling=scaling)), rays(400, ref_index=ref), sel)
+			mu = N.where(first, .5, 2.)*scaling
+			N.testing.assert_allclose(new.get_energy(), before.get_energy()*N.exp(-mu*L), rtol=1e-14)
 		# Absorption index, one wavelength per ray
 		refk = N.where(N.arange(400) % 2, 1., 1.5+1e-4j)
-		old = oc.RefractiveAbsorbantHomogenous(1., 1.5+1e-4j)
-		self.check_attenuation(old, (Medium(1.), Medium(1.5+1e-4j)),
+		before, new, _, L = self.attenuated((Medium(1.), Medium(1.5+1e-4j)),
 			rays(400, ref_index=refk, wavelengths=N.full(400, 550.)), sel)
-		# Hyperspectral: per wavelength (absorption index), grey (coefficients). The former code set
-		# the energy of the rays in the clear medium to the integral of their (unchanged) spectra:
-		# the same within rounding.
-		self.check_attenuation(oc.RefractiveAbsorbantHomogenous(1., 1.5+1e-4j), (Medium(1.), Medium(1.5+1e-4j)),
-			hyper(400, ref_index=refk), sel, rtol=1e-14)
-		self.check_attenuation(oc.RefractiveAbsorbantHomogenous(1., 1.5, attenuation_coefficient_2=2.),
-			(Medium(1.), Medium(1.5, attenuation=2.)), hyper(400, ref_index=ref), sel)
-		# Dispersive material, hyperspectral
+		k = N.where(first, 0., 1e-4)
+		N.testing.assert_allclose(new.get_energy(), before.get_energy()*N.exp(-4.*N.pi*k*L/550.), rtol=1e-14)
+		# Hyperspectral: per node (absorption index of a dispersive material), grey (coefficients)
 		g = Glass()
-		old = oc.RefractiveAbsorbant(oc_air(), g)
 		h = hyper(400)
 		grid = h.spectral_grid
 		h.set_ref_index(N.where(N.arange(400) % 2, oc_air().m(grid[:1])[0], g.m(grid[:1])[0]))
-		self.check_attenuation(old, (Medium(oc_air()), Medium(g)), h, sel)
+		before, new, spectral_lost, L = self.attenuated((Medium(oc_air()), Medium(g)), h, sel)
+		T = N.where(first[None,:], 1., N.exp(-4.*N.pi*N.imag(g.m(grid))[:,None]*L/grid[:,None]))
+		N.testing.assert_allclose(new.get_spectra(), before.get_spectra()*T, rtol=1e-14)
+		N.testing.assert_allclose(spectral_lost, before.get_spectra() - new.get_spectra(), atol=1e-15)
+		from tracer import spectral
+		N.testing.assert_allclose(new.get_energy(), spectral.integrate(new.get_spectra(), grid), rtol=1e-13)
+		before, new, _, L = self.attenuated((Medium(1.), Medium(1.5, attenuation=2.)), hyper(400, ref_index=ref), sel)
+		Tg = N.exp(-N.where(first, 0., 2.)*L)
+		N.testing.assert_allclose(new.get_spectra(), before.get_spectra()*Tg, rtol=1e-14)
+		N.testing.assert_allclose(new.get_energy(), before.get_energy()*Tg, rtol=1e-14)
 
 _AIR = None
 def oc_air():

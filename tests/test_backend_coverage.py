@@ -44,6 +44,8 @@ from tracer.paraboloid import Paraboloid, ParabolicDishGM, RectangularParabolicD
 from tracer.ellipsoid import Ellipsoid, EllipsoidGM
 from tracer.quadratic_surface import FlatQuadricSurfaceGM, RectFlatQuadricSurfaceGM
 from tracer.backward.guiding import Guide
+from tracer.refraction import Refractor, Rough
+from tracer.media import Medium, HenyeyGreenstein
 
 try:
 	import warp as wp
@@ -162,6 +164,9 @@ OPTICS = {
 		attenuation_coefficient_2=.3), 'sphere', ('ref', 'scat', 'wl')),
 	'RoughRefractive': (lambda: oc.RoughRefractive(AIR, GLASS, alpha=.2), 'sphere', ('ref', 'wl', 'spec')),
 	'RoughRefractiveHomogenous': (lambda: oc.RoughRefractiveHomogenous(1., 1.5, alpha=.2), 'sphere', ('ref',)),
+	'Refractor': (lambda: Refractor((Medium(1.), Medium(1.5, attenuation=.3)), Rough(.2)), 'sphere', ('ref', 'spec')),
+	'Refractor (smooth, scattering)': (lambda: Refractor((1., Medium(1.5, scattering=HenyeyGreenstein(.5, .5)))),
+		'sphere', ('ref', 'scat')),
 	'LambertianAbsorbant': (lambda: oc.LambertianAbsorbant(.2, .3), 'sphere', ()),
 	'PeriodicBoundary': (lambda: oc.PeriodicBoundary(2.), 'wall', ()),
 	'AbsorbantPeriodicBoundary': (lambda: oc.AbsorbantPeriodicBoundary(2., .3), 'wall', ()),

@@ -210,7 +210,7 @@ class Refractor(object):
 				tags[these] = m.tag
 		props['ref_index'] = ref
 		props['medium_tag'] = tags
-		if any(m.scattering is not None for m in self.media) or prop(rays, 'scat_coeff') is not None:
+		if any(m.scattering is not None for m in self.media): # else the rays keep theirs, as before
 			props['scat_coeff'] = N.array([m.scat_coeff for m in self.media])[side]
 		return rays.inherit(sel, vertices=vertices, direction=dirs, energy=energy, parents=sel, **props)
 

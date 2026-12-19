@@ -23,6 +23,11 @@ def scene_media(surfaces):
 			opts = [bare_optics(o.OpticsCallable_front), bare_optics(o.OpticsCallable_back)]
 		for o in opts:
 			scattering |= isinstance(o, Scattering)
+			media = getattr(o, 'media', None) # tracer.refraction.Refractor (and its presets)
+			if media is not None:
+				scattering |= any(m.scattering is not None for m in media)
+				materials += [m.index for m in media if m.dispersive]
+				continue
 			mats = getattr(o, '_materials', None)
 			if mats is not None and not hasattr(o, '_ref_idxs'):
 				materials += [m for m in mats if dispersion.is_material(m)]

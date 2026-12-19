@@ -46,9 +46,39 @@ class HenyeyGreenstein(object):
 	def __repr__(self):
 		return 'HenyeyGreenstein(%r, g=%r)' % (self.coeff, self.g)
 
+def _value_key(v, depth=0):
+	"""A hashable key of a value of a material's state; None if it cannot be keyed by value."""
+	if isinstance(v, (bool, int, float, complex, str, bytes, type(None))):
+		return v
+	if isinstance(v, N.ndarray):
+		return ('array', v.dtype.str, v.shape, v.tobytes())
+	if isinstance(v, N.generic):
+		return v.item()
+	if isinstance(v, (tuple, list)):
+		keys = tuple(_value_key(x, depth) for x in v)
+		return None if any(k is None and x is not None for k, x in zip(keys, v)) else (type(v).__name__, keys)
+	if isinstance(v, dict):
+		return _value_key(sorted(v.items(), key=lambda kv: repr(kv[0])), depth)
+	if depth < 2 and hasattr(v, '__dict__') and not callable(v):
+		return _state_key(v, depth + 1)
+	return None
+
+def _state_key(obj, depth=0):
+	state = getattr(obj, '__dict__', None)
+	if state is None:
+		return None
+	key = _value_key(state, depth)
+	return None if key is None else (type(obj), key)
+
 def _index_key(index):
+	"""
+	Key of a refractive index: numbers by value; materials (m(wavelengths)) by class and state, so that
+	equal materials created separately (Glass() on each surface) are the same medium; by identity if
+	their state cannot be compared.
+	"""
 	if dispersion.is_material(index):
-		return ('material', id(index))
+		key = _state_key(index)
+		return ('material', id(index)) if key is None else ('material', key)
 	return ('number', complex(index))
 
 class Medium(object):
@@ -175,7 +205,7 @@ def _legacy_side(media, rays, selector):
 				for k, m in enumerate(media):
 					side = N.where((side == -1) & N.isclose(ref, m.m(lam_t), rtol=1e-12, atol=0.), k, side)
 			if N.any(side == -1):
-				raise ValueError('Hyperspectral rays with a ref_index matching neither medium of %r, %r (see '
+				raise ValueError('Hyperspectral rays with a ref_index matching neither material (medium) of %r, %r (see '
 					'tracer.dispersion for the convention in dispersive media): %s' % (a, b, N.unique(ref[side == -1])[:5]))
 			return side
 		return N.where(ref == ma, 0, 1)

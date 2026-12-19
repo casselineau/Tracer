@@ -11,6 +11,8 @@ import numpy as N
 from tracer.array_module import to_numpy
 from tracer.ray_bundle import RayBundle
 from ray_trace_utils.vector_manipulations import rotate_z_to_normal
+from tracer.media import Medium, HenyeyGreenstein
+from tracer.refraction import Refractor, Smooth, SlopeError, Rough
 from ray_trace_utils.sampling import Henyey_Greenstein
 from abc import ABC, abstractmethod
 from itertools import combinations
@@ -368,127 +370,6 @@ class TabulatedBSDF(Reflector):
 			table = brdf.BSDFTable(reflection, transmission)
 		Reflector.__init__(self, 0., table, normals)
 
-class RoughRefractiveHomogenous(object):
-	"""
-	Rough interface between two homogenous transparent media (constant indices n1 and n2): GGX
-	microfacet reflection and refraction (Walter et al. 2007, see brdf.RoughDielectricBSDF). Each ray
-	is reflected or refracted at a sampled microfacet with the Fresnel probability; refracted rays take
-	the other index. Rays sent below the macro-surface on the wrong side by the microsurface are
-	absorbed (energy of inter-reflections between microfacets, not modelled).
-
-	n1, n2 - refractive indices (rays must carry one of them as ref_index).
-	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
-	normals - optional SlopeError of the macro-surface.
-	Hyperspectral rays are accepted: with constant indices the paths do not depend on wavelength.
-	"""
-	def __init__(self, n1, n2, alpha=0.1, G='separable', normals=None):
-		self.model = brdf.RoughDielectricBSDF(n1, n2, alpha, G)
-		self.normals = normals
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-		hit = rf.Hit(geometry, rays, selector)
-		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
-		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
-		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
-		eta_i = N.real(rays.get_ref_index(selector))
-		eta_o = self.model.other_index(eta_i)
-		w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
-		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
-			direction=rf.to_global(t, b, n, w_o), ref_index=N.where(trans, eta_o, eta_i))
-
-def _chunks(n, size):
-	"""Slices covering range(n) in pieces of at most size."""
-	return [slice(i, min(i + size, n)) for i in range(0, n, size)]
-
-class RoughRefractive(object):
-	"""
-	Rough interface between two transparent media given by material callables (optics_callables
-	Refractive): GGX microfacet reflection and refraction as RoughRefractiveHomogenous, with refractive
-	indices depending on wavelength (dispersion).
-
-	Monochromatic rays use the indices at their wavelength. Hyperspectral rays stay hyperspectral:
-	one direction is sampled for the whole spectrum with the indices of a node drawn in proportion
-	to its share of the ray energy, and each node k is weighted f_k |cos theta_o| / p_mix, where
-	f_k is the BSDF with the indices of node k and p_mix the mixture of the nodes' sampling densities
-	(proxy sampling with a mixture proxy, unbiased; see tracer.dispersion). Rays collapsed to one
-	wavelength (by a smooth dispersive interface) are sampled exactly for it.
-
-	Absorption in the media is not modelled (real parts of the indices). The rays' ref_index follows
-	the convention of tracer.dispersion for hyperspectral rays.
-
-	material_1, material_2 - objects with m(wavelengths) (complex refractive index).
-	alpha - GGX roughness (number or function of the incidence angle); G - Smith masking-shadowing form.
-	normals - optional SlopeError of the macro-surface.
-	"""
-	def __init__(self, material_1, material_2, alpha=0.1, G='separable', normals=None):
-		self._materials = [material_1, material_2]
-		self.model = brdf.RoughDielectricBSDF(1., 1.5, alpha, G) # indices given at each call
-		self.normals = normals
-
-	def indices(self, rays, selector):
-		"""
-		Indices of the incident and the other media: (n_wl, n) arrays at the grid nodes for
-		hyperspectral rays, (n,) at the rays' wavelengths otherwise; and the incident media (0 or 1).
-		"""
-		mats = self._materials
-		if spectral.is_hyperspectral(rays):
-			grid = rays.spectral_grid
-			side = dispersion.media(mats, rays.get_ref_index(selector), rays.get_spectra(selector), grid)
-			return dispersion.node_indices(mats, side, grid), dispersion.node_indices(mats, 1 - side, grid), side
-		wl = rays.get_wavelengths(selector)
-		side = dispersion.mono_media(mats, rays.get_ref_index(selector), wl)
-		m = [N.real(N.asarray(mat.m(wl))*N.ones(len(selector))) for mat in mats]
-		return N.where(side == 0, m[0], m[1]), N.where(side == 0, m[1], m[0]), side
-
-	CHUNK = 8192 # rays per evaluation of the per-node quantities (memory: about 30 arrays of chunk x nodes)
-
-	def mixture_pdf(self, theta_i, o, eta_i, eta_o, c):
-		"""Density of the sampled directions o (3, n): sum over the nodes of c_k pdf_k (n,)."""
-		out = N.empty(o.shape[1])
-		for s in _chunks(o.shape[1], self.CHUNK):
-			out[s] = N.sum(c[:,s]*self.model.pdf(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s]), axis=0)
-		return out
-
-	def node_values(self, theta_i, o, eta_i, eta_o):
-		"""BSDF values (n_wl, n) at the directions o (3, n) with each node's indices."""
-		out = N.empty(eta_i.shape)
-		for s in _chunks(o.shape[1], self.CHUNK):
-			out[:,s] = self.model.value(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s])
-		return out
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-		hit = rf.Hit(geometry, rays, selector)
-		normals = hit.normals if self.normals is None else self.normals.perturb(hit.normals)
-		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
-		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(hit.n), cos_i])
-		eta_i, eta_o, side = self.indices(rays, selector)
-		mats = self._materials
-		if not hit.hyperspectral:
-			w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
-			wl = rays.get_wavelengths(selector)
-			out_side = N.where(trans, 1 - side, side)
-			tag = N.where(out_side == 0, mats[0].m(wl), mats[1].m(wl))
-			return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
-				direction=rf.to_global(t, b, n, w_o), ref_index=tag)
-		ray = N.arange(hit.n)
-		c = dispersion.node_probabilities(hit.spectra, hit.grid)
-		k = dispersion.draw_nodes(c)
-		w_o, g, trans = self.model.sample_local(w_i, eta_i[k, ray], eta_o[k, ray])
-		theta_i = N.arccos(N.clip(cos_i, -1., 1.))
-		f = self.node_values(theta_i, w_o, eta_i, eta_o) # (n_wl, n)
-		p = self.mixture_pdf(theta_i, w_o, eta_i, eta_o, c)
-		# samples on the wrong side of the macro-surface (g = 0) are absorbed, as for one wavelength
-		ok = (g > 0.) & (p > 0.)
-		weight = N.where(ok[None,:], f*N.abs(w_o[2])[None,:]/N.where(ok, p, 1.)[None,:], 0.)
-		spectra = hit.spectra*weight
-		out_side = N.where(trans, 1 - side, side)
-		return rf.outgoing(hit, weight, vertices=geometry.get_intersection_points_global(),
-			direction=rf.to_global(t, b, n, w_o), ref_index=dispersion.tags(mats, out_side, spectra, hit.grid))
-
 class PeriodicBoundary(object):
 	'''
 	The ray intersections incident on the surface are translated by a given period in the direction of the surface normal, creating a perdiodic boundary condition.
@@ -547,207 +428,6 @@ def _fresnel_nodes(cos_i, n1, n2):
 		Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
 		R = N.real((Rs + Rp)/2.)
 	return N.where(tir, 1., R)
-
-class Refractive(object):
-	"""
-	Represents the optics of a surface bordering media with refractive indices defined by a material callable form the optical_constants module on each side. The specific index in which a
-	refracted ray moves is determined by toggling between the two possible materials.
-
-	Hyperspectral rays: reflected (keeping their spectrum, the reflected direction being the same
-	for every wavelength) or refracted, then collapsed to one wavelength of their grid (drawn in
-	proportion to its share of the transmitted energy, unbiased): see _hyperspectral_refraction and
-	tracer.dispersion (also for the ref_index of hyperspectral rays in dispersive media).
-	"""
-
-	def __init__(self, material_1, material_2, single_ray=True, sigma=None):
-		"""
-		Arguments:
-		material_1, material_2 - Material classes from the optical_constants module.
-								The ray-bundles declared need to have a starting refractive index associated to the rays.
-		single_ray - if True, only simulate a reflected or a refracted ray.
-		"""
-		materials = [material_1, material_2]
-		self._materials = materials
-		self._single_ray = single_ray
-		self._sigma = sigma
-
-	def toggle_ref_idx(self, m1, wavelengths):
-		"""
-		Determines which refractive index to use based on the refractive index
-		rays are currently travelling through.
-
-		Arguments:
-		current - an array of the material name strings
-
-		Returns:
-		An array of length(n) with the material index in self._materials to use for each ray.
-		"""
-		mat_0 = self._materials[0].m(wavelengths)
-		return N.where(m1 == mat_0, self._materials[1].m(wavelengths), mat_0)
-
-	def _get_ray_data(self, rays, selector):
-		"""
-		Directions, wavelengths, refractive index of the medium the rays are in, and energies.
-		Hyperspectral rays: placeholders for the wavelengths and indices, which are per node; they are
-		reflected or refracted by _hyperspectral_refraction (see _make_refraction_bundle).
-		"""
-		self._poly = spectral.is_hyperspectral(rays)
-		if self._poly:
-			n = len(selector)
-			return rays.get_directions(selector), N.full(n, N.nan), N.zeros(n, dtype=complex), rays.get_energy(selector)
-		return rays.get_directions(selector), rays.get_wavelengths(selector), rays.get_ref_index(selector), rays.get_energy(selector)
-
-	def _get_geom_data(self, geometry):
-		return geometry.get_normals(), geometry.get_intersection_points_global()
-
-	def _refract_dirs(self, normals, m1, wavelengths, directions):
-		"""
-		Refraction directions. Returns refr (rays not totally reflected), their directions, the index
-		of the medium entered and the normals used (with slope errors if sigma is given).
-		"""
-		if self._sigma is not None:
-			normals = rf.SlopeError(self._sigma).perturb(normals)
-		# determine indices of refraction on both sides of the intersections
-		m2 = self.toggle_ref_idx(m1, wavelengths)
-		refr, out_dirs = optics.refractions(N.real(m1), N.real(m2), directions, normals)
-		return refr, out_dirs, m2, normals
-
-	def _make_output_refraction_bundles(self, inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2, m1=None):
-		# The output bundle is generated by stacking together the reflected and
-		# refracted rays in that order.
-		kw = lambda mask, reflected: {}
-		allr = N.ones(len(selector), dtype=bool)
-		if self._single_ray:
-			# Draw probability of reflection or refraction out of the reflected energy of refraction events:
-			refl = N.random.uniform(size=R.shape) <= R
-			# reflected rays are TIR OR rays selected to go to reflection
-			sel_refl = selector[refl] # indices of the rays in the incoming bundle
-			sel_refr = selector[~refl]
-			dirs_refr = N.zeros((3, len(selector)))
-			dirs_refr[:, refr] = out_dirs
-			dirs_refr = dirs_refr[:, ~refl]
-			reflected_rays, refracted_rays = None, None
-			if len(sel_refl)>0:
-				reflected_rays = rays.inherit(sel_refl, vertices=inters[:, refl],
-					direction=optics.reflections(directions[:, refl], normals[:, refl]),
-					energy=energy[refl], parents=selector[refl], **kw(refl, True))
-			if len(sel_refr)>0:
-				refracted_rays = rays.inherit(sel_refr, vertices=inters[:, ~refl],
-					direction=dirs_refr, parents=selector[~refl], energy=energy[~refl], ref_index=m2[~refl], **kw(~refl, False))
-			# R independent of wavelength here (hyperspectral rays in dispersive media: see
-			# _hyperspectral_refraction): the chosen branch carries the whole spectrum unchanged.
-		else:
-			reflected_rays = rays.inherit(selector, vertices=inters,
-				direction=optics.reflections(directions, normals), energy=energy*R, parents=selector, **kw(allr, True))
-			scale_spectra(reflected_rays, R)
-			refracted_rays = rays.inherit(selector[refr], vertices=inters[:, refr],
-				direction=out_dirs, parents=selector[refr], energy=energy[refr]*(1. - R[refr]), ref_index=m2[refr], **kw(refr, False))
-			scale_spectra(refracted_rays, 1. - R[refr])
-		return reflected_rays, refracted_rays
-
-	def _hyperspectral_refraction(self, normals, inters, rays, directions, selector):
-		"""
-		Hyperspectral rays at a dispersive interface (unbiased, see tracer.dispersion). The Fresnel
-		reflectance R_k is computed at every node k (1 where node k is totally reflected). The
-		reflected direction is the same for every wavelength, so reflected rays keep their spectrum;
-		only the refracted ones are collapsed to one node.
-		- single_ray: reflection with probability P = sum(w S R)/sum(w S) (the ray's reflected energy
-		  share); reflected spectra S R/P, refracted ones S (1 - R)/(1 - P) then collapsed. The rays
-		  keep their energy.
-		- otherwise: both, with spectra S R and S (1 - R) (the latter collapsed).
-		For a collapsed ray (one node) this is the monochromatic Fresnel choice at its wavelength.
-		"""
-		mats, grid = self._materials, rays.spectral_grid
-		S = rays.get_spectra(selector)
-		n, K = len(selector), len(grid)
-		side = dispersion.media(mats, rays.get_ref_index(selector), S, grid)
-		mk = [N.asarray(m.m(grid))*N.ones(K, dtype=complex) for m in mats]
-		def indices(nodes, rays_):
-			"""Indices of the media in and out at the given nodes of the given rays (broadcast)."""
-			s0 = side[rays_] == 0
-			return N.where(s0, mk[0][nodes], mk[1][nodes]), N.where(s0, mk[1][nodes], mk[0][nodes])
-		if self._sigma is not None:
-			normals = rf.SlopeError(self._sigma).perturb(normals)
-		cos_i = N.abs(N.sum(directions*normals, axis=0))
-		# A collapsed ray (one node j) needs only R_j: then P = R_j, and its reflected (S R/P) and
-		# refracted (S (1 - R)/(1 - P)) spectra are S itself. Other rays: R at every node, in chunks
-		# that bound the (K, chunk) temporaries.
-		j1 = dispersion.single_node(S)
-		one, many = N.flatnonzero(j1 >= 0), N.flatnonzero(j1 < 0)
-		P = N.ones(n)
-		R1 = N.ones(len(one))
-		if len(one):
-			R1 = _fresnel_nodes(cos_i[one], *indices(j1[one], one))
-			P[one] = R1
-		Rm = N.ones((K, len(many)))
-		w = dispersion.trapezoid(grid)[:,None]
-		for c0 in range(0, len(many), 8192):
-			c = many[c0:c0 + 8192]
-			Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(N.arange(K)[:,None], c[None,:]))
-		if len(many):
-			Sm = S[:, many]
-			E = N.sum(w*Sm, axis=0)
-			P[many] = N.where(E > 0., N.sum(w*Sm*Rm, axis=0)/N.where(E > 0., E, 1.), 1.)
-		u = dispersion.strata(rays, selector)
-		# per-ray factors of the reflected and refracted spectra: a scalar per collapsed ray, a
-		# column per other ray
-		f_refl, f_refr = N.ones((K, n)), N.ones((K, n))
-		if self._single_ray:
-			refl = N.random.uniform(size=n) < P
-			if len(many):
-				Pm = P[many]
-				f_refl[:, many] = Rm/N.where(Pm > 0., Pm, 1.)
-				f_refr[:, many] = (1. - Rm)/N.where(Pm < 1., 1. - Pm, 1.)
-			trans = ~refl
-		else:
-			refl = N.ones(n, dtype=bool)
-			f_refl[:, one] = R1; f_refr[:, one] = 1. - R1
-			f_refl[:, many] = Rm; f_refr[:, many] = 1. - Rm
-			trans = N.any(f_refr*S > 0., axis=0)
-		S_refl = S[:, refl]*f_refl[:, refl]
-		S_refr = S[:, trans]*f_refr[:, trans]
-		reflected_rays = refracted_rays = None
-		if refl.any():
-			S_refl = S_refl.astype(S.dtype, copy=False)
-			reflected_rays = rays.inherit(selector[refl], vertices=inters[:, refl],
-				direction=optics.reflections(directions[:, refl], normals[:, refl]),
-				energy=spectral.integrate(S_refl, grid), parents=selector[refl], spectra=S_refl)
-		if trans.any():
-			j, S_col = dispersion.collapse(S_refr.astype(S.dtype, copy=False), grid, None if u is None else u[trans])
-			n1, n2 = indices(j, N.flatnonzero(trans))
-			refr, dirs = optics.refractions(N.real(n1), N.real(n2), directions[:, trans], normals[:, trans])
-			# the drawn node has 1 - R > 0: it refracts
-			assert refr.all()
-			refracted_rays = rays.inherit(selector[trans], vertices=inters[:, trans], direction=dirs,
-				energy=spectral.integrate(S_col, grid), parents=selector[trans], ref_index=n2, spectra=S_col)
-		return reflected_rays, refracted_rays
-
-	def _make_refraction_bundle(self, geometry, normals, inters, rays, directions, wavelengths, m1, energy, selector):
-		if getattr(self, '_poly', False):
-			return self._hyperspectral_refraction(normals, inters, rays, directions, selector)
-		# Compute refraction directions
-		refr, out_dirs, m2, normals = self._refract_dirs(normals, m1, wavelengths, directions)
-		R = N.ones(len(wavelengths))
-		R[refr] = optics.fresnel(directions[:, refr], normals[:, refr], m1[refr], m2[refr])
-		# Make output bundle
-		return self._make_output_refraction_bundles(inters, directions, normals, energy, rays, selector, refr, out_dirs, R, m2, m1)
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-		# get geometry data
-		normals, inters = self._get_geom_data(geometry)
-		# get ray data:
-		directions, wavelengths, m1, energy = self._get_ray_data(rays, selector)
-		reflected_rays, refracted_rays = self._make_refraction_bundle(geometry, normals, inters, rays, directions, wavelengths, m1, energy, selector)
-		if reflected_rays is None:
-			outg = refracted_rays
-		elif refracted_rays is None:
-			outg = reflected_rays
-		else:
-			outg = reflected_rays + refracted_rays
-		return outg
-
 
 class Absorbant(object):
 
@@ -853,40 +533,6 @@ class LambertianAbsorbant(Lambertian, Absorbant):
 		outg.set_energy(outg.get_energy()*(1.-self._absorptivity))
 		scale_spectra(outg, 1.-self._absorptivity)
 		return outg
-
-class RefractiveAbsorbant(Refractive, Absorbant):
-	'''
-	Same as RefractiveHomogenous but with absoption in the medium. This is an approximation where we only consider attenuation in the medium but not its influence on the fresnel coefficients.
-	'''
-
-	def __init__(self, material_1, material_2, single_ray=True, sigma=None, attenuation_coefficient_1=None, attenuation_coefficient_2=None, scaling=1.):
-		"""
-		Arguments:
-		material_1, material_2 - Material classes from the optical_constants module.
-								The ray-bundles declared need to have a starting material associated to the rays, using the same strings.
-		single_ray - if True, only simulate a reflected or a refracted ray.
-		"""
-		Refractive.__init__(self, material_1, material_2, single_ray, sigma)
-		Absorbant.__init__(self, self._coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling)
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-		# get geometry data
-		normals, inters = self._get_geom_data(geometry)
-		# get ray data:
-		directions, wavelengths, m1, energy = self._get_ray_data(rays, selector)
-		reflected_rays, refracted_rays = self._make_refraction_bundle(geometry, normals, inters, rays, directions, wavelengths, m1, energy, selector)
-		if reflected_rays is None:
-			outg = refracted_rays
-		elif refracted_rays is None:
-			outg = reflected_rays
-		else:
-			outg = reflected_rays + refracted_rays
-		# Compute attenuation in current medium:
-		self.attenuate(rays, outg)
-		return outg
-
 
 class Scattering(object):
 
@@ -1061,198 +707,136 @@ class ScatteringAbsorbantPeriodicBoundary(ScatteringPeriodicBoundary, Absorbant)
 		return outg
 
 
+# The former refractive classes: presets of tracer.refraction.Refractor with their arguments. -------
+
+def _interface(sigma):
+	return Smooth() if sigma is None else SlopeError(sigma)
+
+def _coefficients(attenuation_coefficients):
+	"""Former attenuation_coefficients (None, one for both media, or one per medium) as a pair."""
+	if attenuation_coefficients is None:
+		return None, None
+	a = N.atleast_1d(N.array(attenuation_coefficients, dtype=float))
+	return (a[0], a[0]) if len(a) == 1 else (a[0], a[1])
+
+def _pair(attenuation_coefficient_1, attenuation_coefficient_2):
+	"""Former pair of arguments: neither given, from the indices' k; else a missing one is a clear medium."""
+	if attenuation_coefficient_1 is None and attenuation_coefficient_2 is None:
+		return None, None
+	return tuple(0. if a is None else a for a in (attenuation_coefficient_1, attenuation_coefficient_2))
+
+def _media(indices, attenuations=(None, None), scattering=(None, None), scaling=1.):
+	return tuple(Medium(i, attenuation=a, scattering=s, scaling=scaling) for i, a, s in zip(indices, attenuations, scattering))
+
+class Refractive(Refractor):
+	"""
+	Smooth interface between two media given by material callables (objects with m(wavelengths), the
+	complex refractive index): Fresnel reflection or refraction. Preset of tracer.refraction.Refractor;
+	the absorption in the media (k) is not modelled (RefractiveAbsorbant does).
+
+	material_1, material_2 - the materials (order does not matter).
+	single_ray - if True, one ray per hit, reflected or refracted; else both, weighted.
+	sigma - optional slope error (radians) of the normals.
+	"""
+	def __init__(self, material_1, material_2, single_ray=True, sigma=None):
+		self._init(_media((material_1, material_2)), single_ray, sigma, attenuating=False)
+		self._materials = [material_1, material_2]
+
+	def _init(self, media, single_ray, sigma, attenuating=True):
+		Refractor.__init__(self, media, _interface(sigma), single_ray)
+		self._single_ray, self._sigma = single_ray, sigma
+		if not attenuating:
+			self.attenuating = False
+
+class RefractiveAbsorbant(Refractive, Absorbant):
+	"""
+	Refractive with absorption in the media: grey coefficients (1/m, a missing one is a clear medium),
+	or if neither is given the materials' k per wavelength. scaling - length unit of the scene in m
+	(applied to the media's coefficients).
+	"""
+	def __init__(self, material_1, material_2, single_ray=True, sigma=None, attenuation_coefficient_1=None,
+			attenuation_coefficient_2=None, scaling=1.):
+		self._init(_media((material_1, material_2), _pair(attenuation_coefficient_1, attenuation_coefficient_2),
+			scaling=scaling), single_ray, sigma)
+		self._materials = [material_1, material_2]
+
 class RefractiveScattering(Refractive, Scattering):
-	'''
-	Same as RefractiveHomogenous but with scattering in the medium.
-
-	On interaction:
-	1 - check if thee is any scattering
-		1 - a) if scattering, perform the calculation of the scattering directions using H-G.
-	2 - If there is some non-scattered light, it reaches a surface
-		2 - a) Evaluate the refraction at that surface: rays can totally internally reflect
-		or refract
-		2 - b) If refraction event, choose whether to reflect or refract out of the surface
-		based on a random number
-	3 - regroup rays and output bundle
-
-	Currently scattering is handled using a scattering coefficient and a Henyey-Greenstein phase function.
-
-	Arguments:
-	n1, n2 - scalars representing the homogenous refractive index on each
-			side of the surface (order doesn't matter).
-	s_c1, s_c2 - Scattering coefficients of medium 1 and medium 2 in m-1
-	g_HG - asymmetry factor for the Henyey-Greenstein phase function, from -1 to 1. 0 is anisotropic scattering.
-	'''
-
+	"""
+	Refractive with scattering in the media: coefficients s_c1, s_c2 (1/m) and Henyey-Greenstein phase
+	functions of asymmetry g_HG_1, g_HG_2. Rays scattered before reaching the surface stay in their
+	medium.
+	"""
 	def __init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, single_ray=True, sigma=None):
-		Refractive.__init__(self, material_1, material_2, single_ray, sigma)
-		Scattering.__init__(self, s_c1, s_c2, g_HG_1, g_HG_2)
-
-	def __call__(self, geometry, rays, selector):
-		if len(selector) == 0:
-			return RayBundle().empty_bund()
-		# get geometry data
-		normals, inters = self._get_geom_data(geometry)
-		# get ray data:
-		directions, wavelengths, m1, energy = self._get_ray_data(rays, selector)
-		# make scattering bundle:
-		scattered_rays, nonscat = self._make_scattering_bundle(rays, selector, inters, directions)
-		# Hyperspectral rays: the scattered rays keep their spectra (the scattering coefficient and
-		# phase function do not depend on wavelength); the others are reflected or refracted below.
-
-		hits = nonscat.any()
-		scat = scattered_rays is not None
-
-		output_bundle = 0
-		if scat:
-			output_bundle = scattered_rays
-		# if any ray is not scattered:
-		if hits:
-			reflected_rays, refracted_rays = self._make_refraction_bundle(geometry, normals[:,nonscat], inters[:,nonscat], rays, directions[:,nonscat], wavelengths[nonscat], m1[nonscat], energy[nonscat], selector[nonscat])
-
-			if reflected_rays is not None:
-				# Back in the same medium: any remaining path length to scattering is used up.
-				reflected_rays.set_scat_coeff(N.real(reflected_rays.get_scat_coeff()))
-				if output_bundle != 0:
-					output_bundle +=  reflected_rays
-				else:
-					output_bundle = reflected_rays
-
-			if refracted_rays is not None:
-				refracted_rays.set_scat_coeff(self.toggle_scattering_coefficients(refracted_rays.get_scat_coeff()))
-				if output_bundle != 0:
-					output_bundle +=  refracted_rays
-				else:
-					output_bundle = refracted_rays
-
-		return output_bundle
+		self._init(_media((material_1, material_2), scattering=(HenyeyGreenstein(s_c1, g_HG_1),
+			HenyeyGreenstein(s_c2, g_HG_2))), single_ray, sigma, attenuating=False)
+		self._materials = [material_1, material_2]
 
 class RefractiveScatteringAbsorbant(RefractiveScattering, Absorbant):
-	def __init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, attenuation_coefficient_1=None, attenuation_coefficient_2=None, single_ray=True, sigma=None, scaling=1.):
-		RefractiveScattering.__init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, single_ray, sigma)
-		Absorbant.__init__(self, self._coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling)
-
-	def __call__(self, geometry, rays, selector):
-		out_rays = super().__call__(geometry, rays, selector)
-		self.attenuate(rays, out_rays)
-		return out_rays
+	"""
+	RefractiveScattering with absorption in the media (as RefractiveAbsorbant). scaling applies to
+	the scattering coefficients too (the former class scaled only the attenuation).
+	"""
+	def __init__(self, material_1, material_2, s_c1, s_c2, g_HG_1, g_HG_2, attenuation_coefficient_1=None,
+			attenuation_coefficient_2=None, single_ray=True, sigma=None, scaling=1.):
+		self._init(_media((material_1, material_2), _pair(attenuation_coefficient_1, attenuation_coefficient_2),
+			(HenyeyGreenstein(s_c1, g_HG_1), HenyeyGreenstein(s_c2, g_HG_2)), scaling), single_ray, sigma)
+		self._materials = [material_1, material_2]
 
 class RefractiveHomogenous(Refractive):
-	"""
-	Represents the optics of a surface bordering homogenous media with
-	constant refractive index on each side. The specific index in which a
-	refracted ray moves is determined by toggling between the two possible
-	indices.
-	"""
-
+	"""Refractive between media of constant refractive indices n1, n2 (order does not matter)."""
 	def __init__(self, n1, n2, single_ray=True, sigma=None):
-		"""
-		Arguments:
-		n1, n2 - scalars representing the homogenous refractive index on each
-			side of the surface (order doesn't matter).
-		single_ray - if True, only simulate a reflected or a refracted ray.
-		"""
+		self._init(_media((n1, n2)), single_ray, sigma, attenuating=False)
 		self._ref_idxs = (n1, n2)
-		Refractive.__init__(self, n1, n2, single_ray=single_ray, sigma=sigma)
-
-	def toggle_ref_idx(self, current, wavelengths=None):
-		"""
-		Determines which refractive index to use based on the refractive index
-		rays are currently travelling through.
-
-		Arguments:
-		current - an array of the refractive indices of the materials each of
-			the rays in a ray bundle is travelling through.
-		wavelengths - here for compatibilty with subclass methods inherited
-
-		Returns:
-		An array of length(n) with the index to use for each ray.
-		"""
-		return N.where(current == self._ref_idxs[0],
-					   self._ref_idxs[1], self._ref_idxs[0])
-					   
-	def _get_ray_data(self, rays, selector):
-		return rays.get_directions(selector), N.ones(len(selector)), rays.get_ref_index(selector), rays.get_energy(selector)
-
 
 class RefractiveAbsorbantHomogenous(RefractiveHomogenous, Absorbant):
-	'''
-	Same as RefractiveHomogenous but with absoption in the medium. This is an approximation
-	where we only consider attenuation in the medium but not its influence on the fresnel coefficients.
-	There is WIP to add this small efect in the optics module.
-	'''
-	def __init__(self, m1, m2, single_ray=True, sigma=None, attenuation_coefficient_1=None, attenuation_coefficient_2=None, scaling=1.):
-		"""
-		Arguments:
-		m1, m2 - scalars representing the homogenous complex refractive index on each
-			side of the surface (order doesn't matter).
-		single_ray - if True, refraction or reflection is decided for each ray
-			    based on the amount of reflection coefficient and only a single
-			    ray is launched in the next bundle. Otherwise, the ray is split into
-			    two in the next bundle.
-		"""
-		RefractiveHomogenous.__init__(self, m1, m2, single_ray, sigma)
-		Absorbant.__init__(self, self._coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling)
-
-	def __call__(self, geometry, rays, selector):
-		out_rays = RefractiveHomogenous.__call__(self, geometry, rays, selector)
-		self.attenuate(rays, out_rays)
-		return out_rays
+	"""
+	RefractiveHomogenous with absorption in the media: grey coefficients, or if neither is given the
+	imaginary parts of the (complex) indices m1, m2 at the rays' wavelengths. Absorption does not
+	change the Fresnel coefficients (real parts).
+	"""
+	def __init__(self, m1, m2, single_ray=True, sigma=None, attenuation_coefficient_1=None,
+			attenuation_coefficient_2=None, scaling=1.):
+		self._init(_media((m1, m2), _pair(attenuation_coefficient_1, attenuation_coefficient_2), scaling=scaling),
+			single_ray, sigma)
+		self._ref_idxs = (m1, m2)
 
 class RefractiveTransmissiveHomogenous(RefractiveHomogenous, Absorbant):
-	'''
-	Same as RefractiveHomogenous but with absoption in the medium. This is an approximation
-	where we only consider attenuation in the medium but not its influence on the fresnel coefficients.
-	There is WIP to add this small efect in the optics module.
-	'''
+	"""RefractiveHomogenous with grey absorption: attenuation_coefficients, one for both media or a pair."""
 	def __init__(self, n1, n2, attenuation_coefficients, single_ray=True, sigma=None, scaling=1.):
-		"""
-		Arguments:
-		m1, m2 - scalars representing the homogenous complex refractive index on each
-			side of the surface (order doesn't matter).
-		single_ray - if True, refraction or reflection is decided for each ray
-			    based on the amount of reflection coefficient and only a single
-			    ray is launched in the next bundle. Otherwise, the ray is split into
-			    two in the next bundle.
-		"""
-		RefractiveHomogenous.__init__(self, n1, n2, single_ray, sigma)
-		Absorbant.__init__(self, scaling=scaling, attenuation_coefficients=attenuation_coefficients)
-
-	def __call__(self, geometry, rays, selector):
-		out_rays = RefractiveHomogenous.__call__(self, geometry, rays, selector)
-		self.attenuate(rays, out_rays)
-		return out_rays
+		self._init(_media((n1, n2), _coefficients(attenuation_coefficients), scaling=scaling), single_ray, sigma)
+		self._ref_idxs = (n1, n2)
 
 class RefractiveScatteringHomogenous(RefractiveHomogenous, Scattering):
-	'''
-	Same as RefractiveHomogenous but with sacttering in the medium.
-
-	On interaction:
-	1 - check if thee is any scattering
-		1 - a) if scattering, perform the calculation of teh scattering directions using H-G.
-	2 - If there is some non-scatterred light, it reaches a surface
-		2 - a) Evaluate the refraction at that surface: rays can totally internally reflect
-		or refract
-		2 - b) If refraction event, choose wether to reflect or refract out of the surfcae
-		based on a random number
-	3 - regroup rays and output bundle
-
-	Currently scattering is handled using a scattering coefficient and a Henyey-Greenstein phase function.
-
-	Arguments:
-	n1, n2 - scalars representing the homogenous refractive index on each
-			side of the surface (order doesn't matter).
-	s_c1, s_c2 - Scattering coefficients of medium 1 and medium 2 in m-1
-	g_HG - asymmetry factor for the Henyey-Greenstein phase function, from -1 to 1. 0 is anisotropic scatter ing.
-	'''
-
+	"""RefractiveScattering between media of constant refractive indices n1, n2."""
 	def __init__(self, n1, n2, s_c1, s_c2, g_HG_1, g_HG_2, single_ray=True, sigma=None):
-		RefractiveHomogenous.__init__(self, n1, n2, single_ray, sigma)
-		Scattering.__init__(self, s_c1, s_c2, g_HG_1, g_HG_2)
+		self._init(_media((n1, n2), scattering=(HenyeyGreenstein(s_c1, g_HG_1), HenyeyGreenstein(s_c2, g_HG_2))),
+			single_ray, sigma, attenuating=False)
+		self._ref_idxs = (n1, n2)
 
-	def __call__(self, geometry, rays, selector):
-		return RefractiveScattering.__call__(self, geometry, rays, selector)
+class RoughRefractiveHomogenous(Refractor):
+	"""
+	Rough interface between media of constant indices n1, n2: GGX microfacet reflection and refraction
+	(Walter et al. 2007, brdf.RoughDielectricBSDF), one ray per hit. Rays sent below the macro-surface
+	on the wrong side are absorbed (inter-reflections between microfacets, not modelled).
+	alpha - roughness (number or function of the incidence angle); G - Smith masking-shadowing form;
+	normals - optional SlopeError of the macro-surface. Preset of tracer.refraction.Refractor.
+	"""
+	def __init__(self, n1, n2, alpha=0.1, G='separable', normals=None):
+		Refractor.__init__(self, _media((n1, n2)), Rough(alpha, G, normals))
+		self.attenuating = False
+		self._ref_idxs = (n1, n2)
 
+class RoughRefractive(Refractor):
+	"""
+	RoughRefractiveHomogenous between media given by material callables (dispersion): monochromatic
+	rays use the indices at their wavelength; hyperspectral rays keep their spectrum, with one
+	direction sampled for the whole spectrum from a mixture of the nodes' densities (see
+	tracer.dispersion). Absorption in the media is not modelled.
+	"""
+	def __init__(self, material_1, material_2, alpha=0.1, G='separable', normals=None):
+		Refractor.__init__(self, _media((material_1, material_2)), Rough(alpha, G, normals))
+		self.attenuating = False
+		self._materials = [material_1, material_2]
 
 
 class OpticsCallable(object):

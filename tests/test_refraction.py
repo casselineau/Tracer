@@ -1,4 +1,4 @@
-"""Refractor (tracer.refraction) against the former refractive classes, ray by ray with the same random draws."""
+"""Refractor (tracer.refraction): the former refractive classes (now its presets, bitwise the same as the former code when replaced) against Refractor built from media, ray by ray with the same random draws."""
 import unittest
 import numpy as N
 

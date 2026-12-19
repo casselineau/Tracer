@@ -76,18 +76,20 @@ class TestRefractiveHomogenous(unittest.TestCase):
         
         correct_pts = N.zeros((3,4))
         correct_pts[:2,0] = 1
-        correct_pts = N.hstack((correct_pts[:,selector], correct_pts[:,selector]))
+        # outgoing rays in hit order: reflected then refracted for each hit
+        order = N.argsort(N.tile(selector, 2), kind='stable')
+        correct_pts = N.hstack((correct_pts[:,selector], correct_pts[:,selector]))[:,order]
         N.testing.assert_array_equal(outg.get_vertices(), correct_pts)
         
         norm = N.c_[gm.get_normals()[:,0]]
         correct_refl_cos = -(dir*norm).sum(axis=0)[selector]
         correct_refr_cos = -N.sqrt(1 - (1./1.5)**2*(1 - correct_refl_cos**2))
         outg_cos = (outg.get_directions()*norm).sum(axis=0)
-        N.testing.assert_array_equal(outg_cos, N.r_[correct_refl_cos, correct_refr_cos])
+        N.testing.assert_array_equal(outg_cos, N.r_[correct_refl_cos, correct_refr_cos][order])
         
-        N.testing.assert_array_equal(outg.get_energy().reshape(2,-1).sum(axis=0), \
+        N.testing.assert_array_equal(outg.get_energy().reshape(-1,2).sum(axis=1), \
             N.r_[100, 200, 400]) # reflection and refraction sum to 100%
-        N.testing.assert_array_equal(outg.get_parents(), N.tile(selector, 2))
+        N.testing.assert_array_equal(outg.get_parents(), N.repeat(selector, 2))
     
     def test_TIR(self):
         dir = N.c_[[0, N.cos(N.pi/180), -N.sin(N.pi/180)]]
