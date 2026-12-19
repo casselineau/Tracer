@@ -3,6 +3,7 @@ import unittest
 import numpy as N
 
 from tracer.media import Medium, HenyeyGreenstein, resolve, scatter, attenuate, UNTAGGED
+from tracer import optics_callables as oc
 from tracer.ray_bundle import RayBundle, concatenate_rays
 
 class Glass(object):
@@ -171,3 +172,85 @@ def oc_air():
 
 if __name__ == '__main__':
 	unittest.main()
+
+class TestSurfaces(unittest.TestCase):
+	"""Opaque and periodic surfaces with a medium; sensors in a medium; a trace through media."""
+	def setUp(self):
+		from tests.test_refraction import Geom
+		self.Geom = Geom
+
+	def run_both(self, a, b, bund, sel):
+		g = self.Geom(bund, sel)
+		N.random.seed(4)
+		out_a = a(g, bund, sel)
+		N.random.seed(4)
+		out_b = b(g, bund, sel)
+		for p in ('parents', 'vertices', 'directions', 'energy'):
+			N.testing.assert_array_equal(getattr(out_b, 'get_' + p)(), getattr(out_a, 'get_' + p)(), err_msg=p)
+		N.testing.assert_array_equal(b.attenuations, a.attenuations)
+		return out_b
+
+	def test_reflector_in_medium(self):
+		"""Reflector(medium=) as the LambertianAbsorbant preset; the reflected rays are in the medium."""
+		from tracer import reflectance as rf
+		bund = rays(2000, ref_index=N.ones(2000))
+		sel = N.arange(0, 2000, 3)
+		fog = Medium(1., attenuation=.5, scattering=HenyeyGreenstein(.4, .3))
+		out = self.run_both(oc.LambertianAbsorbant(0., .5), oc.Reflector(0., rf.Diffuse(), medium=Medium(1., attenuation=.5)), bund, sel)
+		self.assertEqual(set(out.get_media()), {Medium(1., attenuation=.5)})
+		out = oc.Reflector(0., rf.Diffuse(), medium=fog)(self.Geom(bund, sel), bund, sel) # some rays scatter on the way
+		N.testing.assert_array_equal(N.sort(out.get_parents()), sel)
+		self.assertEqual(set(out.get_media()), {fog})
+
+	def test_periodic_in_medium(self):
+		"""Periodic(period, medium) as the ScatteringAbsorbantPeriodicBoundary preset, with tags."""
+		from tracer.periodic import Periodic
+		bund = rays(2000, ref_index=N.ones(2000))
+		bund._create_property('scat_coeff', N.full(2000, .7))
+		sel = N.arange(0, 2000, 3)
+		fog = Medium(1., attenuation=.3, scattering=HenyeyGreenstein(.7, .4))
+		out = self.run_both(oc.ScatteringAbsorbantPeriodicBoundary(2., .7, .4, .3), Periodic(2., fog), bund, sel)
+		self.assertEqual(set(out.get_media()), {fog})
+		out.set_medium(Medium(1.33))
+		with self.assertRaises(ValueError): # rays from another medium
+			Periodic(2., fog)(self.Geom(out, N.arange(5)), out, N.arange(5))
+
+	def test_sensor_medium(self):
+		from tracer.surface import Surface
+		from tracer.flat_surface import RectPlateGM
+		from tracer.backward.sensors import SurfaceSensor
+		glass = Medium(1.5, scattering=HenyeyGreenstein(2.))
+		s = SurfaceSensor(Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.)), 50, medium=glass)
+		self.assertEqual((s.ref_index, s.scat_coeff), (1.5, 2.))
+		b = s.generate().bundle
+		self.assertEqual(set(b.get_media()), {glass})
+		N.testing.assert_array_equal(b.get_ref_index(), 1.5)
+
+	def test_trace_through_slab(self):
+		"""Rays put in air cross a glass slab of Refractor surfaces: energy kept, media consistent."""
+		from tracer.surface import Surface
+		from tracer.flat_surface import RectPlateGM
+		from tracer.object import AssembledObject
+		from tracer.assembly import Assembly
+		from tracer.tracer_engine import TracerEngine
+		from tracer.refraction import Refractor
+		air, glass = Medium(1.), Medium(1.5)
+		top = Surface(RectPlateGM(10., 10.), Refractor((air, glass)))
+		bottom = Surface(RectPlateGM(10., 10.), Refractor((glass, air)), location=N.r_[0., 0., -.5])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[top, bottom])]))
+		n = 2000
+		v = N.tile(N.c_[[0., 0., 1.]], n)
+		d = N.tile(N.c_[[.3, 0., -1.]]/N.hypot(.3, 1.), n)
+		b = RayBundle(v, d, energy=N.ones(n))
+		b.set_medium(air)
+		N.random.seed(2)
+		engine.ray_tracer(b, reps=50, min_energy=1e-10, tree=True)
+		for bund in engine.tree._bunds[1:]:
+			media = set(bund.get_media())
+			self.assertTrue(media <= {air, glass})
+			N.testing.assert_array_equal(bund.get_ref_index(), [m.index for m in bund.get_media()])
+		# A slab whose bottom does not border the glass: the rays in the glass are refused
+		bottom._opt = Refractor((Medium(1.33), air))
+		b.set_medium(air)
+		with self.assertRaises(ValueError):
+			engine.ray_tracer(b, reps=50, min_energy=1e-10)

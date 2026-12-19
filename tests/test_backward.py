@@ -1351,6 +1351,26 @@ class TestMedia(unittest.TestCase):
 		self.assertGreater(f[0], 10.*cf[0])
 		agree(self, f, cf, b, cb)
 
+	def test_media_slab(self):
+		"""The scattering slab declared with media (Refractor), the rays started in air by medium=."""
+		from tracer.refraction import Refractor
+		from tracer.media import Medium, HenyeyGreenstein
+		air, fog_glass = Medium(1.), Medium(1.5, scattering=HenyeyGreenstein(5., .5))
+		engine, lamp, receiver = self.slab(lambda: Refractor((air, fog_glass)))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		def fwd():
+			receiver.get_optics_manager().reset()
+			b = em.forward_bundle(100000)
+			b.set_medium(air)
+			engine.ray_tracer(b, reps=200, tree=False)
+			return N.r_[N.sum(receiver.get_optics_manager().get_all_hits()[0])], 100000
+		N.random.seed(13)
+		f, cf = batches(fwd, 8)
+		sensor = SurfaceSensor(receiver, 20000, medium=air)
+		b, cb = batches(lambda: (backward_trace(engine, sensor, [em], nee=True, reps=200).flux.ravel(), 20000), 8)
+		self.assertGreater(f[0], 10.*cf[0])
+		agree(self, f, cf, b, cb)
+
 	def test_dispersive_scattering_slab(self):
 		"""Scattering slab of dispersive glass: hyperspectral sensor vs monochromatic ones per node."""
 		engine, lamp, receiver = self.slab(lambda: oc.RefractiveScattering(self.Air(), self.Glass(), 0., 5., 0., .5))

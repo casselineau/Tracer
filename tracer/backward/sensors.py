@@ -84,7 +84,21 @@ def _color_option(color_only, spectral_grid):
 		raise ValueError('color_only needs a spectral_grid')
 	return bool(color_only)
 
-def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None, spectra_dtype=float, scat_coeff=None):
+def _medium_options(sensor, medium, ref_index, scat_coeff):
+	"""
+	Medium of a sensor (tracer.media.Medium, or None): its index and scattering coefficient stand for
+	ref_index and scat_coeff if those are not given.
+	"""
+	sensor.medium = medium
+	if medium is not None:
+		if ref_index is None:
+			ref_index = medium.index
+		if scat_coeff is None and medium.scattering is not None:
+			scat_coeff = medium.scat_coeff
+	sensor.ref_index, sensor.scat_coeff = ref_index, scat_coeff
+
+def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None, spectra_dtype=float, scat_coeff=None,
+		medium=None):
 	"""Common properties of sensor bundles."""
 	if wavelength is not None:
 		bundle._create_property('wavelengths', N.full(n, wavelength))
@@ -100,6 +114,8 @@ def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None,
 	if spectral_grid is not None:
 		# Flat throughput spectra: the spectral density of the weight over the sensor band.
 		make_hyperspectral(bundle, spectral_grid, N.ones(len(spectral_grid)), spectra_dtype)
+	if medium is not None:
+		bundle.set_medium(medium)
 	return bundle
 
 class SurfaceSensor(object):
@@ -136,9 +152,11 @@ class SurfaceSensor(object):
 		len(spectral_grid). Keep the default (False) for spectral (radiative transfer) results.
 	spectra_dtype - precision of the rays' spectra (spectral_grid): float (double), or numpy.float32
 		to halve the largest arrays of the trace (the scores are accumulated in double precision).
+	medium - the medium the rays start in (tracer.media.Medium): the rays are tagged with it, and its
+		index and scattering coefficient stand for ref_index and scat_coeff.
 	"""
 	def __init__(self, surface, n_rays, bins=None, side='front', absorbed=False, ref_index=None, spectral_grid=None,
-			wavelength=None, color_only=False, spectra_dtype=float, scat_coeff=None):
+			wavelength=None, color_only=False, spectra_dtype=float, scat_coeff=None, medium=None):
 		if side not in ('front', 'back'):
 			raise ValueError("side must be 'front' or 'back'")
 		self.surface = surface
@@ -146,8 +164,7 @@ class SurfaceSensor(object):
 		self.bins = bins
 		self.side = side
 		self.absorbed = absorbed
-		self.ref_index = ref_index
-		self.scat_coeff = scat_coeff
+		_medium_options(self, medium, ref_index, scat_coeff)
 		self.spectral_grid, self.wavelength = _spectral_options(spectral_grid, wavelength)
 		self.color_only = _color_option(color_only, self.spectral_grid)
 		self.spectra_dtype = spectra_dtype
@@ -185,14 +202,14 @@ class SurfaceSensor(object):
 		dirs = cosine_hemisphere(normals)
 		energy = N.full(n, area*N.pi/n)*self._absorptance(dirs, normals)
 		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n))
-		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi, self.wavelength, self.spectra_dtype, self.scat_coeff)
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid, self.ref_index, self.wavelength is not None,
 			self.color_only)
 		vertex0 = None
 		if nee:
 			# Importance of a direction w: (A/N)*cos*absorptance, sampled with the density cos/pi.
 			unit = RayBundle(vertices=points, directions=dirs, energy=N.full(n, area/n), sample_id=N.arange(n))
-			_finish(unit, n, self.ref_index, self.spectral_grid, False, None, self.wavelength, self.spectra_dtype, self.scat_coeff)
+			_finish(unit, n, self.ref_index, self.spectral_grid, False, None, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 			def f_cos(w):
 				c = N.sum(w*normals, axis=0)
 				return N.where(c > 0., c, 0.)*self._absorptance(w, normals)
@@ -231,7 +248,7 @@ class PinholeCamera(object):
 
 	def __init__(self, position, target, up=(0., 0., 1.), height_angle=N.pi/4., resolution=(64, 48), spp=4,
 			ref_index=None, spectral_grid=None, wavelength=None, color_only=False, rows=None, spectra_dtype=float,
-			scat_coeff=None, stratified=False):
+			scat_coeff=None, stratified=False, medium=None):
 		if stratified and spectral_grid is None:
 			raise ValueError('stratified needs a spectral_grid')
 		self.stratified = bool(stratified)
@@ -241,8 +258,7 @@ class PinholeCamera(object):
 		self.height_angle = height_angle
 		self.resolution = tuple(int(r) for r in resolution)
 		self.spp = int(spp)
-		self.ref_index = ref_index
-		self.scat_coeff = scat_coeff
+		_medium_options(self, medium, ref_index, scat_coeff)
 		self.spectral_grid, self.wavelength = _spectral_options(spectral_grid, wavelength)
 		self.color_only = _color_option(color_only, self.spectral_grid)
 		self.spectra_dtype = spectra_dtype
@@ -282,7 +298,7 @@ class PinholeCamera(object):
 		f, r, u = self._frame()
 		vertices, dirs = self._rays(x, y, f, r, u)
 		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
-		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf), self.wavelength, self.spectra_dtype, self.scat_coeff)
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf), self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 		if self.stratified:
 			# rank of each ray within its pixel: the strata of the wavelength collapse (dispersion.collapse)
 			bundle._create_property('stratum', N.arange(n) % self.spp)
@@ -299,9 +315,9 @@ class OrthographicCamera(PinholeCamera):
 
 	def __init__(self, position, target, height, up=(0., 0., 1.), resolution=(64, 48), spp=4,
 			ref_index=None, spectral_grid=None, wavelength=None, color_only=False, rows=None, spectra_dtype=float,
-			scat_coeff=None, stratified=False):
+			scat_coeff=None, stratified=False, medium=None):
 		PinholeCamera.__init__(self, position, target, up, None, resolution, spp, ref_index, spectral_grid, wavelength,
-			color_only, rows, spectra_dtype, scat_coeff, stratified)
+			color_only, rows, spectra_dtype, scat_coeff, stratified, medium)
 		self.height = float(height)
 
 	def _rays(self, x, y, f, r, u):

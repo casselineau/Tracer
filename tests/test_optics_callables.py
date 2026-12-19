@@ -384,11 +384,13 @@ class TestPeriodicBoundary(OpticsTestCase):
 		out = oc.PeriodicBoundary(2.5)(gm, bund, sel)
 		hits = gm.get_intersection_points_global()
 		self.assertEqual(out.get_num_rays(), 6)
-		# Zero-energy ray stopped on the boundary, then the ray carried on from the other side.
-		N.testing.assert_allclose(out.get_vertices(), N.hstack((hits, hits + 2.5*normal[:,None])))
-		N.testing.assert_array_equal(out.get_energy(), N.r_[0., 0., 0., 1., 2., 3.])
-		N.testing.assert_array_equal(out.get_directions(), N.tile(bund.get_directions(), 2))
-		N.testing.assert_array_equal(out.get_parents(), N.tile(sel, 2))
+		# For each hit (hit order): a zero-energy ray stopped on the boundary, then the ray carried
+		# on from the other side.
+		N.testing.assert_allclose(out.get_vertices()[:,::2], hits)
+		N.testing.assert_allclose(out.get_vertices()[:,1::2], hits + 2.5*normal[:,None])
+		N.testing.assert_array_equal(out.get_energy(), N.r_[0., 1., 0., 2., 0., 3.])
+		N.testing.assert_array_equal(out.get_directions(), N.repeat(bund.get_directions(), 2, axis=1))
+		N.testing.assert_array_equal(out.get_parents(), N.repeat(sel, 2))
 
 	def test_absorbant_periodic_boundary(self):
 		"""Same periodic behaviour; the medium attenuation is applied to the translated ray."""
@@ -396,8 +398,9 @@ class TestPeriodicBoundary(OpticsTestCase):
 		gm, sel = hit(bund)
 		out = oc.AbsorbantPeriodicBoundary(2.5, .5)(gm, bund, sel)
 		hits = gm.get_intersection_points_global()
-		N.testing.assert_allclose(out.get_vertices(), N.hstack((hits, hits + 2.5*normal[:,None])))
-		N.testing.assert_allclose(out.get_energy()[3:], N.exp(-.5*L))
+		N.testing.assert_allclose(out.get_vertices()[:,::2], hits)
+		N.testing.assert_allclose(out.get_vertices()[:,1::2], hits + 2.5*normal[:,None])
+		N.testing.assert_allclose(out.get_energy()[1::2], N.exp(-.5*L))
 
 class TestRefractive(OpticsTestCase):
 	def test_single_ray_keeps_ray_properties(self):
@@ -533,7 +536,8 @@ class TestAttenuation(OpticsTestCase):
 		bund, L, normal = incoming(self.inc, scat_coeff=N.zeros(3))
 		gm, sel = hit(bund)
 		out = oc.ScatteringAbsorbantPeriodicBoundary(2.5, 0., 0., .5)(gm, bund, sel)
-		N.testing.assert_allclose(out.get_energy(), N.r_[0., 0., 0., N.exp(-.5*L)])
+		N.testing.assert_allclose(out.get_energy()[::2], 0.)
+		N.testing.assert_allclose(out.get_energy()[1::2], N.exp(-.5*L))
 
 class TestScattering(OpticsTestCase):
 	"""Volume scattering: a ray travelling L in a medium of scattering coefficient s

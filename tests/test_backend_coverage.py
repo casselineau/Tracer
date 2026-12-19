@@ -46,6 +46,7 @@ from tracer.quadratic_surface import FlatQuadricSurfaceGM, RectFlatQuadricSurfac
 from tracer.backward.guiding import Guide
 from tracer.refraction import Refractor, Rough
 from tracer.media import Medium, HenyeyGreenstein
+from tracer.periodic import Periodic
 
 try:
 	import warp as wp
@@ -169,6 +170,8 @@ OPTICS = {
 		'sphere', ('ref', 'scat')),
 	'LambertianAbsorbant': (lambda: oc.LambertianAbsorbant(.2, .3), 'sphere', ()),
 	'PeriodicBoundary': (lambda: oc.PeriodicBoundary(2.), 'wall', ()),
+	'Periodic': (lambda: Periodic(2., Medium(1., attenuation=.3, scattering=HenyeyGreenstein(.3, .5))), 'wall', ('scat',)),
+	'Reflector (medium)': (lambda: oc.Reflector(.2, rf.Diffuse(), medium=Medium(1., attenuation=.3)), 'sphere', ()),
 	'AbsorbantPeriodicBoundary': (lambda: oc.AbsorbantPeriodicBoundary(2., .3), 'wall', ()),
 	'ScatteringPeriodicBoundary': (lambda: oc.ScatteringPeriodicBoundary(2., .3, .5), 'wall', ('scat',)),
 	'ScatteringAbsorbantPeriodicBoundary': (lambda: oc.ScatteringAbsorbantPeriodicBoundary(2., .3, .5, .2), 'wall', ('scat',)),

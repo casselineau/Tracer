@@ -9,11 +9,11 @@ from tracer.reflectance import Constant, Angular, Spectral, AngularSpectral, Fre
 from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable
 import numpy as N
 from tracer.array_module import to_numpy
-from tracer.ray_bundle import RayBundle
-from ray_trace_utils.vector_manipulations import rotate_z_to_normal
-from tracer.media import Medium, HenyeyGreenstein
+from tracer.ray_bundle import RayBundle, concatenate_rays
+from tracer import media
+from tracer.media import Medium, HenyeyGreenstein, RaysMedium
+from tracer.periodic import Periodic
 from tracer.refraction import Refractor, Smooth, SlopeError, Rough
-from ray_trace_utils.sampling import Henyey_Greenstein
 from abc import ABC, abstractmethod
 from itertools import combinations
 import copy
@@ -129,16 +129,20 @@ class Reflector(object):
 		absorptance is evaluated with the ideal normals.
 	one_sided - if True, rays coming from the back side (along the surface's up direction) are
 		absorbed.
+	medium - None, or the medium in front of the surface (tracer.media.Medium; RaysMedium for the
+		rays' own): its volume acts on the paths to the surface (scattering on the way, attenuation
+		recorded as attenuations), and the reflected rays are in it. Not grouped with other surfaces.
 
 	All parts handle rays with one wavelength each and hyperspectral rays (see tracer.spectral).
 	The accountant factory makes Reflector + accountants classes, e.g.:
 		ReflectorReceiver(absorptance=0.1, distribution=SpecularDiffuse(0.8), normals=SlopeError(2e-3))
 	"""
-	def __init__(self, absorptance=0., distribution=None, normals=None, one_sided=False):
+	def __init__(self, absorptance=0., distribution=None, normals=None, one_sided=False, medium=None):
 		self.absorptance = rf.as_absorptance(absorptance)
 		self.distribution = rf.Specular() if distribution is None else distribution
 		self.normals = normals
 		self.one_sided = one_sided
+		self.medium = medium
 
 	@property
 	def guide(self):
@@ -180,6 +184,33 @@ class Reflector(object):
 			and all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals)))
 
 	def __call__(self, geometry, rays, selector):
+		m = getattr(self, 'medium', None)
+		if m is None:
+			return self._surface(geometry, rays, selector)
+		return self._through_medium(m, geometry, rays, selector)
+
+	def _through_medium(self, m, geometry, rays, selector):
+		"""The volume of medium m on the paths to the surface, then the surface's reflection."""
+		if len(selector) == 0:
+			return RayBundle().empty_bund()
+		side = media.resolve((m,), rays, selector)
+		scat, points, dirs, _ = media.scatter((m,), side, rays, selector, geometry.get_intersection_points_global())
+		if scat.any():
+			reach = N.flatnonzero(~scat)
+			parts = [rays.inherit(selector[scat], vertices=points, direction=dirs, parents=selector[scat])]
+			if len(reach):
+				parts.append(self._surface(_GeometrySubset(geometry, reach), rays, selector[reach]))
+			outg = concatenate_rays(parts) if len(parts) > 1 else parts[0]
+			order = media.hit_order(selector, outg.get_parents(), N.zeros(outg.get_num_rays()))
+			outg = outg.inherit(order)
+		else:
+			outg = self._surface(geometry, rays, selector)
+		self.attenuations, self.spectral_attenuations = media.attenuate((m,), N.zeros(outg.get_num_rays(), dtype=int),
+			rays, outg)
+		media.tag(outg, m)
+		return outg
+
+	def _surface(self, geometry, rays, selector):
 		hit = rf.Hit(geometry, rays, selector)
 		for part in (self.absorptance, self.distribution):
 			hit.refine(getattr(part, 'wavelengths', None))
@@ -370,42 +401,6 @@ class TabulatedBSDF(Reflector):
 			table = brdf.BSDFTable(reflection, transmission)
 		Reflector.__init__(self, 0., table, normals)
 
-class PeriodicBoundary(object):
-	'''
-	The ray intersections incident on the surface are translated by a given period in the direction of the surface normal, creating a perdiodic boundary condition.
-	'''
-	def __init__(self, period):
-		'''
-		Argument:
-		period: distance of periodic repetition. The ray positions are translated of period*normal vector for the next bundle, with same direction and energy.
-		'''
-		self.period = period
-
-	def __call__(self, geometry, rays, selector):
-		# This is done this way so that the rendering knows that there is no ray between the hit on the first BC and the new ray startingaway from that position. With this implementation, the outg rays are cancelled because their energy is 0 and only the outg2 are going forward.
-		# set original outgoing energy to 0
-		vertices = geometry.get_intersection_points_global()
-		outg = rays.inherit(selector,
-			vertices=vertices,
-			energy=N.zeros(len(selector)),
-			direction=rays.get_directions(selector),
-			parents=selector)
-		# If the bundle is hyperspectral, also get and cancel the spectra
-		if rays.has_property('spectra'):
-			spectra = rays.get_spectra(selector)
-			outg._spectra = N.zeros(spectra.shape)
-		if rays.has_property('scat_coeff'):
-			raise 'Wrong periodic optical manager. Periodic Scattering is needed when dealing with scattering volumes'
-
-		# Create new bundle with the updated positions and all remaining properties identical:
-		outg2 = rays.inherit(selector, vertices=vertices+self.period*geometry.get_normals(), parents=selector)
-
-		# concatenate both bundles in one outgoing one
-		outg = outg + outg2
-
-		return outg
-
-
 def _fresnel_nodes(cos_i, n1, n2):
 	"""
 	Unpolarised Fresnel reflectance as optics.fresnel, for indices n1, n2 of any shape broadcasting
@@ -430,281 +425,68 @@ def _fresnel_nodes(cos_i, n1, n2):
 	return N.where(tir, 1., R)
 
 class Absorbant(object):
-
+	"""
+	Optics with an absorbing volume (marker of the presets below and of the absorbing refractive ones,
+	whose accountants may record attenuations). attenuate() attenuates a bundle along the paths from
+	its parents in the rays' own medium: attenuation_coefficients - grey coefficient (one), or None
+	for the absorption index of the rays' ref_index; scaling - length unit of the scene in m.
+	"""
 	def __init__(self, attenuation_coefficients=None, scaling=1.):
-		'''
-		:param scaling: is to handle scaled simulations. It needs to be used if we have very small systems and floating point precision can become annoying. If we pre-calculate a changed attenuation coefficient then no need to use the scaling.
-		:param attenuation_coefficient: is for imposed values instead of using the complex part of the refractive index of the materials. It is simpler to implement and avoids needing to declare wavelengths in the ray bundles if we do not care..
-		'''
-		# if we scale the raytrace geometry to avoid floating point errors on intersections, we have to modify attenuations
-		self._scaling = scaling
-		self.a_c = attenuation_coefficients
-		if self.a_c is not None:
-			self.a_c = N.atleast_1d(N.array(attenuation_coefficients, dtype=float))
-
-	@staticmethod
-	def _coefficient_pair(attenuation_coefficient_1, attenuation_coefficient_2):
-		'''
-		Attenuation coefficients of the two media of a refractive interface: None (use the
-		imaginary part of the refractive indices) if neither is given, otherwise both, a missing
-		one meaning a clear medium.
-		'''
-		if (attenuation_coefficient_1 is None) and (attenuation_coefficient_2 is None):
-			return None
-		return [0. if a is None else a for a in (attenuation_coefficient_1, attenuation_coefficient_2)]
+		a = attenuation_coefficients
+		if a is not None:
+			a = N.atleast_1d(N.array(a, dtype=float))
+			if len(a) > 1:
+				raise ValueError('One attenuation coefficient: the medium of the rays (see tracer.media for two media)')
+			a = a[0]
+		self._volume = RaysMedium(a, scaling=scaling)
 
 	def attenuate(self, previous_bundle, new_bundle, path_ends=None):
-		'''
-		Attenuate the energy of new_bundle along the path travelled from the vertex of each
-		parent ray in previous_bundle to path_ends (default: the new vertices). Stores the
-		energy lost by each new ray in self.attenuations, and for hyperspectral rays the
-		spectral power lost in self.spectral_attenuations (None otherwise).
-		'''
-		poly = spectral.is_hyperspectral(new_bundle)
-		spectra_before = new_bundle.get_spectra() if poly else None
-		self._attenuate(previous_bundle, new_bundle, path_ends)
-		self.spectral_attenuations = spectra_before - new_bundle.get_spectra() if poly else None
-
-	def _dispersive(self):
-		"""Media given by material callables (refractive indices depending on wavelength)."""
-		return getattr(self, '_materials', None) is not None and not hasattr(self, '_ref_idxs')
-
-	def _parent_media(self, previous_bundle, parents, grid=None):
-		"""Material (0 or 1) of the medium the parent hyperspectral rays travelled through."""
-		# the parents' own grid: their ref_index follows the convention on it
-		return dispersion.media(self._materials, previous_bundle.get_ref_index(parents),
-			previous_bundle.get_spectra(parents), previous_bundle.spectral_grid)
-
-	def _attenuate(self, previous_bundle, new_bundle, path_ends=None):
-		parents = new_bundle.get_parents()
-		prev_inters = previous_bundle.get_vertices(parents)
-		inters = new_bundle.get_vertices() if path_ends is None else path_ends
-		path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))
-		if self._scaling != 1.:
-			path_lengths *= self._scaling
-		if self.a_c is None and spectral.is_hyperspectral(new_bundle):
-			# Per wavelength: the medium's absorption index k gives exp(-4 pi k s / lambda) at
-			# each node of the spectral grid.
-			grid = new_bundle.spectral_grid
-			k = previous_bundle.get_ref_index(parents).imag[None,:]
-			if self._dispersive():
-				# Dispersive media: k at each node of the medium travelled (the parent rays' medium;
-				# see tracer.dispersion), the rays' ref_index giving it at one wavelength only.
-				side = self._parent_media(previous_bundle, parents, grid)
-				k = N.array([N.imag(N.asarray(m.m(grid))*N.ones(len(grid))) for m in self._materials])[side].T
-			transmittance = N.exp(-4.*N.pi*path_lengths[None,:]*k/grid[:,None])
-			energy = new_bundle.get_energy()
-			scale_spectra(new_bundle, transmittance)
-			self.attenuations = energy - new_bundle.get_energy()
-			return
-		if self.a_c is None:
-			# The medium travelled through is the one of the incoming (parent) ray.
-			energy = optics.attenuations(path_lengths=path_lengths, k=previous_bundle.get_ref_index(parents).imag, lambda_0=new_bundle.get_wavelengths(), energy=new_bundle.get_energy())
-		else:
-			if len(self.a_c)>1:
-				if hasattr(self, '_ref_idxs'):
-					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==self._ref_idxs[1], dtype=int)
-				elif spectral.is_hyperspectral(previous_bundle):
-					which = self._parent_media(previous_bundle, parents, new_bundle.spectral_grid)
-				else:
-					ref_1 = self._materials[1].m(new_bundle.get_wavelengths())
-					which = N.array(previous_bundle.get_ref_index(new_bundle.get_parents())==ref_1, dtype=int)
-				a_c = self.a_c[which]
-			else:
-				a_c = self.a_c
-			energy = new_bundle.get_energy()*N.exp(-a_c*path_lengths)
-		# Grey attenuation (a single coefficient): the spectra are scaled like the energy.
-		scale_spectra(new_bundle, N.exp(-a_c*path_lengths) if self.a_c is not None else 1.)
-		self.attenuations = new_bundle.get_energy() - energy
-		new_bundle.set_energy(energy)
-
-class LambertianAbsorbant(Lambertian, Absorbant):
-	'''
-	Optics of an opaque surface at the boundary of an absorbing volume.
-	'''
-	def __init__(self, absorptivity=0., attenuation_coefficient=0., ang_range=N.pi/2., scaling=1.):
-		self._absorptivity=absorptivity
-		Lambertian.__init__(self, absorptivity=0., ang_range=ang_range) # this makes differentiating between attenuationa nd absorption easier.
-		Absorbant.__init__(self, attenuation_coefficient, scaling)
-
-	def __call__(self, geometry, rays, selector):
-		outg = Lambertian.__call__(self, geometry, rays, selector)
-		self.attenuate(rays, outg)
-		outg.set_energy(outg.get_energy()*(1.-self._absorptivity))
-		scale_spectra(outg, 1.-self._absorptivity)
-		return outg
+		"""Attenuate new_bundle in place; the losses are in attenuations and spectral_attenuations."""
+		self.attenuations, self.spectral_attenuations = media.attenuate((self._volume,),
+			N.zeros(new_bundle.get_num_rays(), dtype=int), previous_bundle, new_bundle, path_ends)
 
 class Scattering(object):
+	"""Optics with a scattering volume (marker of the scattering presets)."""
 
-	def __init__(self, s_c1, s_c2, g_HG_1, g_HG_2, scaling=1.):
-		'''
-		Scaling should be used if we simulate very small systems as floating point precision can start to be annoying.
-		It should only be changed it the real value sof scattering coefficients are used and not scaled themselves.
-		'''
-		self._s_cs = [s_c1, s_c2]  # Important: in this implementation, the scattering coefficient dictates alone which media is used. This means that sc_1 and sc_2 cannot be equal with different phase functions.
-		self.phase_functions = [Henyey_Greenstein(g_HG_1), Henyey_Greenstein(g_HG_2)]
-		self._scaling = scaling
+class LambertianAbsorbant(Lambertian, Absorbant):
+	"""
+	Opaque Lambertian surface at the boundary of an absorbing volume: the paths to the surface are
+	attenuated (attenuation_coefficient, grey; None: the absorption index of the rays' ref_index),
+	then absorptivity of the energy is absorbed at the surface.
+	"""
+	def __init__(self, absorptivity=0., attenuation_coefficient=0., ang_range=N.pi/2., scaling=1.):
+		Lambertian.__init__(self, absorptivity=0., ang_range=ang_range) # absorption at the surface: below
+		self.medium = RaysMedium(attenuation_coefficient, scaling=scaling)
+		self._absorptivity = absorptivity
 
-	def get_media(self, current_s_c):
-		"""
-		Determines the current media teh rays are travelling through based on teh scattering coefficient alone.
+	def __call__(self, geometry, rays, selector):
+		outg = Reflector.__call__(self, geometry, rays, selector)
+		outg.set_energy(outg.get_energy()*(1. - self._absorptivity))
+		scale_spectra(outg, 1. - self._absorptivity)
+		return outg
 
-		Arguments:
-		current_s_c - arrays of the scattering coefficients of the materials each of the rays in a ray bundle is travelling through.
-
-		Returns:
-		An array of length(n) with the media index to use for each ray.
-		"""
-		# The imaginary part of a scattering coefficient (path length left before scattering,
-		# see ScatteringPeriodicBoundary) does not change the medium.
-		return N.array(N.real(current_s_c) != self._s_cs[0], dtype=int)
-
-	def toggle_scattering_coefficients(self, current_s_c):
-		return N.where(N.real(current_s_c) == self._s_cs[0],
-					   self._s_cs[1], self._s_cs[0])
-
-	def _scatter(self, rays, selector, inters, keep_path_lengths=False):
-		'''
-		Determine which rays scatter before reaching inters.
-		Path lengths given to optics.scattering, and the remaining path lengths self.to_scatter
-		(kept in the imaginary part of the scattering coefficients), are in physical units,
-		i.e. scene units * self._scaling. The returned scattering path lengths are in scene units.
-		'''
-		prev_inters = rays.get_vertices(selector)
-		intersection_path_lengths = N.sqrt(N.sum((inters - prev_inters) ** 2, axis=0))*self._scaling
-		s_cs = rays.get_scat_coeff(selector)
-		scat_output = optics.scattering(s_cs, intersection_path_lengths, keep_path_lengths)
-		if keep_path_lengths:
-			scat, scattered_path_lengths, self.to_scatter = scat_output # self.to_scatter is used to keep track of path length already used for the estimation of teh next scattering event, when periodic boundary conditions are used.
-		else:
-			scat, scattered_path_lengths = scat_output
-		return scat, scattered_path_lengths/self._scaling, prev_inters
-
-
-	def _get_scattering_directions(self, scat, media):
-
-		scat_ths, scat_phis = N.zeros(N.sum(scat)), N.zeros(N.sum(scat))
-		media0 = media==0
-		media1 = ~media0
-		n0, n1 = N.sum(media0), N.sum(media1)
-		if n0>0:
-			scat_ths[media0], scat_phis[media0] = self.phase_functions[0].sample(n0)
-		if n1>0:
-			scat_ths[media1], scat_phis[media1] = self.phase_functions[1].sample(n1)
-		return N.array([N.sin(scat_ths) * N.cos(scat_phis),
-								   N.sin(scat_ths) * N.sin(scat_phis),
-								   N.cos(scat_ths)])
-
-
-	def _make_output_scattering_bundles(self, prev_inters, scat, scattered_path_lengths, directions, rays, selector):
-		scat_vertices = prev_inters[:, scat] + scattered_path_lengths[scat] * directions[:, scat]
-		media = self.get_media(rays.get_scat_coeff(selector[scat]))
-		scat_directions = self._get_scattering_directions(scat, media)
-		scat_directions = rotate_z_to_normal(scat_directions,
-											 directions[:, scat])  # rotate with z pointing in directions
-
-		scattered_rays = rays.inherit(selector[scat], vertices=scat_vertices,
-									  direction=scat_directions,
-									  parents=selector[scat],
-									  scat_coeff=N.real(rays.get_scat_coeff(selector[scat]))) # remaining path length used up
-		return scattered_rays
-
-	def _make_scattering_bundle(self, rays, selector, inters, directions, keep_path_lengths=False):
-		'''
-
-		:return: a tuple containing the scattered bundle, the boolean index array of non-scattered rays in the selected ray-properties data and the scattering coefficients of the full selected bundle.
-
-		'''
-		# scatter:
-		scat, scattered_path_lengths, prev_inters = self._scatter(rays, selector, inters, keep_path_lengths)
-		# Make output bundle
-		if scat.any():
-			return self._make_output_scattering_bundles(prev_inters, scat, scattered_path_lengths, directions,
-																  rays, selector), ~scat
-		else:
-			return None, ~scat
+class PeriodicBoundary(Periodic):
+	"""
+	Periodic boundary (tracer.periodic.Periodic): the rays are translated by period along the surface
+	normal, with a stopped copy of no energy at the hit.
+	"""
+	def __init__(self, period):
+		Periodic.__init__(self, period)
 
 class ScatteringPeriodicBoundary(PeriodicBoundary, Scattering):
-	'''
-	The ray intersections incident on the surface are translated by a given period in the direction of the surface normal, creating a perdiodic boundary condition.
-	Rays can scatter in the medium before reaching the boundary. The path length left before scattering of the translated rays is kept in the imaginary part of their scattering coefficient.
-	'''
-
+	"""PeriodicBoundary in a scattering medium: coefficient sc (1/m), Henyey-Greenstein asymmetry g_HG."""
 	def __init__(self, period, sc, g_HG, scaling=1.):
-		'''
-		Argument:
-		period: distance of periodic repetition. The ray positions are translated of period*normal vector for the next bundle, with same direction and energy.
-		sc: scattering coefficient of the medium
-		g_HG: phase function parameter of the medium
-		'''
-		self.period = period
-		Scattering.__init__(self, sc, None, g_HG, None, scaling=scaling)
-
-	def _periodic_scattering(self, geometry, rays, selector):
-		'''
-		Returns the outgoing bundle and the end points (3 by n) of the path travelled in the
-		medium by each outgoing ray: the scattering point, or the boundary hit for the
-		translated rays.
-		'''
-		inters = geometry.get_intersection_points_global()
-		directions = rays.get_directions(selector)
-		scattered_rays, nonscat = self._make_scattering_bundle(rays, selector, inters, directions, keep_path_lengths=True)
-		bundles, ends = [], []
-		if scattered_rays is not None:
-			bundles.append(scattered_rays)
-			ends.append(scattered_rays.get_vertices())
-		# if we have nonscattered rays hitting a periodic bc, the path length left before scattering is kept as the imaginary part of the scattering coefficients of the translated rays.
-		if nonscat.any():
-			# This is done this way so that the rendering knows that there is no ray between the hit on the first BC and the new ray starting from the second. The outg rays are cancelled because their energy is 0 and only the outg2 are going forward.
-			sel = selector[nonscat]
-			new_s_cs = N.real(rays.get_scat_coeff(sel)) + self.to_scatter[nonscat]*1j
-			outg = rays.inherit(sel,
-								vertices=inters[:,nonscat],
-								energy=N.zeros(len(sel)),
-								direction=directions[:,nonscat],
-								parents=sel,
-								scat_coeff=new_s_cs)
-			# If the bundle is hyperspectral, also get and cancel the spectra
-			if rays.has_property('spectra'):
-				outg._spectra = N.zeros(rays.get_spectra(sel).shape)
-			# Create new bundle with the updated positions and all remaining properties identical:
-			outg2 = rays.inherit(sel, vertices=inters[:,nonscat] + self.period*geometry.get_normals()[:,nonscat],
-				parents=sel, scat_coeff=new_s_cs)
-			bundles += [outg, outg2]
-			ends += [inters[:,nonscat], inters[:,nonscat]]
-		outg = bundles[0]
-		for b in bundles[1:]:
-			outg = outg + b
-		return outg, N.hstack(ends)
-
-	def __call__(self, geometry, rays, selector):
-		return self._periodic_scattering(geometry, rays, selector)[0]
+		Periodic.__init__(self, period, RaysMedium(0., HenyeyGreenstein(sc, g_HG), scaling))
 
 class AbsorbantPeriodicBoundary(PeriodicBoundary, Absorbant):
-	'''
-	PeriodicBoundary in an absorbing medium: the rays are attenuated along their path to the boundary.
-	'''
+	"""PeriodicBoundary in an absorbing medium (grey coefficient; None: the rays' absorption index)."""
 	def __init__(self, period, attenuation_coefficient=None, scaling=1.):
-		PeriodicBoundary.__init__(self, period)
-		Absorbant.__init__(self, attenuation_coefficient, scaling)
-
-	def __call__(self, geometry, rays, selector):
-		outg = PeriodicBoundary.__call__(self, geometry, rays, selector)
-		# Path to the boundary hit, for both the stopped and the translated copies.
-		inters = geometry.get_intersection_points_global()
-		self.attenuate(rays, outg, path_ends=N.hstack((inters, inters)))
-		return outg
+		Periodic.__init__(self, period, RaysMedium(attenuation_coefficient, scaling=scaling))
 
 class ScatteringAbsorbantPeriodicBoundary(ScatteringPeriodicBoundary, Absorbant):
+	"""PeriodicBoundary in a scattering and absorbing medium."""
 	def __init__(self, period, sc, g_HG, attenuation_coefficient=None, scaling=1.):
-		ScatteringPeriodicBoundary.__init__(self, period, sc, g_HG, scaling)
-		Absorbant.__init__(self, attenuation_coefficient, scaling)
-
-	def __call__(self, geometry, rays, selector):
-		outg, ends = self._periodic_scattering(geometry, rays, selector)
-		# Attenuate ray energy along the path travelled in the medium:
-		self.attenuate(rays, outg, path_ends=ends)
-		return outg
+		Periodic.__init__(self, period, RaysMedium(attenuation_coefficient, HenyeyGreenstein(sc, g_HG), scaling))
 
 
 # The former refractive classes: presets of tracer.refraction.Refractor with their arguments. -------
@@ -916,6 +698,8 @@ def shared_optics(optics):
 		return None
 	else:
 		model = optics
+	if getattr(model, 'medium', None) is not None: # a volume in front (attenuations): per surface
+		return None
 	return model if type(model).__call__ in (Reflector.__call__, Transparent.__call__) else None
 
 class Accountant(ABC):
@@ -1368,7 +1152,7 @@ def make_mixed_accountant_class(name, accountants, optics_class):
 # Optics that must not be combined with an AbsorptionAccountant: they do not absorb energy at the
 # surface and produce several (split refraction, periodic copies) or reordered rays per hit, which the
 # per-hit absorption bookkeeping cannot handle. Volume absorption is counted with the Attenuator.
-no_absorption_accountant = (Refractive, PeriodicBoundary)
+no_absorption_accountant = (Refractive, Periodic) # PeriodicBoundary and the other presets included
 _blocked_accountant_classes = {} # name of each class not generated -> name of its optics class
 
 def make_accountant_classes(optical_class):

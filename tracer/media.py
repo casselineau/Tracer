@@ -162,6 +162,31 @@ class Medium(object):
 			return self.m(lam)
 		return self.m(rays.get_wavelengths(selector))
 
+class RaysMedium(object):
+	"""
+	The medium the rays are in, whatever it is, with a volume given by the surface (the former opaque
+	and periodic optics with an attenuation or scattering of their own): attenuation - grey
+	coefficient, or None for the absorption index of the rays' own ref_index (constant over
+	wavelength); scattering, scaling - as Medium. Rays keep their medium tag; not interned.
+	"""
+	tag = -2 # matches no ray
+	index = None
+	dispersive = False
+
+	def __init__(self, attenuation=None, scattering=None, scaling=1.):
+		self.attenuation = None if attenuation is None else float(attenuation)
+		self.scattering = scattering
+		self.scaling = float(scaling)
+
+	@property
+	def scat_coeff(self):
+		return 0. if self.scattering is None else self.scattering.coeff
+
+	attenuates = True # possibly, from the rays' own index
+
+	def __repr__(self):
+		return 'RaysMedium(attenuation=%r, scattering=%r, scaling=%r)' % (self.attenuation, self.scattering, self.scaling)
+
 def prop(rays, name, selector=None):
 	"""Ray property name (of the selected rays), or None if the rays do not carry it."""
 	if not rays.has_property(name):
@@ -224,6 +249,8 @@ def resolve(media, rays, selector):
 	single medium, that medium.
 	"""
 	n = len(selector)
+	if len(media) == 1 and isinstance(media[0], RaysMedium):
+		return N.zeros(n, dtype=int)
 	tags = tags_of(rays, selector)
 	side = N.full(n, -1)
 	for k, m in enumerate(media):
@@ -299,8 +326,14 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
 	energy = new_bundle.get_energy()
 	grey = N.array([m.attenuation is not None for m in media])[parent_side]
 	mu = N.array([0. if m.attenuation is None else m.attenuation for m in media])[parent_side]
-	absorbing = N.array([m.attenuation is None and (m.dispersive or complex(m.index).imag != 0.) for m in media])
+	absorbing = N.array([m.attenuation is None and not isinstance(m, RaysMedium)
+		and (m.dispersive or complex(m.index).imag != 0.) for m in media])
+	rays_k = N.array([m.attenuation is None and isinstance(m, RaysMedium) for m in media])[parent_side]
 	n = len(parents)
+	if rays_k.any():
+		# Absorption index of the rays' own ref_index (constant over the wavelengths), as the former
+		# Absorbant without coefficients.
+		k_own = N.imag(previous_bundle.get_ref_index(parents[rays_k]))
 	if poly:
 		# As before media: a grey coefficient scales the spectra and the energy alike; an absorption
 		# index per wavelength, the energy then being the integral of the new spectra.
@@ -313,12 +346,19 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
 			new_energy[grey] = energy[grey]*Tg
 		k_rays = absorbing[parent_side]
 		if k_rays.any():
-			k = N.array([N.imag(m.m(grid)) for m in media])[parent_side[k_rays]].T # (n_wl, n_k)
+			k = N.array([N.zeros(len(grid)) if isinstance(m, RaysMedium) else N.imag(m.m(grid))
+				for m in media])[parent_side[k_rays]].T # (n_wl, n_k)
 			T[:,k_rays] = N.exp(-4.*N.pi*lengths[None,k_rays]*k/grid[:,None])
+		if rays_k.any():
+			T[:,rays_k] = N.exp(-4.*N.pi*lengths[None,rays_k]*k_own[None,:]/grid[:,None])
+			k_rays = k_rays | rays_k
 		if grey.any() or k_rays.any():
-			new_bundle.set_spectra(spectra_before*T) # new array; the bundle keeps its precision
-			if k_rays.any():
-				new_energy[k_rays] = spectral.integrate(new_bundle.get_spectra()[:,k_rays], grid)
+			P = spectra_before*T # new array
+			new_bundle.set_spectra(P)
+			if k_rays.all(): # the whole array: the same rounding as the former code
+				new_energy = spectral.integrate(P, grid)
+			elif k_rays.any():
+				new_energy[k_rays] = spectral.integrate(P[:,k_rays], grid)
 			new_bundle.set_energy(new_energy)
 		return energy - new_energy, spectra_before - new_bundle.get_spectra()
 	T = N.ones(n)
@@ -334,9 +374,27 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
 			if these.any():
 				k[these] = N.imag(m.m(wl[these]))
 		new_energy[k_rays] = optics.attenuations(lengths[k_rays], k, wl, energy[k_rays])
+	if rays_k.any():
+		new_energy[rays_k] = optics.attenuations(lengths[rays_k], k_own, new_bundle.get_wavelengths()[rays_k], energy[rays_k])
 	if grey.any() and prop(new_bundle, 'spectra') is not None:
 		from tracer.optics_callables import scale_spectra
 		scale_spectra(new_bundle, T)
 	lost = energy - new_energy
 	new_bundle.set_energy(new_energy)
 	return lost, None
+
+def hit_order(selector, parents, keys):
+	"""Order putting outgoing rays (their parents, and keys within a hit) in the order of the hits in selector."""
+	pos = N.empty(int(N.max(selector)) + 1 if len(selector) else 0, dtype=int)
+	pos[selector] = N.arange(len(selector))
+	return N.lexsort((keys, pos[parents]))
+
+def tag(bundle, medium):
+	"""
+	Medium tag of the rays of bundle (in place): medium (a Medium; nothing for a RaysMedium). Only the
+	tag: the rays come from the same medium, their ref_index and scat_coeff are kept.
+	"""
+	if isinstance(medium, Medium) and bundle.get_num_rays():
+		if not bundle.has_property('medium_tag'):
+			bundle._create_property('medium_tag', None)
+		bundle.set_medium_tag(N.full(bundle.get_num_rays(), medium.tag, dtype=int))

@@ -216,12 +216,17 @@ class CausticTracer(object):
 				bundle = e.forward_bundle(self.n_rays, spectral_grid=self.camera.spectral_grid)
 				n = bundle.get_num_rays()
 				medium = e.ref_index if e.ref_index is not None else self.camera.ref_index
+				if medium is None and e.medium is not None:
+					medium = e.medium.index
 				if medium is not None:
 					grid = bundle.spectral_grid if spectral.is_hyperspectral(bundle) else None
 					bundle.set_ref_index(N.full(n, dispersion.start_tag(medium, grid)))
 				s_c = e.scat_coeff if e.scat_coeff is not None else getattr(self.camera, 'scat_coeff', None)
 				if s_c is not None or self.scattering:
 					bundle._create_property('scat_coeff', N.full(n, 0. if s_c is None else float(s_c)))
+				m = e.medium if e.medium is not None else getattr(self.camera, 'medium', None)
+				if m is not None:
+					bundle.set_medium(m)
 				bundle._create_property('caustic_k', N.zeros(n, dtype=int))
 				self.engine.ray_tracer(bundle, reps=self.reps, min_energy=self.min_energy, tree=False,
 					accel=self.accel, Kd_Tree=self.Kd_Tree, keep_last=False, backend=self.backend, device=self.device)

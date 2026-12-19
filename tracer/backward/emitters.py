@@ -45,7 +45,8 @@ class Emitter(object):
 	Medium of the light-traced rays of surface and point emitters (caustics, see
 	tracer.backward.caustics), attributes that can be set on an emitter: ref_index (refractive
 	index, or a material callable for a dispersive medium) and scat_coeff (scattering coefficient,
-	for scenes with scattering media). None: the camera's.
+	for scenes with scattering media), or medium (tracer.media.Medium: the rays are tagged with it).
+	None: the camera's.
 	"""
 	at_infinity = False
 	delta = False # cannot be hit: reached by connect() only
@@ -53,6 +54,7 @@ class Emitter(object):
 	spectrum = None
 	ref_index = None
 	scat_coeff = None
+	medium = None
 
 	def radiance(self, points, directions):
 		raise NotImplementedError

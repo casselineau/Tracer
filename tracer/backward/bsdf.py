@@ -43,6 +43,8 @@ def register(optics_class, adapter_class):
 	_registry.insert(0, (optics_class, adapter_class))
 
 def adapter_for(optics, adjoint=True):
+	if getattr(optics, 'medium', None) is not None: # a volume on the paths (Reflector(medium=)):
+		return DeltaAdapter(optics, adjoint) # shadow rays would ignore it
 	for cls, adapter in _registry:
 		if type(optics) is cls:
 			return adapter(optics, adjoint)
@@ -389,6 +391,21 @@ class DispersiveRoughAdapter(RoughRefractiveAdapter):
 		return f*(self._eta/light)**2
 
 register(oc.RoughRefractive, DispersiveRoughAdapter)
+
+def RefractorAdapter(optics, adjoint=True):
+	"""
+	tracer.refraction.Refractor: next-event estimation through a rough interface between clear media
+	(the adapters above); delta otherwise (smooth or slope-error interfaces, and media that attenuate
+	or scatter, which the shadow rays would ignore).
+	"""
+	from tracer.refraction import Rough
+	volume = any(m.scattering is not None for m in optics.media) or optics.attenuating
+	if isinstance(optics.interface, Rough) and not volume:
+		return (DispersiveRoughAdapter if optics.dispersive else RoughRefractiveAdapter)(optics, adjoint)
+	return DeltaAdapter(optics, adjoint)
+
+from tracer.refraction import Refractor
+register(Refractor, RefractorAdapter)
 
 # Former adapter names (one adapter now reads the parts of all reflective optics).
 LambertianAdapter = SemiLambertianAdapter = LambertianSpecularAdapter = SpectralLambertianAdapter = ReflectorAdapter
