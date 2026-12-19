@@ -173,7 +173,8 @@ class Reflector(object):
 		raise TypeError('%s depends on wavelength: use it through the optics call' % type(a).__name__)
 
 	# Parts that also run on CuPy arrays (GPU): see on_device()
-	device_parts = (rf.Constant, rf.Angular, rf.Specular, rf.Diffuse, rf.SpecularDiffuse, rf.SlopeError, type(None))
+	device_parts = (rf.Constant, rf.Angular, rf.Spectral, rf.AngularSpectral, rf.FresnelConductor, rf.Specular, rf.Diffuse,
+		rf.SpecularDiffuse, rf.SemiDiffuse, rf.AdjointSemiDiffuse, rf.AdjointSpecularDiffuse, rf.SlopeError, type(None))
 
 	def on_device(self, hit):
 		"""

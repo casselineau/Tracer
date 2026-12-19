@@ -18,3 +18,16 @@ def to_numpy(a):
 	if type(a).__module__.startswith('cupy'):
 		return a.get()
 	return a
+
+def device_copy(owner, name, value, xp):
+	"""
+	value (a NumPy array of owner, e.g. a table) on the array module xp: itself for NumPy, a copy
+	made once and kept on owner for CuPy.
+	"""
+	if xp is numpy:
+		return value
+	cache = owner.__dict__.setdefault('_device_copies', {})
+	key = (name, id(value))
+	if key not in cache:
+		cache[key] = xp.asarray(value)
+	return cache[key]

@@ -271,5 +271,60 @@ class TestGroupedTrace(unittest.TestCase):
 				lambda d, n: tab.fraction(abs((d*n).sum(axis=0))), lambda d, n: iam.fraction(abs((d*n).sum(axis=0)))):
 			N.testing.assert_allclose(cupy.asnumpy(f(cupy.asarray(d), cupy.asarray(n))), f(d, n), rtol=1e-13, atol=1e-15)
 
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_spectral_parts_same_values(self):
+		"""Absorptances depending on wavelength: the same values on the GPU (materials evaluated on the CPU)."""
+		import cupy
+		from tracer import reflectance as rf
+		class Metal(object):
+			def m(self, wl):
+				wl = N.asarray(wl, dtype=float)
+				return 1.2 + 2e-3*wl + 1j*(3. + 1e-3*wl)
+		rng = N.random.default_rng(5)
+		nr = 2000
+		d = rng.normal(size=(3, nr)); d /= N.sqrt((d**2).sum(axis=0))
+		nrm = N.tile(N.c_[[0., 0., 1.]], nr)
+		d[2] = -N.abs(d[2])
+		wl = rng.uniform(400., 1000., nr)
+		b = RayBundle(N.zeros((3, nr)), d, energy=N.ones(nr), wavelengths=wl)
+		class G(object):
+			def get_normals(self):
+				return nrm
+		hit = rf.Hit(G(), b, N.arange(nr))
+		parts = (rf.Spectral(N.r_[400., 700., 1000.], N.r_[.1, .5, .3]),
+			rf.AngularSpectral(N.linspace(0., N.pi/2., 4), N.r_[400., 1000.], N.linspace(.1, .9, 8)),
+			rf.FresnelConductor(Metal()), rf.FresnelConductor(1.5 + 2j))
+		for part in parts:
+			N.testing.assert_allclose(cupy.asnumpy(part.reflected_fraction(hit.on(cupy))), part.reflected_fraction(hit),
+				rtol=1e-12, atol=1e-14, err_msg=type(part).__name__)
+
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_samplers_same_statistics(self):
+		"""SemiDiffuse and the adjoint samplers: the same mean direction and weight on the GPU (other draws)."""
+		import cupy
+		from tracer import reflectance as rf
+		rng = N.random.default_rng(6)
+		nr = 200000
+		d = rng.normal(size=(3, nr)); d /= N.sqrt((d**2).sum(axis=0))
+		d[2] = -N.abs(d[2])
+		nrm = N.tile(N.c_[[0., 0., 1.]], nr)
+		b = RayBundle(N.zeros((3, nr)), d, energy=N.ones(nr))
+		class G(object):
+			def get_normals(self):
+				return nrm
+		hit = rf.Hit(G(), b, N.arange(nr))
+		semi = rf.SemiDiffuse(angular_range=.8, ang_range=1.2)
+		table = rf.SpecularDiffuse(N.r_[.2, .9], thetas=N.r_[0., N.pi/2.])
+		for dist in (semi, rf.AdjointSemiDiffuse(semi), rf.AdjointSpecularDiffuse(table)):
+			stats = []
+			for h, n_ in ((hit, nrm), (hit.on(cupy), cupy.asarray(nrm))):
+				w_dirs, w = dist.sample(h, n_)
+				w_dirs = cupy.asnumpy(w_dirs)
+				w = N.ones(nr) if w is None else cupy.asnumpy(w)
+				stats.append((w_dirs[2].mean(), w.mean(), w_dirs[2].std()/N.sqrt(nr), w.std()/N.sqrt(nr)))
+			(z0, w0, sz0, sw0), (z1, w1, sz1, sw1) = stats
+			self.assertLess(abs(z1 - z0), 5.*N.hypot(sz0, sz1), type(dist).__name__)
+			self.assertLess(abs(w1 - w0), 5.*N.hypot(sw0, sw1) + 1e-12, type(dist).__name__)
+
 if __name__ == '__main__':
 	unittest.main()

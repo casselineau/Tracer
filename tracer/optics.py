@@ -69,16 +69,17 @@ an Absorbing Medium.
 	returns:
 	parallel (p) and perpendicular (s) polarized reflectivities + transmission (refraction) angle
 	'''
-	b = (m2.real**2 - m2.imag**2- (n1*N.sin(theta1))**2)	
-	a = N.sqrt(b**2 + 4.*(m2.real*m2.imag)**2 ) 
+	xp = xp_of(theta1, m2)
+	b = (m2.real**2 - m2.imag**2- (n1*xp.sin(theta1))**2)	
+	a = xp.sqrt(b**2 + 4.*(m2.real*m2.imag)**2 ) 
 
-	p = N.sqrt(0.5*(a+b))
-	q = N.sqrt(0.5*(a-b))
+	p = xp.sqrt(0.5*(a+b))
+	q = xp.sqrt(0.5*(a-b))
 
-	theta2 = N.arctan(n1*N.sin(theta1)/p)
+	theta2 = xp.arctan(n1*xp.sin(theta1)/p)
 
-	R_s = ((n1*N.cos(theta1)-p)**2+q**2)/((n1*N.cos(theta1)+p)**2+q**2) # s is perpendicular to the plane of incidence	
-	R_p = ((p-n1*N.sin(theta1)*N.tan(theta1))**2+q**2)/((p+n1*N.sin(theta1)*N.tan(theta1))**2+q**2)*R_s # p is parallel to the plane of incidence
+	R_s = ((n1*xp.cos(theta1)-p)**2+q**2)/((n1*xp.cos(theta1)+p)**2+q**2) # s is perpendicular to the plane of incidence	
+	R_p = ((p-n1*xp.sin(theta1)*xp.tan(theta1))**2+q**2)/((p+n1*xp.sin(theta1)*xp.tan(theta1))**2+q**2)*R_s # p is parallel to the plane of incidence
 	
 	return R_p, R_s, theta2
 

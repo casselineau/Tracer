@@ -20,7 +20,7 @@ import numpy as N
 from tracer import optics, sources, spectral
 from tracer.spatial_geometry import rotation_to_z
 from ray_trace_utils.vector_manipulations import rotate_z_to_normal
-from tracer.array_module import xp_of, to_numpy
+from tracer.array_module import xp_of, to_numpy, device_copy
 from scipy.interpolate import RegularGridInterpolator
 
 class Hit(object):
@@ -85,13 +85,19 @@ class Hit(object):
 		new.directions = xp.asarray(self.directions)
 		new.normals = xp.asarray(self.normals)
 		new.energy = xp.asarray(self.energy)
+		if self.rays.has_property('wavelengths') and self.rays.get_wavelengths() is not None:
+			new._wavelengths = xp.asarray(self.rays.get_wavelengths(self.selector))
 		return new
 
 	def incidence_angles(self, normals=None):
-		return N.arccos(N.clip(self.cos_incidence(normals), 0., 1.))
+		cos = self.cos_incidence(normals)
+		xp = xp_of(cos)
+		return xp.arccos(xp.clip(cos, 0., 1.))
 
 	def wavelengths(self):
 		"""Wavelength of each ray (rays with one wavelength each)."""
+		if getattr(self, '_wavelengths', None) is not None: # on a device (see on())
+			return self._wavelengths
 		if not self.rays.has_property('wavelengths'):
 			raise ValueError('This optics depends on wavelength: the rays need wavelengths (or spectra, see tracer.spectral)')
 		return self.rays.get_wavelengths(self.selector)
@@ -204,7 +210,9 @@ class Spectral(object):
 		self.wavelengths = N.asarray(wavelengths, dtype=float)
 		self.absorptances = N.asarray(absorptances, dtype=float)
 	def reflected_fraction(self, hit):
-		return hit.evaluate(lambda l: 1. - N.interp(l, self.wavelengths, self.absorptances))
+		xp = xp_of(hit.directions)
+		wl, a = device_copy(self, 'wl', self.wavelengths, xp), device_copy(self, 'a', self.absorptances, xp)
+		return hit.evaluate(lambda l: 1. - xp.interp(l, wl, a))
 
 class AngularSpectral(object):
 	"""
@@ -224,19 +232,21 @@ class AngularSpectral(object):
 
 	def _check_thetas(self, thetas):
 		th = self.interpolator.grid[0]
-		thetas = N.asarray(thetas, dtype=float)
-		if N.any(thetas < th[0]) or N.any(thetas > th[-1]):
+		xp = xp_of(thetas)
+		thetas = xp.asarray(thetas, dtype=float)
+		if bool(xp.any(thetas < th[0])) or bool(xp.any(thetas > th[-1])):
 			raise ValueError('Incidence angles outside the range of the table')
-		return thetas, th
+		return thetas, device_copy(self, 'th', th, xp)
 
 	def absorptance(self, thetas, wavelengths):
 		"""Absorptance at pairs (thetas[i], wavelengths[i]): bilinear interpolation in the table."""
-		table = self.interpolator.values
+		xp = xp_of(thetas, wavelengths)
+		table = device_copy(self, 'table', self.interpolator.values, xp)
 		thetas, th = self._check_thetas(thetas)
-		wl = self.wavelengths
-		wavelengths = N.clip(wavelengths, wl[0], wl[-1])
-		i = N.clip(N.searchsorted(th, thetas, side='right') - 1, 0, len(th) - 2)
-		j = N.clip(N.searchsorted(wl, wavelengths, side='right') - 1, 0, len(wl) - 2)
+		wl = device_copy(self, 'wl', self.wavelengths, xp)
+		wavelengths = xp.clip(wavelengths, self.wavelengths[0], self.wavelengths[-1])
+		i = xp.clip(xp.searchsorted(th, thetas, side='right') - 1, 0, len(th) - 2)
+		j = xp.clip(xp.searchsorted(wl, wavelengths, side='right') - 1, 0, len(wl) - 2)
 		a = (thetas - th[i])/(th[i+1] - th[i])
 		b = (wavelengths - wl[j])/(wl[j+1] - wl[j])
 		return (1. - a)*((1. - b)*table[i, j] + b*table[i, j+1]) + a*((1. - b)*table[i+1, j] + b*table[i+1, j+1])
@@ -280,7 +290,12 @@ class FresnelConductor(object):
 		self.n1 = n1
 
 	def reflectance(self, theta, wavelengths=None):
-		m = self.material.m(wavelengths) if hasattr(self.material, 'm') else self.material
+		xp = xp_of(theta, wavelengths)
+		if hasattr(self.material, 'm'): # materials are evaluated on the CPU
+			m = self.material.m(to_numpy(wavelengths))
+			m = xp.asarray(m) if xp is not N else m
+		else:
+			m = self.material
 		R_p, R_s, theta2 = optics.fresnel_to_attenuating(self.n1, m, theta)
 		return (R_p + R_s)/2.
 
@@ -354,7 +369,7 @@ def _weights(n, mask, w):
 	"""Per-ray weights: w on the rays mask, 1 elsewhere; None if all 1."""
 	if N.ndim(w) == 0 and w == 1.:
 		return None
-	out = N.ones(n)
+	out = xp_of(w, mask).ones(n)
 	out[mask] = w
 	return out
 
@@ -422,11 +437,12 @@ class SemiDiffuse(object):
 
 	def sample(self, hit, normals):
 		in_directs = hit.directions
-		angs = N.arccos(N.clip(-N.sum(in_directs*normals, axis=0), -1., 1.))
+		xp = xp_of(in_directs, normals)
+		angs = xp.arccos(xp.clip(-xp.sum(in_directs*normals, axis=0), -1., 1.))
 		glancing = angs > self.angular_range
-		directs = N.empty_like(in_directs)
+		directs = xp.empty_like(in_directs)
 		directs[:,glancing] = optics.reflections(in_directs[:,glancing], normals[:,glancing])
-		diffuse = N.flatnonzero(~glancing)
+		diffuse = xp.flatnonzero(~glancing)
 		directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], self.ang_range, self.guide, diffuse)
 		return directs, _weights(hit.n, diffuse, w)
 
@@ -438,7 +454,8 @@ class SemiDiffuse(object):
 # distribution, and gives the matching densities for next-event estimation.
 
 def _angles(directions, normals):
-	return N.arccos(N.clip(N.abs(N.sum(directions*normals, axis=0)), 0., 1.))
+	xp = xp_of(directions, normals)
+	return xp.arccos(xp.clip(xp.abs(xp.sum(directions*normals, axis=0)), 0., 1.))
 
 class AdjointSemiDiffuse(object):
 	"""
@@ -464,23 +481,25 @@ class AdjointSemiDiffuse(object):
 		return N.sin(self.dist.angular_range)**2/N.sin(self.dist.ang_range)**2
 
 	def specular_probability(self, theta_d):
+		xp = xp_of(theta_d)
 		spec_ok, diff_ok = theta_d > self.dist.angular_range, theta_d <= self.dist.ang_range
-		return N.where(spec_ok & diff_ok, 1./(1. + self.ratio()), N.where(spec_ok, 1., 0.))
+		return xp.where(spec_ok & diff_ok, 1./(1. + self.ratio()), xp.where(spec_ok, 1., 0.))
 
 	def sample(self, hit, normals):
 		d = hit.directions
+		xp = xp_of(d, normals)
 		theta_d = _angles(d, normals)
 		q = self.specular_probability(theta_d)
-		spec = N.random.uniform(size=hit.n) < q
-		directs = N.empty_like(d)
-		weight = N.zeros(hit.n)
+		spec = xp.random.uniform(size=hit.n) < q
+		directs = xp.empty_like(d)
+		weight = xp.zeros(hit.n)
 		directs[:,spec] = optics.reflections(d[:,spec], normals[:,spec])
 		weight[spec] = 1./q[spec]
-		diffuse = N.flatnonzero(~spec)
+		diffuse = xp.flatnonzero(~spec)
 		if len(diffuse):
 			directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], self.dist.angular_range, self.guide, diffuse)
 			ok = theta_d[diffuse] <= self.dist.ang_range
-			weight[diffuse] = N.where(ok, w*self.ratio()/N.where(ok, 1. - q[diffuse], 1.), 0.)
+			weight[diffuse] = xp.where(ok, w*self.ratio()/xp.where(ok, 1. - q[diffuse], 1.), 0.)
 		return directs, weight
 
 class AdjointSpecularDiffuse(object):
@@ -506,19 +525,21 @@ class AdjointSpecularDiffuse(object):
 		self.dist.guide = guide
 
 	def specular_probability(self, s_d):
+		xp = xp_of(s_d)
 		den = s_d + 1. - self.s_mean
-		return N.where(den > 0., s_d/N.where(den > 0., den, 1.), 1.)
+		return xp.where(den > 0., s_d/xp.where(den > 0., den, 1.), 1.)
 
 	def sample(self, hit, normals):
 		d = hit.directions
+		xp = xp_of(d, normals)
 		s_d = self.dist.get_specularity(d, normals)
 		q = self.specular_probability(s_d)
-		spec = N.random.uniform(size=hit.n) < q
-		directs = N.empty_like(d)
-		weight = N.zeros(hit.n)
+		spec = xp.random.uniform(size=hit.n) < q
+		directs = xp.empty_like(d)
+		weight = xp.zeros(hit.n)
 		directs[:,spec] = optics.reflections(d[:,spec], normals[:,spec])
 		weight[spec] = s_d[spec]/q[spec]
-		diffuse = N.flatnonzero(~spec)
+		diffuse = xp.flatnonzero(~spec)
 		if len(diffuse):
 			directs[:,diffuse], w = _diffuse_part(hit, normals[:,diffuse], N.pi/2., self.guide, diffuse)
 			s_w = self.dist.get_specularity(directs[:,diffuse], normals[:,diffuse])
