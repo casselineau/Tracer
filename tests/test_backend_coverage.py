@@ -479,8 +479,9 @@ class TestOptics(CoverageCase):
 def gpu_model(model, kind):
 	"""True if optics_device='cuda' evaluates this model on the GPU for these rays."""
 	if isinstance(model, Refractor):
-		return oc.shared_optics(model) is not None and kind != 'spec' and model.single_ray
-	return isinstance(model, oc.Reflector) and oc.shared_optics(model) is not None and kind != 'spec' and \
+		return oc.shared_optics(model) is not None and model.single_ray
+	return isinstance(model, oc.Reflector) and oc.shared_optics(model) is not None and \
+		(kind != 'spec' or not getattr(model.distribution, 'spectral', False)) and \
 		getattr(model.distribution, 'guide', None) is None and \
 		all(type(p) in oc.Reflector.device_parts for p in (model.absorptance, model.distribution, model.normals))
 

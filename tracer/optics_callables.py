@@ -8,7 +8,7 @@ from tracer.reflectance import Constant, Angular, Spectral, AngularSpectral, Fre
 	Specular, Diffuse, SpecularDiffuse, SemiDiffuse
 from tracer.brdf import CookTorranceBRDF, BRDFTable, RoughDielectricBSDF, BSDFTable
 import numpy as N
-from tracer.array_module import to_numpy
+from tracer.array_module import to_numpy, xp_of
 from tracer.ray_bundle import RayBundle, concatenate_rays
 from tracer import media
 from tracer.media import Medium, HenyeyGreenstein, RaysMedium
@@ -17,6 +17,7 @@ from tracer.refraction import Refractor, Smooth, SlopeError, Rough
 from abc import ABC, abstractmethod
 from itertools import combinations
 import copy
+import contextlib
 from copy import deepcopy
 
 import sys, inspect
@@ -179,10 +180,12 @@ class Reflector(object):
 
 	def on_device(self, hit):
 		"""
-		True if this hit can be evaluated on a GPU: all parts support it, the rays have one
-		wavelength each, and the diffuse reflections are not guided.
+		True if this hit can be evaluated on a GPU: all parts support it, the diffuse reflections are
+		not guided, and for hyperspectral rays the distribution does not depend on wavelength (the
+		absorptance's spectral factor is computed on the GPU).
 		"""
-		return (not hit.hyperspectral and getattr(self.distribution, 'guide', None) is None
+		return ((not hit.hyperspectral or not getattr(self.distribution, 'spectral', False))
+			and getattr(self.distribution, 'guide', None) is None
 			and all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals)))
 
 	def __call__(self, geometry, rays, selector):
@@ -207,7 +210,8 @@ class Reflector(object):
 			ends[:,scat] = points
 		# The incident rays at the end of their path in the medium, attenuated (one per hit).
 		arriving = rays.inherit(selector, vertices=ends, parents=selector)
-		self.attenuations, self.spectral_attenuations = media.attenuate((m,), N.zeros(n, dtype=int), rays, arriving)
+		self.attenuations, self.spectral_attenuations = media.attenuate((m,), N.zeros(n, dtype=int), rays, arriving,
+			xp=getattr(geometry, 'xp', N))
 		reach = N.flatnonzero(~scat)
 		if not scat.any():
 			outg = self._surface(geometry, arriving, N.arange(n))
@@ -418,22 +422,24 @@ def _fresnel_nodes(cos_i, n1, n2):
 	with cos_i = |cos| of the incidence angle (e.g. (K, n) at K wavelength nodes): the real part, and
 	1 where the real indices give total internal reflection (the test of optics.refractions).
 	"""
-	ratio = N.real(n2)/N.real(n1)
+	xp = xp_of(cos_i, n1, n2) # NumPy or CuPy
+	quiet = N.errstate(invalid='ignore', divide='ignore') if xp is N else contextlib.nullcontext()
+	ratio = xp.real(n2)/xp.real(n1)
 	tir = cos_i**2 < 1. - ratio**2
 	sin2 = 1. - cos_i**2
-	if not (N.any(N.imag(n1)) or N.any(N.imag(n2))): # real indices: real arithmetic (TIR masked below)
-		n1, n2 = N.real(n1), N.real(n2)
-		with N.errstate(invalid='ignore', divide='ignore'):
-			bar = N.sqrt(1. - (n1/n2)**2*sin2)
+	if not (bool(xp.any(xp.imag(n1))) or bool(xp.any(xp.imag(n2)))): # real indices: real arithmetic (TIR masked below)
+		n1, n2 = xp.real(n1), xp.real(n2)
+		with quiet:
+			bar = xp.sqrt(1. - (n1/n2)**2*sin2)
 			Rs = ((n1*cos_i - n2*bar)/(n1*cos_i + n2*bar))**2
 			Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
-		return N.where(tir, 1., (Rs + Rp)/2.)
-	with N.errstate(invalid='ignore', divide='ignore'):
-		bar = N.sqrt(1. - (n1/n2)**2*sin2 + 0j)
+		return xp.where(tir, 1., (Rs + Rp)/2.)
+	with quiet:
+		bar = xp.sqrt(1. - (n1/n2)**2*sin2 + 0j)
 		Rs = ((n1*cos_i - n2*bar)/(n1*cos_i + n2*bar))**2
 		Rp = ((n1*bar - n2*cos_i)/(n1*bar + n2*cos_i))**2
-		R = N.real((Rs + Rp)/2.)
-	return N.where(tir, 1., R)
+		R = xp.real((Rs + Rp)/2.)
+	return xp.where(tir, 1., R)
 
 class Absorbant(object):
 	"""

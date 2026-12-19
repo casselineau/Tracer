@@ -69,7 +69,7 @@ class Hit(object):
 		sub.normals = self.normals[:,mask] if N.ndim(self.normals) == 2 and self.normals.shape[1] == self.n else self.normals
 		sub.energy = self.energy[mask]
 		if self.hyperspectral:
-			sub.spectra = self.spectra[:,mask]
+			sub.spectra = self.spectra[:,to_numpy(mask)]
 		return sub
 
 	def cos_incidence(self, normals=None):
@@ -80,8 +80,9 @@ class Hit(object):
 
 	def on(self, xp):
 		"""
-		This hit with its per-ray arrays (directions, normals, energy) on the array module xp (e.g.
-		cupy: the parts evaluating it then run on the GPU). Rays with one wavelength each only.
+		This hit with its per-ray arrays (directions, normals, energy, wavelengths) on the array module
+		xp (e.g. cupy: the parts evaluating it then run on the GPU). The spectra of hyperspectral rays
+		stay on the host: spectral factors (len(grid), n) are computed on xp and applied there.
 		"""
 		new = copy.copy(self)
 		new.directions = xp.asarray(self.directions)
@@ -111,10 +112,11 @@ class Hit(object):
 		ray, returned as (n,). per_ray - arrays (n,) of other arguments (e.g. incidence angles).
 		"""
 		if self.hyperspectral:
+			xp = xp_of(self.directions, *per_ray)
 			n_wl = len(self.grid)
-			lambdas = N.repeat(self.grid, self.n)
-			args = [N.tile(a, n_wl) for a in per_ray]
-			return N.reshape(func(lambdas, *args), (n_wl, self.n))
+			lambdas = xp.repeat(xp.asarray(self.grid), self.n)
+			args = [xp.tile(a, n_wl) for a in per_ray]
+			return xp.reshape(func(lambdas, *args), (n_wl, self.n))
 		return func(self.wavelengths(), *per_ray)
 
 def local_frames(directions, normals):
@@ -261,13 +263,14 @@ class AngularSpectral(object):
 		(table to the grid's wavelengths first, then each ray's angle), with a fast path for tables
 		without angular dependence.
 		"""
+		xp = xp_of(thetas)
 		table = self.interpolator.values
 		thetas, th = self._check_thetas(thetas)
 		wl = N.clip(grid, self.wavelengths[0], self.wavelengths[-1])
 		if N.all(table == table[:1]):
-			return N.broadcast_to(N.interp(wl, self.wavelengths, table[0])[:,None], (len(wl), len(thetas)))
-		on_grid = N.array([N.interp(wl, self.wavelengths, row) for row in table])
-		i = N.clip(N.searchsorted(th, thetas, side='right') - 1, 0, len(th) - 2)
+			return xp.broadcast_to(xp.asarray(N.interp(wl, self.wavelengths, table[0]))[:,None], (len(wl), len(thetas)))
+		on_grid = xp.asarray(N.array([N.interp(wl, self.wavelengths, row) for row in table])) # small: on the CPU
+		i = xp.clip(xp.searchsorted(th, thetas, side='right') - 1, 0, len(th) - 2)
 		a = (thetas - th[i])/(th[i+1] - th[i])
 		return (1. - a)*on_grid[i].T + a*on_grid[i+1].T
 

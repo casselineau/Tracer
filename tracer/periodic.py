@@ -70,7 +70,7 @@ class Periodic(object):
 		if m is not None:
 			if m.attenuates:
 				self.attenuations, self.spectral_attenuations = attenuate((m,), N.zeros(len(loc), dtype=int), rays, outg,
-					path_ends=ends)
+					path_ends=ends, xp=getattr(geometry, 'xp', N))
 			else:
 				self.attenuations = N.zeros(len(loc))
 				self.spectral_attenuations = N.zeros(props['spectra'].shape) \

@@ -107,12 +107,14 @@ class Refractor(object):
 
 	def on_device(self, rays):
 		"""
-		True if a call can run on a GPU (see TracerEngine.ray_tracer(optics_device=...)): rays with one
-		wavelength each, one outgoing ray per hit (any interface). The indices of dispersive media are
-		evaluated on the CPU; the scattering, Fresnel choice or microfacet sampling and the directions
-		on the GPU (its own random numbers: statistical agreement with the CPU).
+		True if a call can run on a GPU (see TracerEngine.ray_tracer(optics_device=...)): one outgoing
+		ray per hit. The indices of dispersive media are evaluated on the CPU; the scattering, Fresnel
+		choice or microfacet sampling and the directions on the GPU (its own random numbers:
+		statistical agreement with the CPU). Hyperspectral rays: the Fresnel reflectances at the
+		wavelength nodes and the transmittances on the GPU, the spectra on the host (rough interfaces
+		between dispersive media on the CPU).
 		"""
-		return self.single_ray and not spectral.is_hyperspectral(rays)
+		return self.single_ray
 
 	# Indices ------------------------------------------------------------------------------------
 
@@ -192,7 +194,7 @@ class Refractor(object):
 		outg = self._bundle(out, rays, selector)
 		if self.attenuating:
 			parent_side = side[self._loc]
-			self.attenuations, self.spectral_attenuations = attenuate(media, parent_side, rays, outg)
+			self.attenuations, self.spectral_attenuations = attenuate(media, parent_side, rays, outg, xp=xp)
 		return outg
 
 	def _bundle(self, out, rays, selector):
@@ -310,9 +312,18 @@ class Refractor(object):
 			P[one] = R1
 		Rm = N.ones((K, len(many)))
 		w = dispersion.trapezoid(grid)[:,None]
-		for c0 in range(0, len(many), 8192):
-			c = many[c0:c0 + 8192]
-			Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(N.arange(K)[:,None], c[None,:]))
+		xp = getattr(self, '_xp', N)
+		if xp is not N and len(many): # on the GPU: the reflectances at every node
+			mk_d = [xp.asarray(m) for m in mk]
+			for c0 in range(0, len(many), 65536):
+				c = many[c0:c0 + 65536]
+				s0 = xp.asarray(side[c] == 0)[None,:]
+				n1, n2 = xp.where(s0, mk_d[0][:,None], mk_d[1][:,None]), xp.where(s0, mk_d[1][:,None], mk_d[0][:,None])
+				Rm[:, c0:c0 + len(c)] = to_numpy(_fresnel_nodes(xp.asarray(cos_i[c]), n1, n2))
+		else:
+			for c0 in range(0, len(many), 8192):
+				c = many[c0:c0 + 8192]
+				Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(N.arange(K)[:,None], c[None,:]))
 		if len(many):
 			Sm = S[:, many]
 			E = N.sum(w*Sm, axis=0)
@@ -348,7 +359,8 @@ class Refractor(object):
 	def _rough(self, out, loc, rays, sel, directions, normals, inters, side):
 		"""GGX microfacets: one direction per hit; per node weights for hyperspectral dispersive rays."""
 		eta_i, eta_o, _ = self.indices(rays, sel, side)
-		xp = getattr(self, '_xp', N) # CuPy on the GPU: the sampling (indices from the CPU)
+		poly = spectral.is_hyperspectral(rays)
+		xp = N if poly and self.dispersive else getattr(self, '_xp', N) # CuPy on the GPU: the sampling (indices from the CPU)
 		if xp is not N:
 			directions, normals, eta_i, eta_o = (xp.asarray(a) for a in (directions, normals, eta_i, eta_o))
 		if self.normals is not None:

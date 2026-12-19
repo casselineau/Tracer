@@ -21,6 +21,7 @@ Tags are indices in this process's registry of media: rays pickled to another pr
 their tags only if that process created the same media in the same order (fork does).
 """
 import numpy as N
+from tracer.array_module import to_numpy
 from ray_trace_utils.sampling import Henyey_Greenstein
 from tracer import spectral, dispersion, optics
 
@@ -325,12 +326,13 @@ def scatter(media, side, rays, selector, inters, keep_path_lengths=False, xp=N):
 	dirs = rotate_z_to_normal(dirs, d[:,scat]) # about the incident directions
 	return to_numpy(scat), to_numpy(points), to_numpy(dirs), to_scatter
 
-def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
+def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, xp=N):
 	"""
 	Attenuate new_bundle (in place) along the path from the vertex of each parent ray in
 	previous_bundle to path_ends (default: the new vertices), in the medium media[parent_side] of
 	the parent. Returns the energy lost by each new ray, and for hyperspectral rays the spectral
-	power lost (None otherwise).
+	power lost (None otherwise). xp - array module for the transmittances of hyperspectral rays at
+	each node (e.g. cupy: computed on the GPU, applied on the host).
 	"""
 	parents = new_bundle.get_parents()
 	prev = previous_bundle.get_vertices(parents)
@@ -356,22 +358,24 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None):
 		# As before media: a grey coefficient scales the spectra and the energy alike; an absorption
 		# index per wavelength, the energy then being the integral of the new spectra.
 		grid = new_bundle.spectral_grid
-		T = N.ones((len(grid), n))
+		T = xp.ones((len(grid), n))
 		new_energy = energy.copy()
+		on = xp.asarray # the host arrays on xp (themselves for NumPy)
 		if grey.any():
 			Tg = N.exp(-mu[grey]*lengths[grey])
-			T[:,grey] = Tg[None,:]
+			T[:,on(grey)] = on(Tg)[None,:]
 			new_energy[grey] = energy[grey]*Tg
 		k_rays = absorbing[parent_side]
+		L, g = on(lengths), on(grid)
 		if k_rays.any():
-			k = N.array([N.zeros(len(grid)) if isinstance(m, RaysMedium) else N.imag(m.m(grid))
-				for m in media])[parent_side[k_rays]].T # (n_wl, n_k)
-			T[:,k_rays] = N.exp(-4.*N.pi*lengths[None,k_rays]*k/grid[:,None])
+			k = on(N.array([N.zeros(len(grid)) if isinstance(m, RaysMedium) else N.imag(m.m(grid))
+				for m in media]))[on(parent_side[k_rays])].T # (n_wl, n_k)
+			T[:,on(k_rays)] = xp.exp(-4.*N.pi*L[None,on(k_rays)]*k/g[:,None])
 		if rays_k.any():
-			T[:,rays_k] = N.exp(-4.*N.pi*lengths[None,rays_k]*k_own[None,:]/grid[:,None])
+			T[:,on(rays_k)] = xp.exp(-4.*N.pi*L[None,on(rays_k)]*on(k_own)[None,:]/g[:,None])
 			k_rays = k_rays | rays_k
 		if grey.any() or k_rays.any():
-			P = spectra_before*T # new array
+			P = spectra_before*to_numpy(T) # new array
 			new_bundle.set_spectra(P)
 			if k_rays.all(): # the whole array: the same rounding as the former code
 				new_energy = spectral.integrate(P, grid)
