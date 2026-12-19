@@ -13,7 +13,6 @@ from tracer.assembly import Assembly
 from tracer.spatial_geometry import rotx, roty, rotz, rotation_to_z
 from tracer.tracer_engine import TracerEngine
 
-from tracer.tracer_engine_mp import TracerEngineMP
 
 from tracer.models.one_sided_mirror import one_sided_receiver
 from tracer.models.heliostat_field import HeliostatField, radial_stagger, solar_vector
@@ -182,7 +181,7 @@ class TowerScene():
 
 		# Raytrace:
 		mcrt = time.clock()
-		e = TracerEngineMP(self.plant)
+		e = TracerEngine(self.plant)
 		procs = 1
 		e.minener = 1e-10
 		timer_mcrt += time.clock()-mcrt
@@ -201,7 +200,7 @@ class TowerScene():
 			self.flux = 1000.
 			for s in range(procs):
 				sources.append(self.gen_rays(num_rays=bundlesize/float(procs), flux=self.flux/float(procs)))
-			e.multi_ray_sim(sources=sources, procs=procs)
+			e.ray_tracer(concatenate_rays(sources), reps=1000, min_energy=e.minener)
 			self.plant = e._asm
 			self.field._heliostats = self.plant._assemblies[0].get_surfaces()
 			self.rec = self.plant._objects[0].get_surfaces()[0]

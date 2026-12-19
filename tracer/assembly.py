@@ -150,12 +150,15 @@ class Assembly(HasFrame):
 			if hasattr(s.get_optics_manager(), 'reset'):
 				s.get_optics_manager().reset()
 
-	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size=None):
+	def get_scene_graph(self, resolution, fluxmap, trans, vmin, vmax, bounding_boxes, infinite_size=None,
+			registry=None, parents=()):
 		"""
 		Coin3D scene graph of the assembly. With bounding_boxes, the axis-aligned
 		boxes of the BoundaryBox boundaries of every object in this assembly and its
 		sub-assemblies are drawn as black wireframes, in global coordinates.
-		Other arguments as in Surface.get_scene_graph().
+		Other arguments as in Surface.get_scene_graph(); parents are the containers of this
+		assembly, as (container, index) pairs (index: its place in its parent's sub-assemblies,
+		None for the top assembly).
 		"""
 		from pivy import coin
 		n0 = coin.SoSeparator()
@@ -163,11 +166,20 @@ class Assembly(HasFrame):
 
 		# Boxes are in global coordinates: drawn once, here, outside the
 		# assembly transforms, so the sub-assemblies do not draw them.
-		for asm in self._assemblies:
-			n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, False, infinite_size))
-
-		for obj in self._objects:
-			n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
+		if registry is None:
+			for asm in self._assemblies:
+				n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, False, infinite_size))
+			for obj in self._objects:
+				n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size))
+		else:
+			if not parents:
+				parents = ((self, None),)
+			for k, asm in enumerate(self._assemblies):
+				n.addChild(asm.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, False, infinite_size,
+					registry=registry, parents=tuple(parents) + ((asm, k),)))
+			for k, obj in enumerate(self._objects):
+				n.addChild(obj.get_scene_graph(resolution, fluxmap, trans, vmin, vmax, infinite_size,
+					registry=registry, parents=tuple(parents) + ((obj, k),)))
 		n0.addChild(n)
 
 		if bounding_boxes:

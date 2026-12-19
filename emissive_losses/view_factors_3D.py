@@ -10,7 +10,8 @@ from tracer.optics_callables import *
 from tracer.object import *
 from tracer.spatial_geometry import *
 from tracer.sources import *
-from tracer.tracer_engine_mp import *
+from tracer.tracer_engine import *
+from tracer.ray_bundle import concatenate_rays
 from tracer.CoIn_rendering.rendering import *
 
 #import matplotlib.pyplot as plt
@@ -138,7 +139,7 @@ class FONaR_RTVF(RTVF):
 
 		self.ray_counts = N.ones(len(areas))*self.num_rays
 
-		vf_tracer = TracerEngineMP(Assembly)
+		vf_tracer = TracerEngine(Assembly)
 		vf_tracer.itmax = 1 # stop iteration after this many ray bundles were generated (i.e. after the original rays intersected some surface this many times).
 		vf_tracer.minener = 1e-15 # minimum energy threshold
 		stable_stats = N.zeros(N.shape(self.progress))
@@ -187,8 +188,8 @@ class FONaR_RTVF(RTVF):
 										source._directions = -source._directions
 						S.append(source)
 
-					vf_tracer.multi_ray_sim(S, procs=procs)
-					self.A = vf_tracer._asm # due to multiprocessing inheritance break
+					vf_tracer.ray_tracer(concatenate_rays(S), reps=1000, min_energy=1e-10)
+					self.A = vf_tracer._asm
 					#if i%10==0.:
 					#	print 'Surface ',i,'/', N.shape(self.VF)[0]
 					'''
@@ -477,7 +478,7 @@ class Two_N_parameters_cavity_RTVF(RTVF):
 		el_FRUs = self.el_FRUs
 		el_CON = self.el_CON
 
-		vf_tracer = TracerEngineMP(A)
+		vf_tracer = TracerEngine(A)
 		vf_tracer.itmax = 1 # stop iteration after this many ray bundles were generated (i.e. after the original rays intersected some surface this many times).
 		vf_tracer.minener = 1e-10 # minimum energy threshold
 		stable_stats = 0
@@ -491,11 +492,11 @@ class Two_N_parameters_cavity_RTVF(RTVF):
 				for p in xrange(procs):
 					SA.append(solar_disk_bundle(self.ray_counts[0]/procs, center=N.vstack([0,0,0]), direction=N.array([0,0,1]), radius=apertureRadius, ang_range=N.pi/2., flux=1./(N.pi*self.apertureRadius**2.)/procs))
 
-				vf_tracer.multi_ray_sim(SA, procs = procs)
+				vf_tracer.ray_tracer(concatenate_rays(SA), reps=1000, min_energy=1e-10)
 
 				#view = Renderer(vf_tracer)
 				#view.show_rays()
-				self.A = vf_tracer._asm #due to multiprocessing inheritance break
+				self.A = vf_tracer._asm
 				self.alloc_VF(0)
 
 			for elf in xrange(int(el_FRUs[0])):
@@ -509,9 +510,9 @@ class Two_N_parameters_cavity_RTVF(RTVF):
 					S = []
 					for p in xrange(procs):
 						S.append(self.gen_source(num_rays/procs, r0, r1, depth, center, rays_in, procs=procs))
-					vf_tracer.multi_ray_sim(S, procs=procs)
+					vf_tracer.ray_tracer(concatenate_rays(S), reps=1000, min_energy=1e-10)
 
-					self.A = vf_tracer._asm #due to multiprocessing inheritance break
+					self.A = vf_tracer._asm
 					self.alloc_VF(elf+1)
 
 
@@ -532,11 +533,11 @@ class Two_N_parameters_cavity_RTVF(RTVF):
 						S = []
 						for p in xrange(procs):
 							S.append(self.gen_source(num_rays/procs, r0, r1, depth, center, rays_in, procs=procs))
-						vf_tracer.multi_ray_sim(S, procs=procs)
+						vf_tracer.ray_tracer(concatenate_rays(S), reps=1000, min_energy=1e-10)
 						#view = Renderer(vf_tracer)
 						#view.show_rays()
 
-						self.A = vf_tracer._asm #due to multiprocessing inheritance break
+						self.A = vf_tracer._asm
 
 						self.alloc_VF(1+N.sum(el_FRUs[:n+1])-el_FRUs[n]+elf)
 
@@ -552,9 +553,9 @@ class Two_N_parameters_cavity_RTVF(RTVF):
 					S = []
 					for p in xrange(procs):
 						S.append(self.gen_source(num_rays/procs, r0, r1, depth, center, rays_in, procs=procs))
-					vf_tracer.multi_ray_sim(S, procs=procs)
+					vf_tracer.ray_tracer(concatenate_rays(S), reps=1000, min_energy=1e-10)
 
-					self.A = vf_tracer._asm #due to multiprocessing inheritance break
+					self.A = vf_tracer._asm
 
 					self.alloc_VF(N.sum(el_FRUs)+elc+1)
 

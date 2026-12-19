@@ -5,6 +5,7 @@
 
 import numpy as N
 from .quadric import QuadricGM
+from .geometry_manager import resolution_pair
 
 class SphericalGM(QuadricGM):
 	"""
@@ -72,13 +73,9 @@ class SphericalGM(QuadricGM):
 		x, y, z - each a 2D array holding in its (i,j) cell the x, y, and z
 			coordinate (respectively) of point (i,j) in the mesh.
 		"""
-		if resolution is None:
-			resolution = 40
-		resolution = int(resolution)
+		theta, phi = self._bins(resolution)
+		theta = N.vstack(theta)
 
-		theta = N.vstack(N.linspace(0., N.pi, resolution+1))
-		phi = N.linspace(0., 2.*N.pi, resolution*2+1)
-		
 		x = self._rad * N.sin(theta) * N.cos(phi)
 		y = self._rad * N.sin(theta) * N.sin(phi)
 		z = N.tile(self._rad * N.cos(theta), (1, x.shape[1]))
@@ -89,24 +86,37 @@ class SphericalGM(QuadricGM):
 		'''
 		Polar mesh for spherical surfaces
 		'''
-
-		ths_bin = N.linspace(0., N.pi, resolution+1)
-		phis_bin = N.linspace(0., 2.*N.pi, resolution*2+1)
+		ths_bin, phis_bin = self._bins(resolution)
 		ths = N.arccos(local_coords[2]/self._rad)
 		phis = N.arctan2(local_coords[1], local_coords[0])
 		phis[phis<0.] += 2.*N.pi
 		eners = N.histogram2d(ths, phis, bins=[ths_bin, phis_bin], weights=eners)[0]
-		ths_bin = N.vstack(ths_bin)
-		dphi = phis_bin[1:]-phis_bin[:-1]
-		areas = self._rad**2.*dphi*(N.cos(ths_bin[:-1])-N.cos(ths_bin[1:]))
-		flux = eners/areas
-		return N.hstack(flux)
+		return N.hstack(eners)/self.cell_areas(resolution)
+
+	def cell_areas(self, resolution):
+		"""Areas of the cells of get_fluxmap(resolution), in the same order."""
+		ths_bin, phis_bin = self._bins(resolution)
+		return N.hstack(self._rad**2*N.outer(N.cos(ths_bin[:-1]) - N.cos(ths_bin[1:]), N.diff(phis_bin)))
+
+	resolution_axes = ('theta', 'phi')
+
+	def _bins(self, resolution):
+		"""
+		Polar (theta, from +z) and azimuth (phi) bin edges of the mesh and fluxmap: a number r
+		gives r x 2r bins (default 40), a pair (n_theta, n_phi) is used as it is.
+		"""
+		n_t, n_p = self.axis_nodes(resolution)
+		return n_t.edges(0., N.pi), n_p.edges(0., 2.*N.pi)
+
+	node_defaults = dict(factors=(1, 2))
 
 class HemisphereGM(SphericalGM):
 	"""
 	Trims the SphericalGM by only selecting intersection points in the lower
 	hemisphere (z < 0).
 	"""
+	resolution_axes = None # its mesh() takes one number
+
 	def _inside_local(self, coords):
 		"""Only intersections in the lower hemisphere (local z <= 0)."""
 		return coords[:,2] <= 0
@@ -187,11 +197,7 @@ class CutSphereGM(SphericalGM):
 			global coordinates, so the frame is needed to place the mesh. If None, the
 			frame of the latest find_intersections() is used, or the identity.
 		"""
-		if resolution is None:
-			resolution = 40
-		resolution = int(resolution)
-		theta = N.linspace(0., N.pi, resolution+1)
-		phi = N.linspace(0., 2.*N.pi, 2*resolution+1)
+		theta, phi = self._bins(resolution)
 		TH, PH = N.meshgrid(theta, phi, indexing='ij')
 		if self._bound is None:
 			return self._sph_points(TH, PH)
@@ -242,6 +248,8 @@ class SphericalRectFacet(SphericalGM):
 	'''
 	A rectangular section of a spherical surface.
 	'''
+
+	resolution_axes = None # its mesh() takes one number
 
 	def __init__(self, radius, lx, ly):
 		SphericalGM.__init__(self, radius)

@@ -17,6 +17,10 @@ from tracer.surface import Surface
 from tracer.flat_surface import RectPlateGM
 from tracer.boundary_shape import BoundaryBox
 from tracer.spatial_geometry import translate, rotx, roty
+from tracer.sphere_surface import SphericalGM
+from tracer.cylinder import FiniteCylinder
+from tracer.paraboloid import ParabolicDishGM
+from tracer.models.triangulated_surface import TriangulatedSurface
 import tracer.optics_callables as opt
 
 DECIMALS = 8
@@ -209,6 +213,105 @@ class TestAccelMatchesBruteForce(unittest.TestCase):
 		self.assertEqual(a.tree.num_bunds(), b.tree.num_bunds())
 		for level in range(a.tree.num_bunds()):
 			N.testing.assert_allclose(canon(a.tree[level]), canon(b.tree[level]), atol=10**-DECIMALS)
+
+
+def bumpy_sphere(n_theta=10, n_phi=16, seed=2):
+	"""Closed triangle mesh: a UV sphere of radius about 1 with radial noise."""
+	rng = N.random.default_rng(seed)
+	th = N.linspace(0., N.pi, n_theta+1)[1:-1]
+	ph = N.linspace(0., 2*N.pi, n_phi, endpoint=False)
+	T, P = N.meshgrid(th, ph, indexing='ij')
+	r = 1. + rng.uniform(-0.1, 0.1, T.shape)
+	v = N.vstack((N.c_[r.ravel()*N.sin(T.ravel())*N.cos(P.ravel()), r.ravel()*N.sin(T.ravel())*N.sin(P.ravel()),
+		r.ravel()*N.cos(T.ravel())], [[0., 0., 1.], [0., 0., -1.]]))
+	top, bottom = len(v)-2, len(v)-1
+	idx = lambda i, j: i*n_phi + j%n_phi
+	f = []
+	for j in range(n_phi):
+		f += [[top, idx(0, j), idx(0, j+1)], [bottom, idx(n_theta-2, j+1), idx(n_theta-2, j)]]
+		for i in range(n_theta-2):
+			f += [[idx(i, j), idx(i+1, j), idx(i+1, j+1)], [idx(i, j), idx(i+1, j+1), idx(i, j+1)]]
+	return v, N.array(f)
+
+
+def curved_object(cover='all'):
+	"""
+	One object of 6 curved surfaces (spheres, finite cylinders, parabolic dishes), each
+	with its own box (cover='all'), the first 4 only (cover='part'), or one box for
+	the whole object (cover='object').
+	"""
+	surfs, boxes = [], []
+	for k, x in enumerate((-2., 0., 2.)):
+		surfs.append(Surface(SphericalGM(0.5), opt.Reflective(0.1), location=N.r_[x, -1., 0.5]))
+		boxes.append([[x-0.51, -1.51, -0.01], [x+0.51, -0.49, 1.01]])
+	surfs.append(Surface(FiniteCylinder(0.6, 1.5), opt.Reflective(0.1), location=N.r_[-1., 1., 0.75]))
+	boxes.append([[-1.31, 0.69, -0.01], [-0.69, 1.31, 1.51]])
+	surfs.append(Surface(FiniteCylinder(0.6, 1.5), opt.Reflective(0.1), location=N.r_[1., 1., 0.75],
+		rotation=rotx(N.pi/2)[:3, :3]))
+	boxes.append([[0.69, 0.24, 0.44], [1.31, 1.76, 1.06]])
+	surfs.append(Surface(ParabolicDishGM(1.5, 1.), opt.Reflective(0.1), location=N.r_[0., 2.5, 0.]))
+	boxes.append([[-0.76, 1.74, -0.01], [0.76, 3.26, 0.16]])
+	if cover == 'object':
+		bounds = [BoundaryBox([[-3., -2., -0.1], [3., 3.5, 2.]])]
+	else:
+		n = len(boxes) if cover == 'all' else 4
+		bounds = [BoundaryBox(boxes[k], surfaces=[k]) for k in range(n)]
+	return AssembledObject(surfs=surfs, bounds=bounds)
+
+
+def subset_scenes():
+	"""Scenes using boundaries on subsets of an object's surfaces, with the matching rays."""
+	def mesh(face_bounds):
+		v, f = bumpy_sphere()
+		return Assembly(objects=[TriangulatedSurface(v, f, opt.Reflective(0.1),
+			transform=translate(0., 0., 1.2), face_bounds=face_bounds),
+			AssembledObject(surfs=[Surface(RectPlateGM(6., 6.), opt.Reflective(0.5))],
+				bounds=[BoundaryBox([[-3.01, -3.01, -0.01], [3.01, 3.01, 0.01]])])])
+	def rays(n=600, seed=3):
+		rng = N.random.default_rng(seed)
+		pos = N.vstack((rng.uniform(-3., 3., (2, n)), N.full(n, 5.)))
+		dirs = N.vstack((rng.uniform(-0.3, 0.3, (2, n)), -N.ones(n)))
+		return RayBundle(pos, dirs/N.linalg.norm(dirs, axis=0), energy=N.ones(n))
+	return {'mesh': (mesh, rays), 'curved': (lambda c: Assembly(objects=[curved_object(c)]), rays)}
+
+
+class TestSubsetBoundaries(unittest.TestCase):
+	"""Boundaries enclosing a subset of their object's surfaces (BoundaryBox(surfaces=...))."""
+	def _compare(self, make, rays, reps=10):
+		ref = trace(make(), rays(), reps)
+		with N.errstate(divide='ignore', invalid='ignore'):
+			acc = trace(make(), rays(), reps, accel=True)
+		self.assertGreater(ref.tree.num_bunds(), 2, 'test scene produced no multiple bounces')
+		self.assertEqual(ref.tree.num_bunds(), acc.tree.num_bunds())
+		for level in range(ref.tree.num_bunds()):
+			N.testing.assert_allclose(canon(acc.tree[level]), canon(ref.tree[level]),
+				atol=10**-DECIMALS, err_msg='tree level %i differs' % level)
+
+	def test_face_bounds_match_bruteforce(self):
+		make, rays = subset_scenes()['mesh']
+		for fb in (False, True):
+			with self.subTest(face_bounds=fb):
+				self._compare(lambda: make(fb), rays)
+
+	def test_curved_surface_bounds_match_bruteforce(self):
+		make, rays = subset_scenes()['curved']
+		for cover in ('object', 'all', 'part'):
+			with self.subTest(cover=cover):
+				self._compare(lambda: make(cover), rays)
+
+	def test_face_bounds_resolve_mesh(self):
+		v, f = bumpy_sphere()
+		mesh = TriangulatedSurface(v, f, opt.perfect_mirror, face_bounds=True)
+		nf = len(mesh.get_surfaces())
+		self.assertEqual(len(mesh.get_boundaries()), nf)
+		tree = kd_tree(Assembly(objects=[mesh]))
+		counts = N.diff(tree.leaf_ptr)[tree.node_flag == 3]
+		self.assertEqual(len(tree.always_relevant), 0)
+		self.assertLess(counts.max(), nf/10)
+
+	def test_uncovered_surfaces_always_relevant(self):
+		tree = kd_tree(Assembly(objects=[curved_object('part')]))
+		N.testing.assert_array_equal(tree.always_relevant, [4, 5])
 
 
 class TestAllRaysMiss(unittest.TestCase):

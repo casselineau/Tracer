@@ -12,7 +12,11 @@ class BoundaryShape(HasFrame):
 	Boundary shapes also contain helper functions for automatically generating
 	meshes for objects: boundary_recr_for_plane() helps the surfaces know the 
 	extent of the required mesh.
+
+	surfaces - for the Kd-tree acceleration: indices, in the object's get_surfaces()
+		list, of the surfaces this boundary encloses. None (default): all of them.
 	"""
+	surfaces = None
 	def __init__(self, location=None, rotation=None):
 		"""
 		Arguments:
@@ -55,12 +59,17 @@ class BoundaryShape(HasFrame):
 
 
 class BoundaryBox(BoundaryShape):
-	def __init__(self, aabb, location=None, rotation=None):
+	def __init__(self, aabb, location=None, rotation=None, surfaces=None):
 		"""
 		Arguments:
 		AABB - axis aligned bounding box: array or list of [minpoint, maxpoint] with minpoint the lowest dimensions corner of the axis-aligned bounding box and maxpoint the the highest dimensions corner of the axis-aligned bounding box, in the local surface referential. The implementation automatically transforms these points to global coordinates each time there is a transform applied to the object/assembly.
+		surfaces - indices, in the object's get_surfaces() list, of the surfaces enclosed by
+			the box, used by the Kd-tree: one box per surface (or group) of a large object
+			lets the tree resolve them. None (default): the box encloses all the surfaces.
 		"""
 		BoundaryShape.__init__(self, location, rotation)
+		if surfaces is not None:
+			self.surfaces = N.atleast_1d(N.asarray(surfaces, dtype=int))
 		self._aabb = N.array(aabb) # local box
 		self._AABB = N.array(aabb) # global box
 		self.update_AABB() # usable before any transform is applied
