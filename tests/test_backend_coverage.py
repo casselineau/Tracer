@@ -462,6 +462,15 @@ class TestOptics(CoverageCase):
 					self.assertEqual(ref[0].num_bunds(), got[0].num_bunds())
 					for a, b in zip(tree_arrays(ref[0]) + flatten(ref[1]), tree_arrays(got[0]) + flatten(got[1])):
 						N.testing.assert_allclose(b, a, rtol=1e-11, atol=1e-13)
+				elif random_weights(model):
+					# microfacet sampling: weights depend on the draws, zero-weight rays are dropped.
+					# The first-bounce energy agrees statistically.
+					a, b = ref[0][1].get_energy(), got[0][1].get_energy()
+					na, nb = len(ref[0][0].get_energy()), len(got[0][0].get_energy())
+					ea, eb = N.zeros(na), N.zeros(nb)
+					ea[:len(a)], eb[:len(b)] = a, b
+					sigma = N.hypot(ea.std()*N.sqrt(na), eb.std()*N.sqrt(nb))
+					self.assertLess(abs(a.sum() - b.sum()), 5.*sigma + 1e-12)
 				else:
 					a, b = ref[0][1], got[0][1]
 					N.testing.assert_array_equal(b.get_vertices(), a.get_vertices())
@@ -470,11 +479,15 @@ class TestOptics(CoverageCase):
 def gpu_model(model, kind):
 	"""True if optics_device='cuda' evaluates this model on the GPU for these rays."""
 	if isinstance(model, Refractor):
-		return oc.shared_optics(model) is not None and kind != 'spec' and model.single_ray and \
-			not isinstance(model.interface, Rough)
+		return oc.shared_optics(model) is not None and kind != 'spec' and model.single_ray
 	return isinstance(model, oc.Reflector) and oc.shared_optics(model) is not None and kind != 'spec' and \
 		getattr(model.distribution, 'guide', None) is None and \
 		all(type(p) in oc.Reflector.device_parts for p in (model.absorptance, model.distribution, model.normals))
+
+def random_weights(model):
+	"""True if the outgoing weights depend on the random draws (GGX microfacet sampling)."""
+	return isinstance(model, Refractor) and isinstance(model.interface, Rough) or \
+		isinstance(getattr(model, 'distribution', None), oc.CookTorranceBRDF)
 
 def needs_wavelengths(err):
 	return 'wavelength' in str(err).lower()

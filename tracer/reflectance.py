@@ -123,19 +123,20 @@ def local_frames(directions, normals):
 
 	Returns t, b, n (each 3 by n) and cos_i (cosine of the incidence angle).
 	"""
+	xp = xp_of(directions, normals)
 	w_i = -directions
-	cos_i = N.sum(w_i*normals, axis=0)
-	n = normals*N.where(cos_i < 0., -1., 1.)
-	cos_i = N.abs(cos_i)
+	cos_i = xp.sum(w_i*normals, axis=0)
+	n = normals*xp.where(cos_i < 0., -1., 1.)
+	cos_i = xp.abs(cos_i)
 	t = w_i - cos_i*n
-	norm = N.sqrt(N.sum(t**2, axis=0))
+	norm = xp.sqrt(xp.sum(t**2, axis=0))
 	normal_inc = norm < 1e-12
-	if normal_inc.any(): # any tangent: isotropic BRDF
+	if bool(normal_inc.any()): # any tangent: isotropic BRDF
 		t[:,normal_inc] = rotation_to_z(n[:,normal_inc].T).reshape(-1,3,3)[:,:,0].T
 		norm[normal_inc] = 1.
 	t = t/norm
-	b = N.cross(n.T, t.T).T
-	return t, b, n, N.clip(cos_i, 0., 1.)
+	b = xp.cross(n.T, t.T).T
+	return t, b, n, xp.clip(cos_i, 0., 1.)
 
 def to_global(t, b, n, local):
 	"""Local (3 by n) vectors to global coordinates with the frames t, b, n."""

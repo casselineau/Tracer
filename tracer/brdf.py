@@ -29,6 +29,7 @@ import inspect
 import numpy as N
 from tracer import optics
 from tracer import reflectance as rf
+from tracer.array_module import xp_of, to_numpy
 
 def _gauss_legendre(a, b, n):
 	x, w = N.polynomial.legendre.leggauss(n)
@@ -75,18 +76,21 @@ class CookTorranceBRDF(object):
 		return self.material is not None
 
 	def alphas(self, theta_i):
-		if callable(self.alpha):
-			return N.asarray(self.alpha(theta_i), dtype=float)
-		return N.full(N.shape(theta_i), float(self.alpha))
+		xp = xp_of(theta_i)
+		if callable(self.alpha): # a user function: evaluated on the CPU
+			return xp.asarray(N.asarray(self.alpha(to_numpy(theta_i)), dtype=float))
+		return xp.full(N.shape(theta_i), float(self.alpha))
 
 	def fresnel(self, cos_h, wavelengths=None):
 		"""Unpolarised Fresnel reflectance at cos(i.h), at the given wavelengths (same shape) if spectral."""
-		theta = N.arccos(N.clip(cos_h, 0., 1.))
+		xp = xp_of(cos_h, wavelengths)
+		theta = xp.arccos(xp.clip(cos_h, 0., 1.))
 		if self.spectral:
 			if wavelengths is None:
 				raise ValueError('This Cook-Torrance BRDF depends on wavelength (material): the rays need wavelengths or spectra')
-			theta, wavelengths = N.broadcast_arrays(theta, N.asarray(wavelengths, dtype=float))
-			m = N.reshape(self.material.m(N.ravel(wavelengths)), theta.shape)
+			theta, wavelengths = xp.broadcast_arrays(theta, xp.asarray(wavelengths, dtype=float))
+			m = N.reshape(self.material.m(N.ravel(to_numpy(wavelengths))), theta.shape) # materials on the CPU
+			m = m if xp is N else xp.asarray(m)
 		else:
 			m = self.m
 		R_p, R_s, theta2 = optics.fresnel_to_attenuating(self.n1, m, theta)
@@ -95,14 +99,16 @@ class CookTorranceBRDF(object):
 	@staticmethod
 	def D(cos_h, alpha):
 		"""GGX distribution of microfacet normals."""
+		xp = xp_of(cos_h, alpha)
 		a2 = alpha**2
 		d = cos_h**2*(a2 - 1.) + 1.
-		return N.where(cos_h > 0., a2/(N.pi*d**2), 0.)
+		return xp.where(cos_h > 0., a2/(N.pi*d**2), 0.)
 
 	@staticmethod
 	def Lambda(cos_v, alpha):
-		cos2 = N.clip(cos_v**2, 1e-300, 1.)
-		return (N.sqrt(1. + alpha**2*(1. - cos2)/cos2) - 1.)/2.
+		xp = xp_of(cos_v, alpha)
+		cos2 = xp.clip(cos_v**2, 1e-300, 1.)
+		return (xp.sqrt(1. + alpha**2*(1. - cos2)/cos2) - 1.)/2.
 
 	def G1(self, cos_v, alpha):
 		return 1./(1. + self.Lambda(cos_v, alpha))
@@ -137,21 +143,22 @@ class CookTorranceBRDF(object):
 
 	def sample_visible_normals(self, w_i, alpha, u1, u2):
 		"""GGX visible normals (local frame, 3 by n) for the local incoming directions w_i (Heitz 2018)."""
-		v = N.array([alpha*w_i[0], alpha*w_i[1], w_i[2]])
-		v = v/N.sqrt(N.sum(v**2, axis=0))
+		xp = xp_of(w_i, alpha, u1)
+		v = xp.array([alpha*w_i[0], alpha*w_i[1], w_i[2]])
+		v = v/xp.sqrt(xp.sum(v**2, axis=0))
 		lensq = v[0]**2 + v[1]**2
 		ok = lensq > 0.
-		inv = N.where(ok, 1./N.sqrt(N.where(ok, lensq, 1.)), 0.)
-		T1 = N.array([N.where(ok, -v[1]*inv, 1.), N.where(ok, v[0]*inv, 0.), N.zeros(len(u1))])
-		T2 = N.cross(v.T, T1.T).T
-		r = N.sqrt(u1)
+		inv = xp.where(ok, 1./xp.sqrt(xp.where(ok, lensq, 1.)), 0.)
+		T1 = xp.array([xp.where(ok, -v[1]*inv, 1.), xp.where(ok, v[0]*inv, 0.), xp.zeros(len(u1))])
+		T2 = xp.cross(v.T, T1.T).T
+		r = xp.sqrt(u1)
 		phi = 2.*N.pi*u2
-		t1, t2 = r*N.cos(phi), r*N.sin(phi)
+		t1, t2 = r*xp.cos(phi), r*xp.sin(phi)
 		s = 0.5*(1. + v[2])
-		t2 = (1. - s)*N.sqrt(N.clip(1. - t1**2, 0., None)) + s*t2
-		nh = t1*T1 + t2*T2 + N.sqrt(N.clip(1. - t1**2 - t2**2, 0., None))*v
-		ne = N.array([alpha*nh[0], alpha*nh[1], N.clip(nh[2], 1e-12, None)])
-		return ne/N.sqrt(N.sum(ne**2, axis=0))
+		t2 = (1. - s)*xp.sqrt(xp.clip(1. - t1**2, 0., None)) + s*t2
+		nh = t1*T1 + t2*T2 + xp.sqrt(xp.clip(1. - t1**2 - t2**2, 0., None))*v
+		ne = xp.array([alpha*nh[0], alpha*nh[1], xp.clip(nh[2], 1e-12, None)])
+		return ne/xp.sqrt(xp.sum(ne**2, axis=0))
 
 	def lambertian_probability(self, cos_i, wavelength=None):
 		"""Probability of sampling the Lambertian lobe, R_lam/(R_lam + F(theta_i)) (0 without R_lam)."""
@@ -186,11 +193,12 @@ class CookTorranceBRDF(object):
 		return (1. - p_d)*p_spec + p_d*N.where(ok, cos_o/N.pi, 0.)
 
 	def sample(self, hit, normals):
+		xp = xp_of(hit.directions, normals)
 		t, b, n, cos_i = rf.local_frames(hit.directions, normals)
-		theta_i = N.arccos(cos_i)
+		theta_i = xp.arccos(cos_i)
 		alpha = self.alphas(theta_i)
 		nr = hit.n
-		w_i = N.array([N.sin(theta_i), N.zeros(nr), cos_i])
+		w_i = xp.array([xp.sin(theta_i), xp.zeros(nr), cos_i])
 		poly = hit.hyperspectral and self.spectral
 		lambdas = None if not self.spectral else (hit.grid[:,None] if poly else hit.wavelengths())
 
@@ -200,36 +208,36 @@ class CookTorranceBRDF(object):
 			F_est = self.fresnel(cos_i, hit.grid[len(hit.grid)//2] if poly else lambdas)
 			p_d = self.R_lam/(self.R_lam + F_est)
 		else:
-			p_d = N.zeros(nr)
-		u = N.random.uniform(size=(3, nr))
+			p_d = xp.zeros(nr)
+		u = xp.random.uniform(size=(3, nr))
 		diffuse = u[0] < p_d
 		spec = ~diffuse
 
-		local = N.empty((3, nr))
-		weight = N.zeros((len(hit.grid), nr)) if poly else N.zeros(nr)
+		local = xp.empty((3, nr))
+		weight = xp.zeros((len(hit.grid), nr)) if poly else xp.zeros(nr)
 		# Specular lobe
 		if spec.any():
 			h = self.sample_visible_normals(w_i[:,spec], alpha[spec], u[1,spec], u[2,spec])
-			cos_ih = N.sum(w_i[:,spec]*h, axis=0)
+			cos_ih = xp.sum(w_i[:,spec]*h, axis=0)
 			w_o = 2.*cos_ih*h - w_i[:,spec]
 			local[:,spec] = w_o
 			cos_o = w_o[2]
 			above = cos_o > 0.
 			if self.G == 'separable':
-				shadow = self.G1(N.where(above, cos_o, 1.), alpha[spec])
+				shadow = self.G1(xp.where(above, cos_o, 1.), alpha[spec])
 			else:
-				L_i, L_o = self.Lambda(cos_i[spec], alpha[spec]), self.Lambda(N.where(above, cos_o, 1.), alpha[spec])
+				L_i, L_o = self.Lambda(cos_i[spec], alpha[spec]), self.Lambda(xp.where(above, cos_o, 1.), alpha[spec])
 				shadow = (1. + L_i)/(1. + L_i + L_o)
-			g = N.where(above, shadow, 0.)/(1. - p_d[spec])
+			g = xp.where(above, shadow, 0.)/(1. - p_d[spec])
 			if poly:
 				weight[:,spec] = self.fresnel(cos_ih[None,:], lambdas)*g
 			else:
 				weight[spec] = self.fresnel(cos_ih, None if lambdas is None else lambdas[spec])*g
 		# Lambertian lobe
 		if diffuse.any():
-			r = N.sqrt(u[1,diffuse])
+			r = xp.sqrt(u[1,diffuse])
 			phi = 2.*N.pi*u[2,diffuse]
-			local[:,diffuse] = N.array([r*N.cos(phi), r*N.sin(phi), N.sqrt(N.clip(1. - r**2, 0., None))])
+			local[:,diffuse] = xp.array([r*xp.cos(phi), r*xp.sin(phi), xp.sqrt(xp.clip(1. - r**2, 0., None))])
 			weight[...,diffuse] = self.R_lam/p_d[diffuse]
 		return rf.to_global(t, b, n, local), weight
 
@@ -698,14 +706,15 @@ def fresnel_dielectric(cos_i, eta_i, eta_o):
 	Unpolarised Fresnel reflectance of a dielectric interface (real indices eta_i on the incident side,
 	eta_o on the other), for the cosine cos_i >= 0 of the angle of incidence. 1 under total reflection.
 	"""
-	cos_i = N.clip(cos_i, 0., 1.)
+	xp = xp_of(cos_i, eta_i, eta_o)
+	cos_i = xp.clip(cos_i, 0., 1.)
 	eta = eta_i/eta_o
 	sin2_t = eta**2*(1. - cos_i**2)
 	tir = sin2_t >= 1.
-	cos_t = N.sqrt(N.clip(1. - sin2_t, 0., 1.))
+	cos_t = xp.sqrt(xp.clip(1. - sin2_t, 0., 1.))
 	rs = (eta_i*cos_i - eta_o*cos_t)/(eta_i*cos_i + eta_o*cos_t)
 	rp = (eta_o*cos_i - eta_i*cos_t)/(eta_o*cos_i + eta_i*cos_t)
-	return N.where(tir, 1., (rs**2 + rp**2)/2.)
+	return xp.where(tir, 1., (rs**2 + rp**2)/2.)
 
 class RoughDielectricBSDF(object):
 	"""
@@ -830,28 +839,29 @@ class RoughDielectricBSDF(object):
 		Sampled outgoing directions (local frame, z towards the incident side), weights (power) and
 		transmission flags for local incoming directions w_i (3 by n, towards the source).
 		"""
+		xp = xp_of(w_i, eta_i, eta_o)
 		nr = w_i.shape[1]
 		cos_i = w_i[2]
-		alpha = self.alphas(N.arccos(N.clip(cos_i, 0., 1.)))
-		u = N.random.uniform(size=(3, nr))
+		alpha = self.alphas(xp.arccos(xp.clip(cos_i, 0., 1.)))
+		u = xp.random.uniform(size=(3, nr))
 		h = self._ct.sample_visible_normals(w_i, alpha, u[0], u[1])
-		c = N.clip(N.sum(w_i*h, axis=0), 0., 1.)
+		c = xp.clip(xp.sum(w_i*h, axis=0), 0., 1.)
 		F = fresnel_dielectric(c, eta_i, eta_o)
 		refl = u[2] < F
 		eta = eta_i/eta_o
-		cos_t = N.sqrt(N.clip(1. - eta**2*(1. - c**2), 0., 1.))
+		cos_t = xp.sqrt(xp.clip(1. - eta**2*(1. - c**2), 0., 1.))
 		w_r = 2.*c*h - w_i
 		w_t = -eta*w_i + (eta*c - cos_t)*h
-		w_o = N.where(refl, w_r, w_t)
+		w_o = xp.where(refl, w_r, w_t)
 		cos_o = w_o[2]
-		ok = N.where(refl, cos_o > 0., cos_o < 0.)
-		ac_o = N.where(ok, N.abs(cos_o), 1.)
+		ok = xp.where(refl, cos_o > 0., cos_o < 0.)
+		ac_o = xp.where(ok, xp.abs(cos_o), 1.)
 		if self.G == 'separable':
 			g = self.G1(ac_o, alpha)
 		else:
 			L_i, L_o = self.Lambda(cos_i, alpha), self.Lambda(ac_o, alpha)
 			g = (1. + L_i)/(1. + L_i + L_o)
-		return w_o, N.where(ok, g, 0.), ~refl
+		return w_o, xp.where(ok, g, 0.), ~refl
 
 class BSDFTable(object):
 	"""

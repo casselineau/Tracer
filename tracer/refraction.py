@@ -24,6 +24,7 @@ crossing a dispersive interface are collapsed to one wavelength (smooth) or samp
 wavelength mixture (rough), see tracer.dispersion.
 """
 import numpy as N
+from tracer.array_module import to_numpy
 from tracer import optics, spectral, dispersion, brdf
 from tracer import reflectance as rf
 from tracer.ray_bundle import RayBundle
@@ -107,11 +108,11 @@ class Refractor(object):
 	def on_device(self, rays):
 		"""
 		True if a call can run on a GPU (see TracerEngine.ray_tracer(optics_device=...)): rays with one
-		wavelength each, a smooth or slope-error interface, one outgoing ray per hit. The indices of
-		dispersive media are evaluated on the CPU; the scattering, Fresnel choice and directions on the
-		GPU (its own random numbers: statistical agreement with the CPU).
+		wavelength each, one outgoing ray per hit (any interface). The indices of dispersive media are
+		evaluated on the CPU; the scattering, Fresnel choice or microfacet sampling and the directions
+		on the GPU (its own random numbers: statistical agreement with the CPU).
 		"""
-		return self.single_ray and not isinstance(self.interface, Rough) and not spectral.is_hyperspectral(rays)
+		return self.single_ray and not spectral.is_hyperspectral(rays)
 
 	# Indices ------------------------------------------------------------------------------------
 
@@ -346,17 +347,21 @@ class Refractor(object):
 
 	def _rough(self, out, loc, rays, sel, directions, normals, inters, side):
 		"""GGX microfacets: one direction per hit; per node weights for hyperspectral dispersive rays."""
+		eta_i, eta_o, _ = self.indices(rays, sel, side)
+		xp = getattr(self, '_xp', N) # CuPy on the GPU: the sampling (indices from the CPU)
+		if xp is not N:
+			directions, normals, eta_i, eta_o = (xp.asarray(a) for a in (directions, normals, eta_i, eta_o))
 		if self.normals is not None:
 			normals = self.normals.perturb(normals)
 		t, b, nn, cos_i = rf.local_frames(directions, normals)
-		w_i = N.array([N.sqrt(N.clip(1. - cos_i**2, 0., 1.)), N.zeros(len(sel)), cos_i])
-		eta_i, eta_o, _ = self.indices(rays, sel, side)
+		w_i = xp.array([xp.sqrt(xp.clip(1. - cos_i**2, 0., 1.)), xp.zeros(len(sel)), cos_i])
 		energy = rays.get_energy(sel)
 		poly = spectral.is_hyperspectral(rays)
 		if not (poly and self.dispersive):
 			w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
+			dirs, weight, trans = (to_numpy(a) for a in (rf.to_global(t, b, nn, w_o), weight, trans))
 			S = rays.get_spectra(sel)*weight if poly else None
-			out.add(loc, 0, inters, rf.to_global(t, b, nn, w_o), energy*weight, N.where(trans, 1 - side, side), S)
+			out.add(loc, 0, inters, dirs, energy*weight, N.where(trans, 1 - side, side), S)
 			return
 		grid = rays.spectral_grid
 		S = rays.get_spectra(sel)

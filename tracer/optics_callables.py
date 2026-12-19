@@ -174,7 +174,8 @@ class Reflector(object):
 
 	# Parts that also run on CuPy arrays (GPU): see on_device()
 	device_parts = (rf.Constant, rf.Angular, rf.Spectral, rf.AngularSpectral, rf.FresnelConductor, rf.Specular, rf.Diffuse,
-		rf.SpecularDiffuse, rf.SemiDiffuse, rf.AdjointSemiDiffuse, rf.AdjointSpecularDiffuse, rf.SlopeError, type(None))
+		rf.SpecularDiffuse, rf.SemiDiffuse, rf.AdjointSemiDiffuse, rf.AdjointSpecularDiffuse, brdf.CookTorranceBRDF,
+		rf.SlopeError, type(None))
 
 	def on_device(self, hit):
 		"""
