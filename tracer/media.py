@@ -108,6 +108,13 @@ class Medium(object):
 		return N.full(wavelengths.shape, complex(self.index))
 
 	@property
+	def attenuates(self):
+		"""True if paths in this medium are attenuated (a grey coefficient, or an absorption index)."""
+		if self.attenuation is not None:
+			return self.attenuation != 0.
+		return self.dispersive or complex(self.index).imag != 0.
+
+	@property
 	def scat_coeff(self):
 		return 0. if self.scattering is None else self.scattering.coeff
 
