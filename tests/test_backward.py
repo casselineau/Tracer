@@ -26,7 +26,7 @@ from tracer.backward import bsdf
 from tracer import brdf
 from tracer.backward.color import cie_xyz, srgb, xyz_image, xyz_to_rgb, encode, K_M
 from tracer.sphere_surface import SphericalGM
-from ray_trace_utils.estimator import Estimator
+from ray_trace_utils.estimator import Estimator, SequentialEstimator
 
 logging.disable(logging.CRITICAL)
 
@@ -142,6 +142,64 @@ class TestEstimator(unittest.TestCase):
 			cover_n += abs(n.mean[0]) <= n.get_CI()[0]
 		self.assertGreater(cover_t/trials, .99)
 		self.assertLess(cover_n/trials, .98)
+
+	def test_unequal_batches(self):
+		"""Batches of unequal sizes fixed in advance: unbiased mean, interval of the right width."""
+		rng = N.random.default_rng(1)
+		M = 20000 # independent quantities
+		sizes = [10, 1000, 50, 200, 10, 500, 30, 100]
+		est = Estimator(relative_CI=False)
+		for n in sizes:
+			est.update(rng.exponential(size=(n, M)).mean(axis=0), n)
+		self.assertLess(abs(N.mean(est.mean) - 1.), 4.*N.std(est.mean)/N.sqrt(M))
+		true_se = 1./N.sqrt(sum(sizes))
+		factor = student_t.ppf(1. - (1. - erf(3./sqrt(2.)))/2., len(sizes) - 1)
+		self.assertAlmostEqual(N.median(est.get_CI())/factor/true_se, 1., delta=.06)
+		cover = N.mean(N.abs(est.mean - 1.) <= est.get_CI())
+		self.assertGreater(cover, .99)
+		with self.assertRaises(ValueError):
+			est.update(N.zeros(M), N.ones(M))
+		with self.assertRaises(ValueError):
+			est.merge(N.zeros(M), N.zeros(M), 5)
+
+	def test_sequential(self):
+		"""Sizes replanned after every batch from the intervals, per quantity: unbiased, weights sum to 1;
+		the same as size weights when the plan holds."""
+		rng = N.random.default_rng(2)
+		M, B = 20000, 8
+		def rays(n): # mild fireflies: 1 ray in 20 worth 10, mean .975
+			r = N.where(rng.uniform(size=(int(n.max()), M)) < 1/20., 10., .5)
+			return (r*(N.arange(int(n.max()))[:,None] < n[None,:])).sum(axis=0)/n
+		mu = .975
+		seq, naive = SequentialEstimator(relative_CI=False), Estimator(relative_CI=False)
+		n = N.full(M, 10)
+		xs, ns = [], []
+		for b in range(B):
+			seq.weight(n, 210.*(B - 1 - b))
+			x = rays(n)
+			seq.update(x)
+			xs.append(x); ns.append(n)
+			if b >= 1: # replan: rays in proportion to the interval width
+				ci = N.array(xs).std(axis=0, ddof=1)
+				n = N.clip(N.round(10 + 200*ci/ci.mean()), 10, 1000).astype(int)
+		self.assertTrue(seq.complete)
+		self.assertLess(abs(N.mean(seq.mean) - mu), 4.*N.std(seq.mean)/N.sqrt(M))
+		w = (N.array(ns)*N.array(xs)).sum(axis=0)/N.array(ns).sum(axis=0) # size weights: biased
+		self.assertGreater(abs(N.mean(w) - mu), 10.*N.std(w)/N.sqrt(M))
+		cover = N.mean(N.abs(seq.mean - mu) <= seq.get_CI())
+		self.assertGreater(cover, .97)
+		# a plan that holds (sizes fixed in advance): the same estimate as size weights
+		sizes = [10, 1000, 50, 200]
+		seq2, size = SequentialEstimator(relative_CI=False), Estimator(relative_CI=False)
+		for k, m in enumerate(sizes):
+			seq2.weight(m, sum(sizes[k + 1:]))
+			x = rng.exponential(size=(m, 50)).mean(axis=0)
+			seq2.update(x)
+			size.update(x, m)
+		N.testing.assert_allclose(seq2.mean, size.mean)
+		N.testing.assert_allclose(seq2.get_CI(), size.get_CI())
+		with self.assertRaises(ValueError):
+			SequentialEstimator().update(N.zeros(3))
 
 	def test_merge(self):
 		N.random.seed(1)
