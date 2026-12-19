@@ -242,6 +242,7 @@ class RayBundleView(RayBundle):
 			parent = parent._parent
 		self.__dict__['_parent'] = parent
 		self.__dict__['_rel'] = N.asarray(rel)
+		self.__dict__['spectral_grid'] = getattr(parent, 'spectral_grid', None) # hyperspectral rays: their grid
 		self.__dict__['_check_attr'] = list(parent._check_attr)
 		self.__dict__['_copied'] = {}
 		# get_/set_ of the other properties: built on first use (__getattr__), as most views
@@ -332,7 +333,9 @@ class RayBundleView(RayBundle):
 		return len(self._rel)
 
 	def inherit(self, selector=N.s_[:], vertices=None, direction=None, energy=None,
-		parents=None, ref_index=None, **kwds):
+		parents=None, ref_index=None, spectral_grid=None, **kwds):
+		if spectral_grid is None:
+			spectral_grid = self.spectral_grid
 		base_vals = dict((attr[1:], None) for attr in self._check_attr)
 		base_vals.update({
 			'vertices': vertices,
@@ -344,7 +347,7 @@ class RayBundleView(RayBundle):
 		for p, v in base_vals.items():
 			if v is None and self._has_values('_' + p):
 				base_vals[p] = getattr(self, 'get_' + p)(selector)
-		return RayBundle(**base_vals)
+		return RayBundle(spectral_grid=spectral_grid, **base_vals)
 
 def _bundle_from_state(state):
 	b = RayBundle.__new__(RayBundle)
