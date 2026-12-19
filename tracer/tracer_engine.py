@@ -53,6 +53,9 @@ class TracerEngine():
 	Tracer Engine implements that actual ray tracing. It keeps track of the number
 	of objects, and determines which rays intersected which object.
 	"""
+	# ray_tracer(optics_device=...): optics calls of fewer hits stay on the CPU, where they are
+	# faster (a Reflector call breaks even at about 20000 hits on an RTX 3060 Ti).
+	optics_gpu_min = 20000
 	def __init__(self, parent_assembly, loglevel = logging.DEBUG):
 		"""
 		Arguments:
@@ -194,7 +197,7 @@ class TracerEngine():
 			else:
 				hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points)
 			hits_geom.surfaces = [surfaces[s] for s in members]
-			if self._optics_xp is not None:
+			if self._optics_xp is not None and len(rays) >= self.optics_gpu_min:
 				hits_geom.xp = self._optics_xp # optics parts evaluated on the GPU (see Reflector)
 				with self._optics_gpu:
 					outg = g['model'](hits_geom, bundle, rays)
@@ -298,7 +301,8 @@ class TracerEngine():
 			(Reflector with Constant or Angular absorptance, Specular, Diffuse or SpecularDiffuse
 			distributions, SlopeError normals; rays with one wavelength each). Their random numbers
 			then come from CuPy's generator (cupy.random.seed): the same results in distribution,
-			not ray by ray.
+			not ray by ray. Surfaces with optics of their own are processed as groups of one, and
+			calls of fewer than TracerEngine.optics_gpu_min hits stay on the CPU (faster there).
 		
 		Returns: 
 		A tuple containing an array of vertices and an array of the the direcitons
@@ -367,7 +371,10 @@ class TracerEngine():
 			for m in models:
 				if m is not None:
 					users[id(m)] = users.get(id(m), 0) + 1
-			group_of = [m if m is not None and users[id(m)] > 1 else None for m in models]
+			# With optics on the GPU, a function of one surface is a group too (the GPU path is the
+			# group's): the same steps as surface by surface.
+			alone = 1 if self._optics_xp is not None else 2
+			group_of = [m if m is not None and users[id(m)] >= alone else None for m in models]
 			if compiled is not None and any(m is not None for m in group_of):
 				# The compiled search also gives the normals at the hits of the surfaces it supports.
 				self._want_normals = True

@@ -78,6 +78,13 @@ def rays(n=20000):
 	d /= N.linalg.norm(d, axis=0)
 	return RayBundle(v, d, energy=N.ones(n))
 
+class gpu_for_all_calls(object):
+	"""Optics calls of any size on the GPU (TracerEngine.optics_gpu_min = 0), for tests with few rays."""
+	def __enter__(self):
+		self.saved, TracerEngine.optics_gpu_min = TracerEngine.optics_gpu_min, 0
+	def __exit__(self, *exc):
+		TracerEngine.optics_gpu_min = self.saved
+
 def trace(asm, **kw):
 	for s in asm.get_surfaces():
 		opt = s.get_optics_manager()
@@ -161,10 +168,39 @@ class TestGroupedTrace(unittest.TestCase):
 		_, rec = trace(asm)
 		ref = sum(r[0].sum() for r in rec if r is not None)
 		cupy.random.seed(3)
-		_, rec = trace(asm, optics_device='cuda')
+		with gpu_for_all_calls():
+			_, rec = trace(asm, optics_device='cuda')
 		self.assertLess(abs(sum(r[0].sum() for r in rec if r is not None) - ref)/ref, .02)
 		with self.assertRaises(ValueError):
 			trace(asm, optics_device='gpu')
+
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_alone_and_threshold(self):
+		"""
+		A surface with optics of its own runs them on the GPU too (group of one), for calls of at least
+		TracerEngine.optics_gpu_min hits; smaller calls stay on the CPU.
+		"""
+		mirror = oc.Reflector(oc.rf.Constant(.2), oc.rf.Diffuse())
+		asm = Assembly(objects=[AssembledObject(Surface(RectPlateGM(4., 4.), mirror), bounds=BoundaryBox([[-2., -2., -.1], [2., 2., .1]]))])
+		seen = []
+		orig = oc.Reflector.__call__
+		def spy(self, geometry, rays, selector):
+			seen.append((len(selector), getattr(geometry, 'xp', None) is not None))
+			return orig(self, geometry, rays, selector)
+		oc.Reflector.__call__ = spy
+		try:
+			n = rays().get_num_rays()
+			for lowest, on_gpu in ((0, True), (n + 1, False)):
+				seen.clear()
+				TracerEngine.optics_gpu_min, saved = lowest, TracerEngine.optics_gpu_min
+				try:
+					trace(asm, optics_device='cuda')
+				finally:
+					TracerEngine.optics_gpu_min = saved
+				self.assertTrue(seen)
+				self.assertEqual(set(g for _, g in seen), {on_gpu})
+		finally:
+			oc.Reflector.__call__ = orig
 
 	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
 	def test_gpu_parts_same_values(self):

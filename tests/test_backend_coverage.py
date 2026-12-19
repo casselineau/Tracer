@@ -440,7 +440,11 @@ class TestOptics(CoverageCase):
 					if kind == '' and needs_wavelengths(err):
 						continue
 					raise
-				got = trace(asm, rays(), backend='warp', device='cuda:0', optics_device='cuda')
+				saved, TracerEngine.optics_gpu_min = TracerEngine.optics_gpu_min, 0 # few rays: GPU anyway
+				try:
+					got = trace(asm, rays(), backend='warp', device='cuda:0', optics_device='cuda')
+				finally:
+					TracerEngine.optics_gpu_min = saved
 				if not gpu_model(model, kind):
 					self.assert_identical(ref, got, 'CPU fallback')
 					continue
