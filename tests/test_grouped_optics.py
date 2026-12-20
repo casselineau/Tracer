@@ -8,6 +8,7 @@ from tests.draws import shared_draws
 import logging
 
 import numpy as N
+from tracer.array_module import to_numpy
 
 from tracer.surface import Surface
 from tracer.object import AssembledObject
@@ -681,15 +682,20 @@ class TestRaysOnDevice(unittest.TestCase):
 			objs.append(AssembledObject(Surface(RectPlateGM(4., 4.), oc.copy_optical_manager(walls)),
 				bounds=BoundaryBox([[-2.1]*3, [2.1]*3]), transform=generate_transform(axis, sign*N.pi/2., N.c_[pos])))
 		self.exact_both(Assembly(objects=objs), lambda: rays_in(FOG()), rtol=1e-12)
+		# every group small: processed on host copies of its rays only, the same records
+		self.exact_both(Assembly(objects=objs), lambda: rays_in(FOG()), rtol=1e-12, group_min=10**9)
 
-	def exact_both(self, asm, make_rays, rtol):
+	def exact_both(self, asm, make_rays, rtol, group_min=0):
 		"""
 		Rays kept on the GPU and rays copied to the host at each bounce, with the same draws
-		(shared_draws): every record of every surface the same to rounding, no group on the host.
+		(shared_draws): every record of every surface the same to rounding, no group on the host
+		(group_min > 0: groups with fewer hits processed on a host copy of their rays, see
+		TracerEngine.device_group_min).
 		"""
 		from tracer.warp_backend import WarpClosestHit
 		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min
-		WarpClosestHit.SMALL = TracerEngine.device_group_min = 0
+		WarpClosestHit.SMALL = 0
+		TracerEngine.device_group_min = group_min
 		res = []
 		try:
 			for keep in (False, True):
@@ -702,6 +708,8 @@ class TestRaysOnDevice(unittest.TestCase):
 						optics_device='cuda')
 				res.append(records(asm))
 			self.assertEqual(e.host_groups, 0)
+			if group_min:
+				self.assertGreater(e.small_groups, 0)
 		finally:
 			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min = saved
 		a, b = res
@@ -762,6 +770,35 @@ class TestRaysOnDevice(unittest.TestCase):
 				transform=generate_transform(axis/N.linalg.norm(axis), rng.uniform(0., N.pi), N.c_[rng.uniform(-2.5, 2.5, 3)])))
 		self.assertTrue(objs[0].get_surfaces()[0].get_optics_manager().on_device_rays())
 		self.exact_both(Assembly(objects=objs), rays, rtol=1e-12)
+
+	def test_small_group_parents(self):
+		"""Groups processed on host copies of their rays give the parents (indices in the bundle) of the GPU groups."""
+		from tracer.warp_backend import WarpClosestHit
+		parents = {0: [], 10**9: []}
+		orig = TracerEngine._group_outgoing
+		saved = WarpClosestHit.SMALL, TracerEngine.device_group_min
+		WarpClosestHit.SMALL = 0
+		try:
+			for group_min in parents:
+				TracerEngine.device_group_min = group_min
+				def spy(self, bundle, rays_mins, surfaces, groups, record, *a):
+					n = len(record)
+					orig(self, bundle, rays_mins, surfaces, groups, record, *a)
+					parents[group_min].extend(to_numpy(r.get_parents()) for r in record[n:])
+				TracerEngine._group_outgoing = spy
+				asm = scene()
+				e = TracerEngine(asm, loglevel=logging.NOTSET)
+				with shared_draws(4), gpu_for_all_calls():
+					e.ray_tracer(rays(20000), reps=10, min_energy=1e-9, tree=False, accel=True, backend='warp',
+						device='cuda:0', optics_device='cuda')
+		finally:
+			TracerEngine._group_outgoing = orig
+			WarpClosestHit.SMALL, TracerEngine.device_group_min = saved
+		a, b = parents[0], parents[10**9]
+		self.assertGreater(len(a), 2)
+		self.assertEqual(len(a), len(b))
+		for x, y in zip(a, b):
+			N.testing.assert_array_equal(x, y)
 
 	def test_host_groups(self):
 		"""A function shared with different accountants: processed on the host, its rays brought back."""

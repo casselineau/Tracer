@@ -193,7 +193,6 @@ class TracerEngine():
 		as g['record']); the surfaces are selected together (hit points, normals), and each
 		surface's accountants count their part.
 		"""
-		host = {} # host copies of the rays kept on the GPU, for the groups processed on the host
 		for g in groups.values():
 			members = g['surfaces']
 			if 'counts' in g: # rays kept on the GPU (_device_groups): hits are indices in bundle
@@ -205,16 +204,18 @@ class TracerEngine():
 			kinds = [tuple(type(a) for a in o.accountants) if isinstance(o, AccountedOptics) else () for o in opts]
 			b, mins, kernel_normals = bundle, rays_mins, getattr(self, '_kernel_normals', None)
 			back = False # outgoing rays to bring back to the GPU
+			parent_of = None # for a group copied to the host: its rays' indices in bundle
 			unsupported = small = False
 			if xp_of(rays) is not N:
 				unsupported = not self._group_on_device(g['model'], kinds, spectral.is_hyperspectral(bundle))
 				small = len(rays) < self.device_group_min
 			if unsupported or small:
-				if not host:
-					host.update(bundle=bundle.on(N), mins=to_numpy(rays_mins),
-						normals=None if kernel_normals is None else to_numpy(kernel_normals))
-				b, mins, kernel_normals = host['bundle'], host['mins'], host['normals']
-				rays, back = to_numpy(rays), True
+				# a host copy of the group's rays only (not of the whole bundle), indexed in hit order
+				b = bundle.inherit(rays).on(N)
+				mins = to_numpy(rays_mins[rays])
+				kernel_normals = None if kernel_normals is None else to_numpy(kernel_normals[:,rays])
+				parent_of = to_numpy(rays)
+				rays, back = N.arange(len(parent_of)), True
 				if unsupported:
 					self.host_groups += 1
 				else:
@@ -263,8 +264,11 @@ class TracerEngine():
 						part = RayBundleView(outg, N.arange(sl.start, sl.stop))
 						opts[k].count(geoms[k], surfaces[s]._current_bundle, surfaces[s]._selected, part,
 							extras=dict((v, a[..., sl]) for v, a in extras.items()))
-			for s in members:
-				surfaces[s].done()
+			if xp_of(rays) is N: # (groups with their rays on the GPU keep nothing on the surfaces)
+				for s in members:
+					surfaces[s].done()
+			if parent_of is not None: # parents: from the group's copy to bundle
+				outg.set_parents(parent_of[to_numpy(outg.get_parents())])
 			if back:
 				with self._optics_gpu:
 					outg = outg.on(self._optics_xp)
