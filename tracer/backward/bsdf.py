@@ -44,6 +44,8 @@ def register(optics_class, adapter_class):
 	_registry.insert(0, (optics_class, adapter_class))
 
 def adapter_for(optics, adjoint=True):
+	if oc.pass_through(optics) is not None: # undeflected: not a scattering event of the path
+		return PassThroughAdapter(optics, adjoint)
 	if getattr(optics, 'medium', None) is not None: # a volume on the paths (Reflector(medium=)):
 		return DeltaAdapter(optics, adjoint) # shadow rays would ignore it
 	for cls, adapter in _registry:
@@ -112,6 +114,17 @@ class DeltaAdapter(object):
 
 	def sampled_delta(self, d, w, n):
 		return xp_of(d).ones(d.shape[1], dtype=bool)
+
+class PassThroughAdapter(DeltaAdapter):
+	"""
+	Optics letting the rays through undeflected (optics_callables.pass_through): no next-event
+	estimation at the surface, which the shadow rays of the earlier scattering see through; the rays
+	keep the sampling density and origin of that scattering for the MIS weights (wrappers._finish).
+	"""
+	passes = True
+
+	def on_device(self):
+		return True
 
 class ReflectorAdapter(DeltaAdapter):
 	"""

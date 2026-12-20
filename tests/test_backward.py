@@ -1634,3 +1634,61 @@ class TestMedia(unittest.TestCase):
 
 if __name__ == '__main__':
 	unittest.main()
+
+class TestPassThroughNEE(unittest.TestCase):
+	"""Shadow rays through Transparent and Filter surfaces (tracer.backward.nee.NEE.visible)."""
+	def scene(self, pane_optics, floor=True):
+		"""Lamp above a pane above a diffuse floor; a receiver under the pane, facing up."""
+		lamp = Surface(RoundPlateGM(.2), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
+		pane = Surface(RectPlateGM(6., 6.), pane_optics, location=N.r_[0., 0., 1.])
+		recv = Surface(RectPlateGM(.4, .4), oc.LambertianReceiver(1.), location=N.r_[.3, 0., .4])
+		surfs = [lamp, pane, recv] + ([Surface(RectPlateGM(4., 4.), oc.Lambertian(.5))] if floor else [])
+		return TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in surfs])), lamp, recv
+
+	def flux(self, engine, recv, emitters, nee, n_batches=12, n=20000, **sensor_kw):
+		return batches(lambda: (lambda b: (b.values.sum(), b.n))(backward_trace(engine, SurfaceSensor(recv, n, **sensor_kw),
+			emitters, nee=nee, reps=20)), n_batches)
+
+	def test_nee_and_paths_agree(self):
+		"""Through a pane, NEE (with MIS) and the paths alone estimate the same flux: area lamp and sun."""
+		N.random.seed(71)
+		for name, pane in (('transparent', oc.Transparent()), ('filter', oc.Filter(.3))):
+			engine, lamp, recv = self.scene(pane)
+			for light, ems in (('lamp', [SurfaceEmitter(lamp, exitance=1000., side='back')]),
+					('sun', [DirectionalEmitter((.2, 0., -1.), 1000., half_angle=.05)])):
+				with self.subTest(pane=name, light=light):
+					(a, ca), (b, cb) = self.flux(engine, recv, ems, True), self.flux(engine, recv, ems, False)
+					self.assertGreater(a, 0.)
+					agree(self, a, ca, b, cb)
+
+	def test_transmittance(self):
+		"""Direct sun through filters: the flux without the pane times the transmittance (grey and spectral)."""
+		N.random.seed(72)
+		sun = [DirectionalEmitter((.2, 0., -1.), 1000., half_angle=.01)]
+		# the panes draw no random numbers: the same draws with and without the filter, the same paths
+		engine, lamp, recv = self.scene(oc.Transparent(), floor=False)
+		(ref, _) = self.flux(engine, recv, sun, True, n_batches=2)
+		N.random.seed(72)
+		engine, lamp, recv = self.scene(oc.Filter(.3), floor=False)
+		(f, _) = self.flux(engine, recv, sun, True, n_batches=2)
+		self.assertAlmostEqual(float(f[0]/ref[0]), .7, places=12)
+		# spectral filter, hyperspectral sensor: transmittance per wavelength
+		from tracer import reflectance as rf
+		grid = N.linspace(400e-9, 700e-9, 7)
+		filt = rf.Spectral(N.r_[400e-9, 700e-9], N.r_[.9, .1]) # absorptance from 0.9 to 0.1
+		engine, lamp, recv = self.scene(oc.Filter(filt), floor=False)
+		N.random.seed(72)
+		b = backward_trace(engine, SurfaceSensor(recv, 20000, spectral_grid=grid), sun, nee=True, reps=5)
+		engine0, lamp, recv0 = self.scene(oc.Transparent(), floor=False)
+		N.random.seed(72)
+		b0 = backward_trace(engine0, SurfaceSensor(recv0, 20000, spectral_grid=grid), sun, nee=True, reps=5)
+		ratio = b.spectral.reshape(-1, len(grid)).sum(0)/b0.spectral.reshape(-1, len(grid)).sum(0)
+		N.testing.assert_allclose(ratio, 1. - N.interp(grid, filt.wavelengths, filt.absorptances), rtol=1e-12)
+
+	def test_bifacial_blocks(self):
+		"""A BiFacial pane with a Transparent side blocks the shadow rays and is a delta event for the paths: consistent."""
+		N.random.seed(73)
+		engine, lamp, recv = self.scene(oc.BiFacial(oc.Transparent(), oc.Transparent()))
+		ems = [SurfaceEmitter(lamp, exitance=1000., side='back')]
+		(a, ca), (b, cb) = self.flux(engine, recv, ems, True), self.flux(engine, recv, ems, False)
+		agree(self, a, ca, b, cb)

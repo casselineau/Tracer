@@ -10,7 +10,7 @@ tracer.backward.bsdf), and adds emission scoring, next-event estimation and Russ
 import numpy as N
 from tracer.array_module import xp_of
 from tracer.optics_callables import OpticsCallable, BiFacial, scale_spectra, shared_optics
-from tracer.backward.bsdf import adapter_for
+from tracer.backward.bsdf import adapter_for, DeltaAdapter
 from tracer.backward import caustics
 
 def bare_optics(optics):
@@ -35,6 +35,11 @@ def roulette(outg, threshold):
 	factor[low] = xp.where(xp.random.uniform(size=len(low)) < p, 1./p, 0.)
 	outg.set_energy(e*factor)
 	scale_spectra(outg, factor)
+
+def _new_origin(outg):
+	"""The outgoing rays leave a scattering: the origin of their MIS weights (see nee.mis_weight) is their vertex."""
+	if outg.has_property('nee_origin'):
+		outg.set_nee_origin(outg.get_vertices())
 
 class AdjointOptics(object):
 	"""
@@ -81,6 +86,9 @@ class AdjointOptics(object):
 			self._opt = BiFacial(AdjointOptics(optics.OpticsCallable_front, tally=tally, adjoint=adjoint, nee=nee,
 				caustics=caustics, key=key), AdjointOptics(optics.OpticsCallable_back, tally=tally, adjoint=adjoint,
 				nee=nee, caustics=caustics, key=key))
+			for side in (self._opt.OpticsCallable_front, self._opt.OpticsCallable_back):
+				if getattr(side.adapter, 'passes', False): # the shadow rays do not see through a BiFacial surface
+					side.adapter = DeltaAdapter(side._opt, adjoint)
 			self.adapter = None # each side handles its own
 		else:
 			self._opt = bare_optics(optics)
@@ -120,6 +128,7 @@ class AdjointOptics(object):
 		"""Adjoint correction, next-event estimation, path state and roulette of the outgoing rays."""
 		n = len(selector)
 		a = self.adapter
+		passes = getattr(a, 'passes', False) # undeflected: the path state is that of the last scattering
 		if a is not None and n:
 			a.prepare(rays, selector, geometry)
 			d = rays.get_directions(selector)
@@ -138,16 +147,18 @@ class AdjointOptics(object):
 				elif N.ndim(ratio) or ratio != 1.:
 					outg.set_energy(outg.get_energy()*ratio)
 					scale_spectra(outg, ratio)
-				if self.nee is not None:
+				if self.nee is not None and not passes: # (through a pass-through: the density and origin inherited)
 					xp = xp_of(d)
 					pb = a.pdf(d, w_out, normals) if a.nee else xp.full(n, N.inf)
 					outg.set_bsdf_pdf(xp.where(a.sampled_delta(d, w_out, normals), N.inf, pb))
+					_new_origin(outg)
 			elif n_out:
-				if getattr(a, '_angular', False):
+				if getattr(a, '_angular', False) or passes:
 					raise ValueError('%s: expected one outgoing ray per hit' % type(self._opt).__name__)
 				if self.nee is not None:
 					outg.set_bsdf_pdf(xp_of(outg.get_energy()).full(n_out, N.inf))
-		if self.caustics is not None and a is not None and outg.get_num_rays():
+					_new_origin(outg)
+		if self.caustics is not None and a is not None and outg.get_num_rays() and not passes:
 			n_out = outg.get_num_rays()
 			if n_out == n:
 				delta = N.asarray(a.sampled_delta(rays.get_directions(selector), outg.get_directions(),

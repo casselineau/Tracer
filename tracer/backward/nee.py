@@ -17,11 +17,25 @@ closest-hit search when the trace uses backend='warp', which finds the same hits
   scored with weight 1.
 
 Lights the paths reach without NEE (environment) keep the weight 1.
+
+Shadow rays go through the surfaces letting rays through undeflected (optics_callables.pass_through:
+Transparent, Filter), their weight times the transmittance of each; the other surfaces block them.
+The paths going through such a surface are not scattered there: they keep the density bsdf_pdf and
+the origin (property nee_origin, the point the light densities are evaluated from) of their last
+scattering, so that both strategies weigh the same light paths. Spectral transmittances are
+evaluated on the rays' grid (the paths themselves: on the grid refined with the table's
+wavelengths, see reflectance.Hit.refine): the two agree to the grid's interpolation error.
 """
 import copy
 import numpy as N
-from tracer.array_module import xp_of, to_numpy
+from tracer.array_module import xp_of, to_numpy, device_copy
 from tracer.ray_bundle import RayBundle
+from tracer import optics_callables as oc
+from tracer import reflectance as rf
+from tracer import spectral
+
+# Shadow rays crossing more pass-through surfaces than this are taken as blocked.
+MAX_PASSES = 64
 
 class NEE(object):
 	"""
@@ -50,6 +64,13 @@ class NEE(object):
 		# Surfaces with an emitter sampled by NEE (index, emitter): their shadow rays are scored.
 		self.light_surfaces = [(k, by_surface[id(s)]) for k, s in enumerate(surfaces)
 			if by_surface.get(id(s)) is not None and self.is_light(by_surface[id(s)])]
+		# Surfaces the shadow rays go through: their absorptance (reflectance.Constant or Spectral)
+		parts = [oc.pass_through(s.get_optics_manager()) for s in surfaces]
+		self.pass_parts = [p for p in dict((id(p), p) for p in parts if p is not None).values()]
+		self.any_pass = bool(self.pass_parts)
+		ids = [id(p) for p in self.pass_parts]
+		# per surface: index of its part in pass_parts, -1 if it blocks; one more entry (-1) for misses
+		self._part_of = N.array([ids.index(id(p)) if p is not None else -1 for p in parts] + [-1], dtype=int)
 
 	def is_light(self, emitter):
 		return any(emitter is l for l in self.lights)
@@ -65,7 +86,8 @@ class NEE(object):
 		if not self.is_light(emitter):
 			return 1.
 		pb = rays.get_bsdf_pdf(selector)
-		pl = self.light_pdf(rays.get_vertices(selector), rays.get_directions(selector))
+		origin = rays.get_nee_origin(selector) if rays.has_property('nee_origin') else rays.get_vertices(selector)
+		pl = self.light_pdf(origin, rays.get_directions(selector))
 		xp = xp_of(pb)
 		finite = xp.isfinite(pb)
 		w = xp.ones(len(selector))
@@ -105,6 +127,64 @@ class NEE(object):
 			i[closer] = k
 			idx[rays] = i
 		return idx, best
+
+	def visible(self, points, directions, rays, selector):
+		"""
+		First hits of the shadow rays from points along directions, through the pass-through surfaces:
+		index of the first blocking surface (-1: none) and its distance, and the transmittance of the
+		surfaces crossed (None: no such surface; else (n,), or (len(grid), n) for spectral
+		transmittances of hyperspectral rays). rays, selector - the scattering rays (wavelengths).
+		"""
+		idx, t = self.first_hits(points, directions)
+		if not self.any_pass or not len(idx):
+			return idx, t, None
+		xp = xp_of(idx)
+		part_of = device_copy(self, 'part_of', self._part_of, xp)
+		T = None
+		todo = xp.flatnonzero(part_of[idx] >= 0)
+		for _ in range(MAX_PASSES):
+			if not len(todo):
+				break
+			f = self._transmittance(part_of[idx[todo]], rays, selector[todo], xp)
+			if T is None:
+				T = xp.ones(f.shape[:-1] + (len(idx),))
+			elif f.ndim > T.ndim:
+				T = xp.ones(f.shape[:-1] + (1,))*T
+			T[...,todo] = T[...,todo]*f
+			p = points[:,todo] + t[todo]*directions[:,todo]
+			i2, t2 = self.first_hits(p, directions[:,todo])
+			idx[todo] = i2
+			t[todo] = t[todo] + t2
+			todo = todo[part_of[i2] >= 0]
+		if len(todo): # too many surfaces crossed: blocked
+			T[...,todo] = 0.
+		return idx, t, T
+
+	def _transmittance(self, part_index, rays, selector, xp):
+		"""Transmittance of the pass-through parts (indices in pass_parts) for the rays selector."""
+		hyper = spectral.is_hyperspectral(rays)
+		f = None
+		for k, part in enumerate(self.pass_parts):
+			m = part_index == k
+			if not bool(m.any()):
+				continue
+			if type(part) is rf.Constant:
+				fk = xp.full(int(m.sum()), 1. - float(part.a))
+			else: # rf.Spectral
+				wl, a = device_copy(part, 'wl', part.wavelengths, xp), device_copy(part, 'a', part.absorptances, xp)
+				if hyper:
+					fk = xp.broadcast_to((1. - xp.interp(xp.asarray(rays.spectral_grid), wl, a))[:,None],
+						(len(rays.spectral_grid), int(m.sum())))
+				else:
+					if not rays.has_property('wavelengths'):
+						raise ValueError('A spectral filter needs rays with wavelengths (or spectra, see tracer.spectral)')
+					fk = 1. - xp.interp(xp.asarray(rays.get_wavelengths(selector[m])), wl, a)
+			if f is None:
+				f = xp.ones(fk.shape[:-1] + (len(part_index),))
+			elif fk.ndim > f.ndim:
+				f = xp.ones(fk.shape[:-1] + (1,))*f
+			f[...,m] = fk
+		return f
 
 	def _compiled_first_hits(self, closest, bundle):
 		"""first_hits() with the compiled search; the surfaces it does not support with NumPy."""
@@ -150,7 +230,9 @@ class NEE(object):
 			if len(ok):
 				base = fc[...,ok]/(pl[ok] + pb[ok])
 				w, p = w[:,ok], points[:,ok]
-				idx, t = self.first_hits(p, w)
+				idx, t, T = self.visible(p, w, rays, selector[ok])
+				if T is not None:
+					base = base*T
 				for k, e in self.light_surfaces:
 					m = idx == k
 					if not m.any():
@@ -168,9 +250,12 @@ class NEE(object):
 			ok = N.flatnonzero(_positive(fc))
 			if not len(ok):
 				continue
-			idx, t = self.first_hits(points[:,ok], w[:,ok])
+			idx, t, T = self.visible(points[:,ok], w[:,ok], rays, selector[ok])
 			visible = (idx == -1) | (t >= dist[ok]*(1. - 1e-9))
-			score(rays, selector[ok[visible]], (fc[...,ok]*irradiance[ok])[...,visible], e.spectrum)
+			factor = fc[...,ok]*irradiance[ok]
+			if T is not None:
+				factor = factor*T
+			score(rays, selector[ok[visible]], factor[...,visible], e.spectrum)
 
 	def _light_samples(self, points):
 		"""Directions towards the lights (mixture) from the points and their densities (NumPy)."""

@@ -388,6 +388,15 @@ class Specular(object):
 	def sample(self, hit, normals):
 		return optics.reflections(hit.directions, normals), None
 
+class Straight(object):
+	"""
+	Rays continue undeflected: transmission through a thin filter (optics_callables.Filter), the
+	absorptance giving the fraction not transmitted. Next-event estimation sees through it.
+	"""
+	wavelengths = None
+	def sample(self, hit, normals):
+		return hit.directions, None
+
 class Diffuse(object):
 	"""
 	Lambertian (cosine) reflection, within ang_range of the normal.

@@ -793,6 +793,27 @@ class TestBackwardRaysOnDevice(unittest.TestCase):
 		emitters = [SurfaceEmitter(lamp, exitance=1000., side='back'), PointEmitter(N.r_[2., 2., 3.5], 500.)]
 		self.compare(engine, lambda: SurfaceSensor(receiver, 20000, side='front'), emitters)
 
+	def test_pass_through(self):
+		"""Shadow rays through filter panes (grey and spectral) and a transparent one, hyperspectral rays."""
+		from tracer.backward import SurfaceSensor, SurfaceEmitter
+		from tracer import reflectance as rf
+		grid = N.linspace(400., 800., 9)
+		lamp = Surface(RoundPlateGM(1.), oc.LambertianReceiver(1.), location=N.r_[0., 0., 4.])
+		floor = Surface(RectPlateGM(20., 20.), oc.Lambertian(.4))
+		receiver = Surface(RectPlateGM(6., 6.), oc.LambertianReceiver(1.), location=N.r_[0., 0., .01])
+		objs = [AssembledObject(surfs=[lamp], bounds=[BoundaryBox([[-1.1, -1.1, 3.9], [1.1, 1.1, 4.1]])]),
+			AssembledObject(surfs=[floor], bounds=[BoundaryBox([[-10., -10., -.1], [10., 10., .1]])]),
+			AssembledObject(surfs=[receiver], bounds=[BoundaryBox([[-3., -3., 0.], [3., 3., .02]])])]
+		panes = [oc.Filter(.2), oc.Filter(rf.Spectral(N.r_[400., 800.], N.r_[.8, .1])), oc.Transparent()]
+		for k, z in enumerate((1., 2., 3.)):
+			for j in range(4): # several surfaces per pane optics: grouped
+				x = -3. + 2.*j
+				objs.append(AssembledObject(surfs=[Surface(RectPlateGM(2., 6.), panes[k], location=N.r_[x + 1., 0., z])],
+					bounds=[BoundaryBox([[x, -3., z - .01], [x + 2., 3., z + .01]])]))
+		engine = TracerEngine(Assembly(objects=objs), loglevel=logging.NOTSET)
+		emitters = [SurfaceEmitter(lamp, exitance=1000., side='back', spectrum=(grid, N.linspace(1., 2., 9)))]
+		self.compare(engine, lambda: SurfaceSensor(receiver, 20000, side='front', spectral_grid=grid), emitters, spectral=True)
+
 	def compare(self, engine, sensor, emitters, spectral=False):
 		"""
 		Rays kept on the GPU and rays copied to the host at each bounce, with the same draws

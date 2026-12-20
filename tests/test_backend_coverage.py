@@ -154,6 +154,7 @@ OPTICS = {
 	'Reflector (conductor, guided)': (lambda: oc.Reflector(rf.FresnelConductor(METAL), rf.Diffuse(guide=Guide([]))),
 		'sphere', ('wl',)),
 	'Transparent': (lambda: oc.Transparent(), 'sphere', ()),
+	'Filter': (lambda: oc.Filter(rf.Spectral(WL, N.r_[.6, .4, .3, .1])), 'sphere', ('wl', 'spec')),
 	'Refractive': (lambda: oc.Refractive(AIR, GLASS), 'sphere', ('ref', 'wl', 'spec')),
 	'RefractiveHomogenous': (lambda: oc.RefractiveHomogenous(1., 1.5), 'sphere', ('ref',)),
 	'RefractiveAbsorbant': (lambda: oc.RefractiveAbsorbant(AIR, Mat(1.5 + 1e-7j)), 'sphere', ('ref', 'wl', 'spec')),
@@ -181,7 +182,7 @@ OPTICS = {
 # Optics classes not traced on their own: building blocks (no optical function of their own) and
 # the backward tracing wrappers (tests/test_backward.py), which wrap each surface's optics apart.
 NOT_MODELS = {'OpticsCallable', 'Absorbant', 'Scattering', '_GeometrySubset', 'AdjointOptics', 'AdjointGroup', '_LightOptics'}
-PARTS = {rf.Constant, rf.Angular, rf.AngularSpectral, rf.Spectral, rf.FresnelConductor, rf.Specular, rf.Diffuse,
+PARTS = {rf.Constant, rf.Angular, rf.AngularSpectral, rf.Spectral, rf.FresnelConductor, rf.Specular, rf.Straight, rf.Diffuse,
 	rf.SpecularDiffuse, rf.SemiDiffuse, rf.SlopeError, brdf.BRDFTable, brdf.BSDFTable, brdf.CookTorranceBRDF,
 	brdf.MERLSampler}
 NOT_PARTS = {'AdjointSemiDiffuse', 'AdjointSpecularDiffuse'} # backward tracing (tests/test_backward.py)

@@ -178,7 +178,7 @@ class Reflector(object):
 		raise TypeError('%s depends on wavelength: use it through the optics call' % type(a).__name__)
 
 	# Parts that also run on CuPy arrays (GPU): see on_device()
-	device_parts = (rf.Constant, rf.Angular, rf.Spectral, rf.AngularSpectral, rf.FresnelConductor, rf.Specular, rf.Diffuse,
+	device_parts = (rf.Constant, rf.Angular, rf.Spectral, rf.AngularSpectral, rf.FresnelConductor, rf.Specular, rf.Straight, rf.Diffuse,
 		rf.SpecularDiffuse, rf.SemiDiffuse, rf.AdjointSemiDiffuse, rf.AdjointSpecularDiffuse, brdf.CookTorranceBRDF,
 		brdf.BRDFTable, brdf.BSDFTable, brdf.MERLSampler, rf.SlopeError, type(None))
 
@@ -255,6 +255,34 @@ class Reflector(object):
 		if hit is not host_hit and xp_of(rays.get_vertices()) is N: # rays on the host: results there
 			directions, factor = to_numpy(directions), to_numpy(factor)
 		return rf.outgoing(host_hit, factor, vertices=geometry.get_intersection_points_global(), direction=directions)
+
+class Filter(Reflector):
+	"""
+	A thin filter (e.g. a window pane, a stained glass): the rays go through undeflected, their
+	energy times the transmittance 1 - absorptance (a number, or reflectance.Constant or
+	reflectance.Spectral). Backward tracing's next-event estimation sees the lights through it.
+	"""
+	def __init__(self, absorptance=0.):
+		Reflector.__init__(self, absorptance, rf.Straight())
+
+PASS_THROUGH_PARTS = (rf.Constant, rf.Spectral)
+
+def pass_through(optics):
+	"""
+	The absorptance of optics that let rays through undeflected with a transmittance independent
+	of the direction (Transparent, Filter, Reflector(..., reflectance.Straight()) with a constant or
+	spectral absorptance), else None. Next-event estimation sees through these surfaces; the paths
+	going through them keep the sampling density of their last scattering (see tracer.backward.nee).
+	"""
+	if isinstance(optics, AccountedOptics):
+		optics = optics.get_optics()
+	if type(optics) is Transparent:
+		return rf.Constant(0.)
+	if isinstance(optics, Reflector) and type(optics.distribution) is rf.Straight and optics.medium is None \
+			and not optics.one_sided and type(optics.absorptance) in PASS_THROUGH_PARTS \
+			and type(optics).__call__ is Reflector.__call__:
+		return optics.absorptance
+	return None
 
 def _absorptance(absorptivity=0., ang_var=None, IAM=None, thetas=None, values=None):
 	"""Absorptance model from the arguments of the reflective presets."""
