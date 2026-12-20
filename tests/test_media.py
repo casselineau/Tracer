@@ -125,7 +125,9 @@ class TestVolume(unittest.TestCase):
 		new = prev.inherit(sel, vertices=prev.get_vertices(sel) + .3*prev.get_directions(sel), parents=sel)
 		before = new.inherit()
 		lost, spectral_lost = attenuate(media, resolve(media, prev, sel), prev, new)
-		N.testing.assert_allclose(lost, before.get_energy() - new.get_energy(), rtol=1e-12, atol=1e-15)
+		# energy kept: what arrives and what was lost make the energy that left
+		N.testing.assert_allclose(lost + new.get_energy(), before.get_energy(), rtol=1e-13)
+		self.lost = lost
 		return before, new, spectral_lost, .3
 
 	def test_attenuation(self):
@@ -152,13 +154,34 @@ class TestVolume(unittest.TestCase):
 		before, new, spectral_lost, L = self.attenuated((Medium(oc_air()), Medium(g)), h, sel)
 		T = N.where(first[None,:], 1., N.exp(-4.*N.pi*N.imag(g.m(grid))[:,None]*L/grid[:,None]))
 		N.testing.assert_allclose(new.get_spectra(), before.get_spectra()*T, rtol=1e-14)
-		N.testing.assert_allclose(spectral_lost, before.get_spectra() - new.get_spectra(), atol=1e-15)
+		N.testing.assert_allclose(spectral_lost, before.get_spectra()*N.where(first[None,:], 0.,
+			-N.expm1(-4.*N.pi*N.imag(g.m(grid))[:,None]*L/grid[:,None])), rtol=1e-13, atol=1e-300)
 		from tracer import spectral
 		N.testing.assert_allclose(new.get_energy(), spectral.integrate(new.get_spectra(), grid), rtol=1e-13)
 		before, new, _, L = self.attenuated((Medium(1.), Medium(1.5, attenuation=2.)), hyper(400, ref_index=ref), sel)
 		Tg = N.exp(-N.where(first, 0., 2.)*L)
 		N.testing.assert_allclose(new.get_spectra(), before.get_spectra()*Tg, rtol=1e-14)
 		N.testing.assert_allclose(new.get_energy(), before.get_energy()*Tg, rtol=1e-14)
+
+	def test_thin_paths(self):
+		"""
+		Energy lost over optically thin paths (tau down to 1e-13): E (1 - exp(-tau)) to rounding, as its
+		series E tau (1 - tau/2 + tau**2/6 - ...), not E - E exp(-tau) (which keeps only log10(1/tau) fewer digits).
+		"""
+		sel = N.arange(400)
+		ref = N.full(400, 1.5 + 1e-4j)
+		for mu in (1e-3, 1e-8, 1e-12):
+			with self.subTest(mu=mu):
+				before, new, _, L = self.attenuated((Medium(1.5, attenuation=mu),), rays(400, ref_index=ref), sel)
+				tau = mu*L
+				N.testing.assert_allclose(self.lost, before.get_energy()*tau*(1. - tau/2. + tau**2/6. - tau**3/24. + tau**4/120.), rtol=1e-14)
+		# absorption index per node of hyperspectral rays
+		for k in (1e-6, 1e-12):
+			with self.subTest(k=k):
+				h = hyper(400, ref_index=N.full(400, 1.5 + 1j*k))
+				before, new, spectral_lost, L = self.attenuated((Medium(1.5 + 1j*k),), h, sel)
+				tau = 4.*N.pi*k*L/h.spectral_grid[:,None]
+				N.testing.assert_allclose(spectral_lost, before.get_spectra()*tau*(1. - tau/2. + tau**2/6. - tau**3/24. + tau**4/120.), rtol=1e-14)
 
 _AIR = None
 def oc_air():

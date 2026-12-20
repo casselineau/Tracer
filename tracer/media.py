@@ -354,6 +354,10 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 	the parent. Returns the energy lost by each new ray, and for hyperspectral rays the spectral
 	power lost (None otherwise). xp - array module for the transmittances of hyperspectral rays at
 	each node (e.g. cupy: computed on the GPU, applied on the host).
+
+	With the optical depth tau of each path, the transmitted energy is E exp(-tau) and the energy
+	lost E (1 - exp(-tau)), computed as -E expm1(-tau): accurate to rounding however thin the path
+	(E - E exp(-tau) would lose about log10(1/tau) digits).
 	"""
 	parents = new_bundle.get_parents()
 	ax = xp_of(parents) # rays kept on the GPU: computed there
@@ -384,36 +388,41 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 			xp = ax
 		back = to_numpy if ax is N else (lambda a: a)
 		grid = new_bundle.spectral_grid
-		T = xp.ones((len(grid), n))
-		new_energy = energy.copy()
+		tau = xp.zeros((len(grid), n)) # optical depth of each path at each node
 		on = xp.asarray # the host arrays on xp (themselves for NumPy)
 		if grey.any():
-			Tg = ax.exp(-mu[grey]*lengths[grey])
-			T[:,on(grey)] = on(Tg)[None,:]
-			new_energy[grey] = energy[grey]*Tg
+			tau[:,on(grey)] = on(mu[grey]*lengths[grey])[None,:]
 		k_rays = absorbing[parent_side]
 		L, g = on(lengths), on(grid)
 		if k_rays.any():
 			k = on(N.array([N.zeros(len(grid)) if isinstance(m, RaysMedium) else N.imag(m.m(grid))
 				for m in media]))[on(parent_side[k_rays])].T # (n_wl, n_k): materials on the host
-			T[:,on(k_rays)] = xp.exp(-4.*N.pi*L[None,on(k_rays)]*k/g[:,None])
+			tau[:,on(k_rays)] = 4.*N.pi*L[None,on(k_rays)]*k/g[:,None]
 		if rays_k.any():
-			T[:,on(rays_k)] = xp.exp(-4.*N.pi*L[None,on(rays_k)]*on(k_own)[None,:]/g[:,None])
+			tau[:,on(rays_k)] = 4.*N.pi*L[None,on(rays_k)]*on(k_own)[None,:]/g[:,None]
 			k_rays = k_rays | rays_k
+		lost, spectral_lost = energy*0., spectra_before*0.
 		if grey.any() or k_rays.any():
-			P = spectra_before*back(T) # new array
+			P = spectra_before*back(xp.exp(-tau)) # new array
+			spectral_lost = (spectra_before*back(-xp.expm1(-tau))).astype(spectra_before.dtype, copy=False)
 			new_bundle.set_spectra(P)
+			new_energy = energy.copy()
+			if grey.any(): # grey: the energy scaled like the spectra
+				tg = mu[grey]*lengths[grey]
+				new_energy[grey] = energy[grey]*ax.exp(-tg)
+				lost[grey] = -energy[grey]*ax.expm1(-tg)
 			if k_rays.all(): # the whole array: the same rounding as the former code
 				new_energy = spectral.integrate(P, grid)
+				lost = spectral.integrate(spectral_lost, grid)
 			elif k_rays.any():
 				new_energy[k_rays] = spectral.integrate(P[:,k_rays], grid)
+				lost[k_rays] = spectral.integrate(spectral_lost[:,k_rays], grid)
 			new_bundle.set_energy(new_energy)
-		return energy - new_energy, spectra_before - new_bundle.get_spectra()
-	T = ax.ones(n)
+		return lost, spectral_lost
+	tau = ax.zeros(n) # optical depth of each path
 	if grey.any():
-		T[grey] = ax.exp(-mu[grey]*lengths[grey])
+		tau[grey] = mu[grey]*lengths[grey]
 	k_rays = absorbing[parent_side]
-	new_energy = energy*T
 	if k_rays.any():
 		wl = new_bundle.get_wavelengths()[k_rays]
 		k = ax.zeros(int(k_rays.sum()))
@@ -421,13 +430,15 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 			these = parent_side[k_rays] == j
 			if these.any():
 				k[these] = ax.asarray(N.imag(m.m(to_numpy(wl[these])))) # material indices on the host
-		new_energy[k_rays] = optics.attenuations(lengths[k_rays], k, wl, energy[k_rays])
+		tau[k_rays] = 4.*N.pi*lengths[k_rays]*k/wl
 	if rays_k.any():
-		new_energy[rays_k] = optics.attenuations(lengths[rays_k], k_own, new_bundle.get_wavelengths()[rays_k], energy[rays_k])
+		tau[rays_k] = 4.*N.pi*lengths[rays_k]*k_own/new_bundle.get_wavelengths()[rays_k]
+	T = ax.exp(-tau)
+	new_energy = energy*T
+	lost = -energy*ax.expm1(-tau)
 	if grey.any() and prop(new_bundle, 'spectra') is not None:
 		from tracer.optics_callables import scale_spectra
-		scale_spectra(new_bundle, T)
-	lost = energy - new_energy
+		scale_spectra(new_bundle, xp_of(T).where(grey, T, 1.))
 	new_bundle.set_energy(new_energy)
 	return lost, None
 

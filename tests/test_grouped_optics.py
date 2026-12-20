@@ -720,11 +720,11 @@ class TestRaysOnDevice(unittest.TestCase):
 		from tracer.media import Medium
 		from tracer import spectral, reflectance as rf
 		class Glass(object):
-			# absorption strong enough that the attenuated energy is not a difference of nearly equal
-			# numbers (1 - exp(-x) with x ~ 1e-9 would show the rounding of exp, amplified)
+			# weakly absorbing (optical depths ~1e-9): the attenuated energy E (1 - exp(-tau)) is computed
+			# without cancellation (media.attenuate), so the CPU and GPU agree to rounding here too
 			def m(self, wl):
 				wl = N.asarray(wl, dtype=float)
-				return 1.45 + 4e3/wl**2 + 1j*(2e-3 + 1e-6*wl)
+				return 1.45 + 4e3/wl**2 + 1j*(2e-7 + 1e-10*wl)
 		K = 9
 		grid = N.linspace(400., 1400., K)
 		def hrays():

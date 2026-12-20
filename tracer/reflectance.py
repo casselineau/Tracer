@@ -197,7 +197,7 @@ class Angular(object):
 		xp = xp_of(cos_theta)
 		if self.IAM is not None:
 			a_r, c = self.IAM
-			modifier = (1. - xp.exp(-cos_theta**c/a_r))/(1. - N.exp(-1./a_r))
+			modifier = xp.expm1(-cos_theta**c/a_r)/N.expm1(-1./a_r) # (no cancellation for large a_r)
 			if self.ang_var == 'absorptance':
 				return 1. - self.a*modifier
 			return (1. - self.a)*modifier
