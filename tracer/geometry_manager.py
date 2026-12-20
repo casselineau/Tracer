@@ -443,7 +443,7 @@ class GeometryManager(object):
 	# inverse density on this surface and 0 off it. Unbiased without the area: used by the
 	# backward sensors and emitters. Geometries with an exact area are sampled uniformly (weights
 	# the area); the others through _covering(), a parametrisation of a covering surface sampled
-	# by importance (area_sampling.GridProposal).
+	# by importance (area_sampling.QuadTree).
 
 	def _area_is_exact(self):
 		"""True if area() is exact (not estimated)."""
@@ -486,13 +486,13 @@ class GeometryManager(object):
 		return frame, tuple(id(c) for c in self.added_clips), None if cover is None else cover.key
 
 	def _proposal(self):
-		"""(framed geometry, GridProposal), cached per sampling state."""
-		from tracer.area_sampling import GridProposal
+		"""(framed geometry, QuadTree), cached per sampling state."""
+		from tracer.area_sampling import QuadTree
 		key = self._sampling_key()
 		cache = getattr(self, '_proposal_cache', None)
 		gm = self._framed()
 		if cache is None or cache[0] != key:
-			cache = (key, GridProposal(self._covering(), gm._in_surface))
+			cache = (key, QuadTree(self._covering(), gm._in_surface))
 			self._proposal_cache = cache
 		return gm, cache[1]
 

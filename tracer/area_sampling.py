@@ -337,96 +337,6 @@ def angle01(xp, y, x, start=0., span=2.*N.pi):
 	"""The fraction of span from start of the angle of (x, y), in [0, 1) (2 pi periodic)."""
 	return ((xp.arctan2(y, x) - start) % (2.*N.pi))/span
 
-class _Grid:
-	"""Cells of the box [u0, u1] x [v0, v1] of the unit square with probabilities q (sum 1)."""
-	def __init__(self, box, shape, q):
-		self.u0, self.u1, self.v0, self.v1 = box
-		self.nu, self.nv = shape
-		self.q = q
-		self.cdf = N.cumsum(q)
-		self.cdf[-1] = 1.
-		self.cell_area = (self.u1 - self.u0)*(self.v1 - self.v0)/(self.nu*self.nv)
-
-	def arrays(self, xp, owner, name):
-		if xp is N:
-			return self.q, self.cdf
-		from tracer.array_module import device_copy
-		return device_copy(owner, name + 'q', self.q, xp), device_copy(owner, name + 'cdf', self.cdf, xp)
-
-	def sample(self, xp, n, random, q, cdf):
-		c = xp.minimum(xp.searchsorted(cdf, random.uniform(size=n), side='right'), len(self.q) - 1)
-		u = self.u0 + (c//self.nv + random.uniform(size=n))*(self.u1 - self.u0)/self.nu
-		v = self.v0 + (c % self.nv + random.uniform(size=n))*(self.v1 - self.v0)/self.nv
-		return u, v
-
-	def density(self, xp, u, v, q):
-		"""Density in (u, v) (0 outside the box)."""
-		a, b = (u - self.u0)/(self.u1 - self.u0), (v - self.v0)/(self.v1 - self.v0)
-		inside = (a >= 0.) & (a <= 1.) & (b >= 0.) & (b <= 1.)
-		i = xp.clip((a*self.nu).astype(int), 0, self.nu - 1)
-		j = xp.clip((b*self.nv).astype(int), 0, self.nv - 1)
-		return xp.where(inside, q[i*self.nv + j]/self.cell_area, 0.)
-
-class GridProposal:
-	"""
-	Importance sampling of a geometry through its covering parametrisation, from a pilot sample
-	(fixed seed: deterministic, no use of the global random state): a coarse grid of the unit
-	square, its cells' probabilities following their estimated area on the geometry with a floor
-	(so every cell keeps a positive probability), and a fine grid on the box of the cells the
-	pilot found on the geometry, following their areas. The density is the mixture
-	coarse_share*coarse + (1 - coarse_share)*fine, in (u, v), over the jacobian for the area.
-	With the points off the geometry weighted 0, estimates are unbiased whatever the pilot (the
-	coarse part covers everything): exact in the limit, no area, no rejection.
-	"""
-	def __init__(self, param, inside, coarse=(32, 32), fine=(64, 64), pilot=16, floor=.05, coarse_share=.05, seed=0):
-		self.param = param
-		self.share = coarse_share
-		rng = N.random.default_rng(seed)
-		def pilot_areas(box, shape):
-			u0, u1, v0, v1 = box
-			m = shape[0]*shape[1]
-			cell = N.repeat(N.arange(m), pilot)
-			u = u0 + (cell//shape[1] + rng.uniform(size=cell.size))*(u1 - u0)/shape[0]
-			v = v0 + (cell % shape[1] + rng.uniform(size=cell.size))*(v1 - v0)/shape[1]
-			jac = param.jacobian(u, v, N)
-			on = N.bincount(cell, weights=jac*inside(param.point(u, v, N)), minlength=m)/pilot
-			return on, N.bincount(cell, weights=jac, minlength=m)/pilot
-		area_c, all_c = pilot_areas((0., 1., 0., 1.), coarse)
-		if not area_c.sum() > 0.:
-			area_c = all_c
-		q = area_c + floor*area_c.mean()
-		self.coarse = _Grid((0., 1., 0., 1.), coarse, q/q.sum())
-		hit = N.flatnonzero(area_c > 0.)
-		i, j = hit//coarse[1], hit % coarse[1]
-		box = (max(i.min() - 1, 0)/coarse[0], min(i.max() + 2, coarse[0])/coarse[0],
-			max(j.min() - 1, 0)/coarse[1], min(j.max() + 2, coarse[1])/coarse[1])
-		area_f, all_f = pilot_areas(box, fine)
-		if not area_f.sum() > 0.:
-			area_f = all_f
-		self.fine = _Grid(box, fine, area_f/area_f.sum())
-
-	def sample(self, xp, n, random=None):
-		"""(u, v) of n points and their area densities (before the membership test)."""
-		random = xp.random if random is None else random
-		qc, cc = self.coarse.arrays(xp, self, 'c')
-		qf, cf = self.fine.arrays(xp, self, 'f')
-		use_coarse = random.uniform(size=n) < self.share
-		u, v = self.fine.sample(xp, n, random, qf, cf)
-		uc, vc = self.coarse.sample(xp, n, random, qc, cc)
-		u, v = xp.where(use_coarse, uc, u), xp.where(use_coarse, vc, v)
-		return u, v, self._density(xp, u, v, qc, qf)
-
-	def _density(self, xp, u, v, qc, qf):
-		d = self.share*self.coarse.density(xp, u, v, qc) + (1. - self.share)*self.fine.density(xp, u, v, qf)
-		return d/self.param.jacobian(u, v, xp)
-
-	def density(self, xp, points):
-		"""Area density of local points of the covering surface."""
-		qc, _ = self.coarse.arrays(xp, self, 'c')
-		qf, _ = self.fine.arrays(xp, self, 'f')
-		u, v = self.param.inverse(points, xp)
-		return self._density(xp, u, v, qc, qf)
-
 def rectangle_map(x0, x1, y0, y1, height=None, element=None, key=()):
 	"""
 	Parametrisation of the graph z = height(x, y, xp) (default the plane z = 0) over the
@@ -476,3 +386,123 @@ def axial_map(z0, z1, radius, slope, phi0=0., phi1=2.*N.pi, key=()):
 		return abs(dz)*dphi*radius(z, xp)*xp.sqrt(1. + slope(z, xp)**2)
 	inverse = lambda p, xp: ((p[2] - z0)/dz, angle01(xp, p[1], p[0], phi0, dphi))
 	return Parametrisation(point, jacobian, inverse, ('axial', z0, z1, phi0, phi1) + tuple(key))
+
+class QuadTree:
+	"""
+	Importance sampling of a geometry through its covering parametrisation (u, v in the unit
+	square), from a quad mesh of exact surface points. Base cells of a base x base grid of (u, v)
+	are tested at a lattice x lattice lattice of points (corners included); a cell whose points
+	disagree on membership (a clip's edge), or next to one at its level (a band, so that a sliver
+	between test points next to a found edge is caught further down), is split in four, down to
+	depth levels. Each leaf's probability follows its area, estimated from its corners on the surface
+	(half the cross product of the diagonals), times the share of its test points on the surface,
+	mixed with floor_share of the area alone: every leaf keeps a positive probability, so estimates
+	are unbiased whatever the mesh misses. Points are drawn uniformly in a leaf's (u, v) square and
+	mapped by the exact parametrisation; the area density is the leaf's probability over its (u, v)
+	area and the exact jacobian. Deterministic.
+	"""
+	def __init__(self, param, inside, base=16, depth=4, lattice=5, floor_share=.05):
+		self.param, self.base, self.depth = param, base, depth
+		m = lattice
+		# nodes: (level, i, j) -> id; kind 0 leaf, 1 split (children at child + 2 a + b, a along u)
+		self.key, self.kind, self.child = [], [], []
+		ids = {}
+		def add(key):
+			ids[key] = len(self.key)
+			self.key.append(key); self.kind.append(0); self.child.append(-1)
+		for i in range(base):
+			for j in range(base):
+				add((0, i, j))
+		todo = [(0, i, j) for i in range(base) for j in range(base)]
+		frac_of = {}
+		area_of = {}
+		for level in range(depth + 1):
+			n_l = base*2**level
+			h = 1./n_l
+			a = N.arange(m)/(m - 1.)
+			ia, ja = N.array([k[1] for k in todo]), N.array([k[2] for k in todo])
+			U = (ia[:,None,None] + a[None,:,None])*h
+			V = (ja[:,None,None] + a[None,None,:])*h
+			U, V = N.broadcast_arrays(U, V)
+			xyz = param.point(U.ravel(), V.ravel(), N).reshape(3, len(todo), m, m)
+			ok = inside(xyz.reshape(3, -1)).reshape(len(todo), m, m)
+			frac = ok.mean(axis=(1, 2))
+			d1 = xyz[:,:,-1,-1] - xyz[:,:,0,0]
+			d2 = xyz[:,:,0,-1] - xyz[:,:,-1,0]
+			area = N.sqrt(N.sum(N.cross(d1, d2, axis=0)**2, axis=0))/2.
+			for k, f, ar in zip(todo, frac, area):
+				frac_of[k], area_of[k] = f, ar
+			if level == depth:
+				break
+			mixed = {k for k, f in zip(todo, frac) if 0. < f < 1.}
+			split = set(mixed)
+			for (L, i, j) in mixed:
+				for di in (-1, 0, 1):
+					for dj in (-1, 0, 1):
+						nb = (L, i + di, (j + dj) % n_l)
+						if nb in ids and self.kind[ids[nb]] == 0:
+							split.add(nb)
+			todo = []
+			for k in sorted(split):
+				L, i, j = k
+				node = ids[k]
+				self.kind[node], self.child[node] = 1, len(self.key)
+				for da in (0, 1):
+					for db in (0, 1):
+						c = (L + 1, 2*i + da, 2*j + db)
+						add(c)
+						todo.append(c)
+			if not todo:
+				break
+		leaves = [n for n in range(len(self.key)) if self.kind[n] == 0]
+		area = N.maximum(N.array([area_of[self.key[n]] for n in leaves]), 1e-300) # degenerate cells keep a probability
+		on = area*N.array([frac_of[self.key[n]] for n in leaves])
+		q = floor_share*area/area.sum() + (1. - floor_share)*(on/on.sum() if on.sum() > 0. else area/area.sum())
+		self.q = q/q.sum()
+		self.cdf = N.cumsum(self.q)
+		self.cdf[-1] = 1.
+		keys = N.array([self.key[n] for n in leaves], dtype=float)
+		size = 1./(base*2.**keys[:,0])
+		self.leaf_u0, self.leaf_v0, self.leaf_size = keys[:,1]*size, keys[:,2]*size, size
+		self.uv_area = size**2
+		leaf_index = N.full(len(self.key), -1)
+		leaf_index[leaves] = N.arange(len(leaves))
+		self.node_leaf, self.node_kind, self.node_child = leaf_index, N.array(self.kind), N.array(self.child)
+		self.n_leaves = len(leaves)
+
+	def _dev(self, xp, name):
+		value = getattr(self, name)
+		if xp is N:
+			return value
+		from tracer.array_module import device_copy
+		return device_copy(self, name, value, xp)
+
+	def sample(self, xp, n, random=None):
+		"""(u, v) of n points and their area densities (before the membership test)."""
+		random = xp.random if random is None else random
+		c = xp.minimum(xp.searchsorted(self._dev(xp, 'cdf'), random.uniform(size=n), side='right'), self.n_leaves - 1)
+		size = self._dev(xp, 'leaf_size')[c]
+		u = self._dev(xp, 'leaf_u0')[c] + random.uniform(size=n)*size
+		v = self._dev(xp, 'leaf_v0')[c] + random.uniform(size=n)*size
+		return u, v, self._dev(xp, 'q')[c]/self._dev(xp, 'uv_area')[c]/self.param.jacobian(u, v, xp)
+
+	def _locate(self, xp, u, v):
+		"""Leaf index of (u, v) points: base cell, then down the tree."""
+		node = xp.clip((u*self.base).astype(int), 0, self.base - 1)*self.base + \
+			xp.clip((v*self.base).astype(int), 0, self.base - 1)
+		kind, child = self._dev(xp, 'node_kind'), self._dev(xp, 'node_child')
+		for level in range(1, self.depth + 1):
+			k = kind[node]
+			if not bool(xp.any(k != 0)):
+				break
+			n_l = self.base*2**level
+			a = xp.clip((u*n_l).astype(int), 0, n_l - 1) % 2
+			b = xp.clip((v*n_l).astype(int), 0, n_l - 1) % 2
+			node = xp.where(k == 1, child[node] + 2*a + b, node)
+		return self._dev(xp, 'node_leaf')[node]
+
+	def density(self, xp, points):
+		"""Area density of local points of the covering surface."""
+		u, v = self.param.inverse(points, xp)
+		c = self._locate(xp, u, v)
+		return self._dev(xp, 'q')[c]/self._dev(xp, 'uv_area')[c]/self.param.jacobian(u, v, xp)
