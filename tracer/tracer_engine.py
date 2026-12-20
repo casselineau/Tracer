@@ -428,7 +428,8 @@ class TracerEngine():
 		return self.Kd_Tree
 
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None,
-			keep_last=True, backend='numpy', device=None, group_optics=True, optics_device=None, single=False, **kwargs):
+			keep_last=True, backend='numpy', device=None, group_optics=True, optics_device=None, single=False,
+			after_optics=None, **kwargs):
 		"""
 		Creates a ray bundle or uses a reflected ray bundle, and intersects it
 		with all objects, uses intersect_ray(). Based on the intersections,
@@ -468,6 +469,8 @@ class TracerEngine():
 			iteration, each with its own accountants; the outgoing rays stay in surface order.
 			Results are the same as with False (one call per surface), except that stochastic
 			optics draw their random numbers in another order.
+		after_optics - None, or a function called after the optics of each iteration (before the
+			next bundle is made): e.g. backward tracing's next-event estimation of the whole bounce.
 		single - backend='warp' on a GPU: the closest-hit search in single precision, each hit then
 			computed in double precision on the surface it chose (see warp_backend.WarpClosestHit:
 			hits within single-precision rounding of each other may be told apart differently).
@@ -688,6 +691,8 @@ class TracerEngine():
 			with (self._optics_gpu if on_device else _nothing()):
 				if groups:
 					self._group_outgoing(bund, rays_mins, surfaces, groups, record, weak_ray_pos, min_energy)
+				if after_optics is not None:
+					after_optics()
 				# Single concatenation of all outgoing rays, then split into the next bundle
 				# (rays above min_energy, in surface order) and the weak rays.
 				# Peak memory: per-surface bundles + one concatenated copy + the culled bundle.

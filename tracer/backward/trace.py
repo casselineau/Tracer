@@ -196,6 +196,8 @@ def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, 
 			rays, points, f_cos, pdf = start.vertex0
 			estimator.connect(rays, start_xp.arange(rays.get_num_rays()), points, f_cos, pdf)
 			rays = start.vertex0 = None
+		if estimator is not None:
+			estimator.open_bounce() # the hits of each bounce connected together (flushed after its optics)
 		# Memory: the sensor's bundle is handed over with no reference kept here, so that it is
 		# released once the engine has moved on to the next bundle; keep_last=False likewise
 		# (the engine's last bundle is not used).
@@ -203,7 +205,11 @@ def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, 
 		start.bundle = None
 		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
 			Kd_Tree=Kd_Tree, escape=escape, keep_last=False, backend=backend, device=device,
-			group_optics=group_optics, optics_device=optics_device, single=mode == 'render')
+			group_optics=group_optics, optics_device=optics_device, single=mode == 'render',
+			after_optics=None if estimator is None else estimator.flush)
+		if estimator is not None:
+			estimator.flush()
+			estimator.pending = None
 	finally:
 		for s, o in zip(surfaces, originals):
 			s._opt = o

@@ -1685,6 +1685,33 @@ class TestPassThroughNEE(unittest.TestCase):
 		ratio = b.spectral.reshape(-1, len(grid)).sum(0)/b0.spectral.reshape(-1, len(grid)).sum(0)
 		N.testing.assert_allclose(ratio, 1. - N.interp(grid, filt.wavelengths, filt.absorptances), rtol=1e-12)
 
+	def test_batched_per_bounce(self):
+		"""
+		The hits of a bounce connected together (NEE.open_bounce/flush) or one surface at a time: with a
+		point light (no light draw) and a spectral filter pane, the same scores to rounding.
+		"""
+		from tracer import reflectance as rf
+		from tracer.backward.nee import NEE
+		from tracer.backward.emitters import PointEmitter
+		grid = N.linspace(400e-9, 700e-9, 7)
+		engine, lamp, recv = self.scene(oc.Filter(rf.Spectral(N.r_[400e-9, 700e-9], N.r_[.8, .2])))
+		ems = [PointEmitter(N.r_[.5, .2, 1.6], 100., spectrum=(grid, N.linspace(1., 2., 7)))]
+		def run():
+			N.random.seed(74)
+			return backward_trace(engine, SurfaceSensor(recv, 20000, spectral_grid=grid), ems, nee=True, reps=10).spectral
+		batched = run()
+		calls = []
+		orig, orig_open = NEE._connect, NEE.open_bounce
+		NEE.open_bounce = lambda self: None # pending stays None: each request connected at once
+		NEE._connect = lambda self, reqs: (calls.append(len(reqs)), orig(self, reqs))[1]
+		try:
+			each = run()
+		finally:
+			NEE.open_bounce, NEE._connect = orig_open, orig
+		self.assertEqual(max(calls), 1)
+		self.assertGreater(N.abs(batched).sum(), 0.)
+		N.testing.assert_allclose(batched, each, rtol=1e-12, atol=1e-12*N.abs(each).max())
+
 	def test_bifacial_blocks(self):
 		"""A BiFacial pane with a Transparent side blocks the shadow rays and is a delta event for the paths: consistent."""
 		N.random.seed(73)

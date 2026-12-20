@@ -135,30 +135,51 @@ class NEE(object):
 		surfaces crossed (None: no such surface; else (n,), or (len(grid), n) for spectral
 		transmittances of hyperspectral rays). rays, selector - the scattering rays (wavelengths).
 		"""
+		idx, t, crossed = self._through(points, directions)
+		return idx, t, self._crossed_transmittance(crossed, 0, len(idx), rays, selector)
+
+	def _through(self, points, directions):
+		"""
+		First blocking hits of the shadow rays (index, distance), and the pass-through surfaces they
+		crossed: a list of (rays, indices in pass_parts), rays crossing more than MAX_PASSES surfaces
+		listed with parts None (blocked).
+		"""
 		idx, t = self.first_hits(points, directions)
+		crossed = []
 		if not self.any_pass or not len(idx):
-			return idx, t, None
+			return idx, t, crossed
 		xp = xp_of(idx)
 		part_of = device_copy(self, 'part_of', self._part_of, xp)
-		T = None
 		todo = xp.flatnonzero(part_of[idx] >= 0)
 		for _ in range(MAX_PASSES):
 			if not len(todo):
 				break
-			f = self._transmittance(part_of[idx[todo]], rays, selector[todo], xp)
-			if T is None:
-				T = xp.ones(f.shape[:-1] + (len(idx),))
-			elif f.ndim > T.ndim:
-				T = xp.ones(f.shape[:-1] + (1,))*T
-			T[...,todo] = T[...,todo]*f
+			crossed.append((todo, part_of[idx[todo]]))
 			p = points[:,todo] + t[todo]*directions[:,todo]
 			i2, t2 = self.first_hits(p, directions[:,todo])
 			idx[todo] = i2
 			t[todo] = t[todo] + t2
 			todo = todo[part_of[i2] >= 0]
 		if len(todo): # too many surfaces crossed: blocked
-			T[...,todo] = 0.
-		return idx, t, T
+			crossed.append((todo, None))
+		return idx, t, crossed
+
+	def _crossed_transmittance(self, crossed, lo, n, rays, selector):
+		"""Transmittance (None: 1) of the shadow rays lo to lo + n - 1, cast from the hits selector of rays."""
+		T = None
+		for todo, parts in crossed:
+			xp = xp_of(todo)
+			m = (todo >= lo) & (todo < lo + n)
+			if not bool(m.any()):
+				continue
+			local = todo[m] - lo
+			f = xp.zeros(len(local)) if parts is None else self._transmittance(parts[m], rays, selector[local], xp)
+			if T is None:
+				T = xp.ones(f.shape[:-1] + (n,))
+			elif f.ndim > T.ndim:
+				T = xp.ones(f.shape[:-1] + (1,))*T
+			T[...,local] = T[...,local]*f
+		return T
 
 	def _transmittance(self, part_index, rays, selector, xp):
 		"""Transmittance of the pass-through parts (indices in pass_parts) for the rays selector."""
@@ -209,53 +230,100 @@ class NEE(object):
 			idx[closer] = k
 		return idx, best
 
+	pending = None # requests of connect() waiting for flush(), while a bounce is open (open_bounce)
+
+	def open_bounce(self):
+		"""Requests of connect() wait for flush(): the hits of a bounce connected to the lights together."""
+		self.pending = []
+
+	def flush(self):
+		"""Connect the waiting requests (those with their points on the host, then those on the GPU)."""
+		reqs, self.pending = self.pending, ([] if self.pending is not None else None)
+		if not reqs:
+			return
+		host = [r for r in reqs if xp_of(r[2]) is N]
+		for part in (host, [r for r in reqs if xp_of(r[2]) is not N]):
+			if part:
+				self._connect(part)
+
 	def connect(self, rays, selector, points, f_cos, pdf_bsdf):
 		"""
-		Score the light reaching the hits (points) of the rays selector.
+		Score the light reaching the hits (points) of the rays selector; while a bounce is open
+		(open_bounce), at its flush(), with the other hits of the bounce.
 
 		f_cos(w), pdf_bsdf(w) - for directions w (3 by n) towards the lights: the (adjoint) BSDF
 			times |cos| of the hits, relative to the throughput of the rays (their energy), and the
 			density with which the optics would have sampled w. f_cos may be spectral: shape
 			(len(rays.spectral_grid), n) for hyperspectral rays.
 		"""
-		n = len(selector)
-		if not n:
+		if not len(selector):
 			return
+		if self.pending is not None:
+			self.pending.append((rays, selector, points, f_cos, pdf_bsdf))
+			return
+		self._connect([(rays, selector, points, f_cos, pdf_bsdf)])
+
+	def _connect(self, reqs):
+		"""
+		connect() for the requests (rays, selector, points, f_cos, pdf_bsdf), their points on the same
+		device: one draw of the light directions and one shadow-ray search for all of them, each
+		request then weighting and scoring its own hits.
+		"""
+		xp = xp_of(reqs[0][2])
+		starts = N.concatenate(([0], N.cumsum([len(r[1]) for r in reqs])))
+		points = reqs[0][2] if len(reqs) == 1 else xp.concatenate([r[2] for r in reqs], axis=1)
 		score = self.tally.score_emission
+		def shadows(w, todo):
+			"""One search for the shadow rays of all the requests: todo - per request, (k, ok, factor)."""
+			cat = lambda parts: parts[0] if len(parts) == 1 else xp_of(parts[0]).concatenate(parts, axis=-1)
+			sl = [slice(starts[k], starts[k+1]) for k, _, _ in todo]
+			p = cat([points[:,s][:,ok] for s, (k, ok, f) in zip(sl, todo)])
+			d = cat([w[:,s][:,ok] for s, (k, ok, f) in zip(sl, todo)])
+			idx, t, crossed = self._through(p, d)
+			o = 0
+			for k, ok, f in todo:
+				n = len(ok)
+				rays, selector = reqs[k][0], reqs[k][1]
+				T = self._crossed_transmittance(crossed, o, n, rays, selector[ok])
+				yield k, ok, (f if T is None else f*T), p[:,o:o+n], d[:,o:o+n], idx[o:o+n], t[o:o+n]
+				o += n
 		if self.lights:
 			w, pl = self._light_samples(points)
-			fc = f_cos(w)
-			pb = pdf_bsdf(w)
-			ok = N.flatnonzero(_positive(fc) & (pl > 0.))
-			if len(ok):
-				base = fc[...,ok]/(pl[ok] + pb[ok])
-				w, p = w[:,ok], points[:,ok]
-				idx, t, T = self.visible(p, w, rays, selector[ok])
-				if T is not None:
-					base = base*T
-				for k, e in self.light_surfaces:
-					m = idx == k
-					if not m.any():
-						continue
-					L = e.radiance(p[:,m] + t[m]*w[:,m], w[:,m])
-					score(rays, selector[ok[m]], base[...,m]*L, e.spectrum)
-				m = idx == -1
-				if m.any():
-					for e in self.lights:
-						if e.at_infinity:
-							score(rays, selector[ok[m]], base[...,m]*e.radiance(p[:,m], w[:,m]), e.spectrum)
+			todo = []
+			for k, (rays, selector, pts, f_cos, pdf_bsdf) in enumerate(reqs):
+				wk, plk = w[:,starts[k]:starts[k+1]], pl[starts[k]:starts[k+1]]
+				fc = f_cos(wk)
+				pb = pdf_bsdf(wk)
+				ok = N.flatnonzero(_positive(fc) & (plk > 0.))
+				if len(ok):
+					todo.append((k, ok, fc[...,ok]/(plk[ok] + pb[ok])))
+			if todo:
+				for k, ok, base, p, wk, idx, t in shadows(w, todo):
+					rays, selector = reqs[k][0], reqs[k][1]
+					for j, e in self.light_surfaces:
+						m = idx == j
+						if not m.any():
+							continue
+						L = e.radiance(p[:,m] + t[m]*wk[:,m], wk[:,m])
+						score(rays, selector[ok[m]], base[...,m]*L, e.spectrum)
+					m = idx == -1
+					if m.any():
+						for e in self.lights:
+							if e.at_infinity:
+								score(rays, selector[ok[m]], base[...,m]*e.radiance(p[:,m], wk[:,m]), e.spectrum)
 		for e in self.delta_lights:
 			w, dist, irradiance = e.connect(points)
-			fc = f_cos(w)
-			ok = N.flatnonzero(_positive(fc))
-			if not len(ok):
-				continue
-			idx, t, T = self.visible(points[:,ok], w[:,ok], rays, selector[ok])
-			visible = (idx == -1) | (t >= dist[ok]*(1. - 1e-9))
-			factor = fc[...,ok]*irradiance[ok]
-			if T is not None:
-				factor = factor*T
-			score(rays, selector[ok[visible]], factor[...,visible], e.spectrum)
+			todo = []
+			for k, (rays, selector, pts, f_cos, pdf_bsdf) in enumerate(reqs):
+				sl = slice(starts[k], starts[k+1])
+				fc = f_cos(w[:,sl])
+				ok = N.flatnonzero(_positive(fc))
+				if len(ok):
+					todo.append((k, ok, fc[...,ok]*irradiance[sl][ok]))
+			if todo:
+				for k, ok, factor, p, wk, idx, t in shadows(w, todo):
+					visible = (idx == -1) | (t >= dist[starts[k]:starts[k+1]][ok]*(1. - 1e-9))
+					score(reqs[k][0], reqs[k][1][ok[visible]], factor[...,visible], e.spectrum)
 
 	def _light_samples(self, points):
 		"""Directions towards the lights (mixture) from the points and their densities (NumPy)."""
