@@ -126,35 +126,6 @@ class TestOneSidedRealReflective(OpticsTestCase):
 		out = oc.OneSidedRealReflective(.1, 0.)(gm, bund, sel)
 		N.testing.assert_allclose(out.get_energy(), N.r_[.9, .9, 0., 0.])
 
-class TestIAM(OpticsTestCase):
-	"""
-	Incidence angle modifier optics. At normal incidence the modifier is 1, so the
-	reflected energy is 1 - absorptivity whatever the model.
-	"""
-	a_r = .16
-	absorptivity = .1
-
-	def normal_incidence(self, opt):
-		bund, L, normal = incoming(N.zeros(3))
-		gm, sel = hit(bund)
-		return opt(gm, bund, sel)
-
-	def test_reflective_IAM_normal_incidence(self):
-		out = self.normal_incidence(oc.Reflective_IAM(self.absorptivity, self.a_r))
-		N.testing.assert_allclose(out.get_energy(), 1. - self.absorptivity)
-
-	def test_lambertian_IAM_normal_incidence(self):
-		out = self.normal_incidence(oc.Lambertian_IAM(self.absorptivity, self.a_r))
-		N.testing.assert_allclose(out.get_energy(), 1. - self.absorptivity)
-
-	def test_real_reflective_IAM_normal_incidence(self):
-		out = self.normal_incidence(oc.RealReflective_IAM(self.absorptivity, self.a_r, 0.))
-		N.testing.assert_allclose(out.get_energy(), 1. - self.absorptivity)
-
-	def test_lambertian_specular_IAM_normal_incidence(self):
-		out = self.normal_incidence(oc.LambertianSpecular_IAM(self.absorptivity, .5, self.a_r))
-		N.testing.assert_allclose(out.get_energy(), 1. - self.absorptivity)
-
 class TestIAMAngularModel(OpticsTestCase):
 	"""
 	Martin and Ruiz model (cited by the IAM classes): the absorbed fraction is

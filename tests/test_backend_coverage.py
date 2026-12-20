@@ -19,6 +19,7 @@ import inspect
 import pkgutil
 import importlib
 import numpy as N
+from tests.draws import shared_draws
 
 import tracer
 from tracer.surface import Surface
@@ -448,33 +449,29 @@ class TestOptics(CoverageCase):
 					if kind == '' and needs_wavelengths(err):
 						continue
 					raise
-				saved, TracerEngine.optics_gpu_min = TracerEngine.optics_gpu_min, 0 # few rays: GPU anyway
-				try:
-					got = trace(asm, rays(), backend='warp', device='cuda:0', optics_device='cuda')
-				finally:
-					TracerEngine.optics_gpu_min = saved
 				if not gpu_model(model, kind):
+					saved, TracerEngine.optics_gpu_min = TracerEngine.optics_gpu_min, 0 # few rays: GPU anyway
+					try:
+						got = trace(asm, rays(), backend='warp', device='cuda:0', optics_device='cuda')
+					finally:
+						TracerEngine.optics_gpu_min = saved
 					self.assert_identical(ref, got, 'CPU fallback')
 					continue
-				again = trace(asm, rays(), seed=6, backend='warp', device='cuda:0')
-				deterministic = all(N.array_equal(a, b) for a, b in zip(tree_arrays(ref[0]), tree_arrays(again[0])))
-				if deterministic:
-					self.assertEqual(ref[0].num_bunds(), got[0].num_bunds())
-					for a, b in zip(tree_arrays(ref[0]) + flatten(ref[1]), tree_arrays(got[0]) + flatten(got[1])):
-						N.testing.assert_allclose(b, a, rtol=1e-11, atol=1e-13)
-				elif random_weights(model):
-					# microfacet sampling: weights depend on the draws, zero-weight rays are dropped.
-					# The first-bounce energy agrees statistically.
-					a, b = ref[0][1].get_energy(), got[0][1].get_energy()
-					na, nb = len(ref[0][0].get_energy()), len(got[0][0].get_energy())
-					ea, eb = N.zeros(na), N.zeros(nb)
-					ea[:len(a)], eb[:len(b)] = a, b
-					sigma = N.hypot(ea.std()*N.sqrt(na), eb.std()*N.sqrt(nb))
-					self.assertLess(abs(a.sum() - b.sum()), 5.*sigma + 1e-12)
-				else:
-					a, b = ref[0][1], got[0][1]
-					N.testing.assert_array_equal(b.get_vertices(), a.get_vertices())
-					N.testing.assert_allclose(b.get_energy(), a.get_energy(), rtol=1e-11, atol=1e-13)
+				# On the GPU: the same draws as on the CPU (shared_draws), so the same rays and records to
+				# rounding, stochastic models included.
+				with shared_draws(5):
+					ref = trace(asm, rays(), backend='warp', device='cuda:0')
+				saved, TracerEngine.optics_gpu_min = TracerEngine.optics_gpu_min, 0 # few rays: GPU anyway
+				try:
+					with shared_draws(5):
+						got = trace(asm, rays(), backend='warp', device='cuda:0', optics_device='cuda')
+				finally:
+					TracerEngine.optics_gpu_min = saved
+				self.assertEqual(ref[0].num_bunds(), got[0].num_bunds())
+				for a, b in zip(tree_arrays(ref[0]) + flatten(ref[1]), tree_arrays(got[0]) + flatten(got[1])):
+					a, b = N.asarray(a, dtype=float), N.asarray(b, dtype=float)
+					self.assertEqual(a.shape, b.shape)
+					N.testing.assert_allclose(b, a, rtol=1e-11, atol=1e-11*N.abs(a).max(initial=0.) + 1e-15)
 
 @unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
 class TestGeometryOnGPUArrays(unittest.TestCase):
@@ -522,11 +519,6 @@ def gpu_model(model, kind):
 		return oc.shared_optics(model) is not None and model.single_ray
 	return isinstance(model, oc.Reflector) and oc.shared_optics(model) is not None and \
 		all(type(p) in oc.Reflector.device_parts for p in (model.absorptance, model.distribution, model.normals))
-
-def random_weights(model):
-	"""True if the outgoing weights depend on the random draws (GGX microfacet sampling)."""
-	return isinstance(model, Refractor) and isinstance(model.interface, Rough) or \
-		isinstance(getattr(model, 'distribution', None), (oc.CookTorranceBRDF, oc.BRDFTable, oc.BSDFTable, brdf.MERLSampler))
 
 def needs_wavelengths(err):
 	return 'wavelength' in str(err).lower()

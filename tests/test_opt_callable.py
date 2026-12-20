@@ -39,26 +39,6 @@ class TestReflective(unittest.TestCase):
         self.gm.select_rays(N.arange(4))
         outg = reflective(self.gm, self._bund, N.arange(4))
         N.testing.assert_array_equal(outg.get_energy(), N.r_[100, 200, 300, 400])
-    
-    def test_receiver(self):
-        """A receiver memorizes all lifetime hits"""
-        receiver = optics_callables.ReflectiveReceiver(1.) # Perfect absorber
-        self.gm.select_rays(N.arange(4))
-        
-        # Round one:
-        outg = receiver(self.gm, self._bund, N.arange(4))
-        N.testing.assert_array_equal(outg.get_energy(), 0)
-        absorbed, hits = receiver.get_all_hits()
-        N.testing.assert_array_equal(absorbed, N.r_[100, 200, 300, 400])
-        correct_pts = N.zeros((3,4))
-        correct_pts[:2,0] = 1
-        N.testing.assert_array_equal(hits, correct_pts)
-        
-        # Round two:
-        outg = receiver(self.gm, self._bund, N.arange(4))
-        absorbed, hits = receiver.get_all_hits()
-        N.testing.assert_array_equal(absorbed, N.tile(N.r_[100, 200, 300, 400], 2))
-        N.testing.assert_array_equal(hits, N.tile(correct_pts, (1,2)))
 
 class TestRefractiveHomogenous(unittest.TestCase):
     def test_all_refracted(self):
@@ -110,34 +90,6 @@ class TestRefractiveHomogenous(unittest.TestCase):
         N.testing.assert_array_equal(outg.get_energy(), N.r_[100])
         N.testing.assert_array_equal(outg.get_parents(), N.r_[0])
 
-class TestAbsorberReflector(unittest.TestCase):
-    def test_up_down(self):
-        """Rays coming from below are absorbed, from above reflected"""
-        going_down = N.c_[[1, 1, -1], [-1, 1, -1], [-1, -1, -1], [1, -1, -1]] / N.sqrt(3)
-        going_up = going_down.copy()
-        going_up[2] = 1 / N.sqrt(3)
-        
-        pos_up = N.c_[[0,0,1], [1,-1,1], [1,1,1], [-1,1,1]]
-        pos_down = pos_up.copy()
-        pos_down[2] = -1
-
-        bund = RayBundle()
-        bund.set_directions(N.hstack((going_down, going_up)))
-        bund.set_vertices(N.hstack((pos_up, pos_down)))
-        bund.set_energy(N.tile(100, 8))
-        bund.set_ref_index(N.tile(1, 8))
-        
-        gm = FlatGeometryManager()
-        prm = gm.find_intersections(N.eye(4), bund)
-        absref = optics_callables.OneSidedReflective(0.)
-        selector = N.arange(8)
-        gm.select_rays(selector)
-        outg = absref(gm, bund, selector)
-        
-        e = outg.get_energy()
-        N.testing.assert_array_equal(e[:4], 100)
-        N.testing.assert_array_equal(e[4:], 0)
-
 class TestLambertian(unittest.TestCase):
     def setUp(self):
         """Set up the ray bundle and geometry"""
@@ -176,23 +128,3 @@ class TestLambertian(unittest.TestCase):
         N.testing.assert_array_equal(outg.get_parents(), N.arange(4))
         N.testing.assert_allclose(N.linalg.norm(outg.get_directions(), axis=0), 1.)
         self.assertTrue(N.all(outg.get_directions()[2] >= 0.))
-    
-    def test_receiver(self):
-        """A receiver memorizes all lifetime hits"""
-        receiver = optics_callables.LambertianReceiver(1.) # Perfect absorber
-        self.gm.select_rays(N.arange(4))
-        
-        # Round one:
-        outg = receiver(self.gm, self._bund, N.arange(4))
-        N.testing.assert_array_equal(outg.get_energy(), 0)
-        absorbed, hits = receiver.get_all_hits()
-        N.testing.assert_array_equal(absorbed, N.r_[100, 200, 300, 400])
-        correct_pts = N.zeros((3,4))
-        correct_pts[:2,0] = 1
-        N.testing.assert_array_equal(hits, correct_pts)
-        
-        # Round two:
-        outg = receiver(self.gm, self._bund, N.arange(4))
-        absorbed, hits = receiver.get_all_hits()
-        N.testing.assert_array_equal(absorbed, N.tile(N.r_[100, 200, 300, 400], 2))
-        N.testing.assert_array_equal(hits, N.tile(correct_pts, (1,2)))

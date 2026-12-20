@@ -4,6 +4,7 @@ and their hits processed in one call per iteration (TracerEngine.ray_tracer(grou
 Deterministic optics: the same ray tree and the same record of each surface as one call per surface.
 """
 import unittest
+from tests.draws import shared_draws
 import logging
 
 import numpy as N
@@ -77,6 +78,25 @@ def rays(n=20000):
 	d = N.vstack((rng.normal(0., .3, (2, n)), -N.ones(n)))
 	d /= N.linalg.norm(d, axis=0)
 	return RayBundle(v, d, energy=N.ones(n))
+
+def rays_in(medium, n=20000):
+	"""rays(n) put in a medium."""
+	b = rays(n)
+	b.set_medium(medium)
+	return b
+
+def records(asm):
+	"""Every array of every surface's accountants (get_all_hits), flattened, in surface order."""
+	out = []
+	def flat(x):
+		if isinstance(x, (tuple, list)):
+			for y in x:
+				flat(y)
+		elif x is not None:
+			out.append(N.ravel(N.asarray(x, dtype=float)))
+	for surf in asm.get_surfaces():
+		flat(surf.get_optics_manager().get_all_hits())
+	return out
 
 class gpu_for_all_calls(object):
 	"""Optics calls of any size on the GPU (TracerEngine.optics_gpu_min = 0), for tests with few rays."""
@@ -222,7 +242,12 @@ class TestGroupedTrace(unittest.TestCase):
 
 	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
 	def test_gpu_optics_same_totals(self):
-		"""Optics on the GPU (CuPy, its own random numbers): the same absorbed energy within its noise."""
+		"""
+		Optics on the GPU (CuPy, its own random numbers): the same absorbed energy within its noise. Not
+		comparable draw for draw: with optics on the GPU every surface is a group (of one if its optics
+		are its own), processed after the surface loop, so the draws come in another order.
+		(test_backend_coverage.TestOptics.test_optics_on_gpu compares each model with the same draws.)
+		"""
 		import cupy
 		asm = scene(stochastic=True)
 		_, rec = trace(asm)
@@ -382,6 +407,91 @@ class TestGroupedTrace(unittest.TestCase):
 		for f, args in ((ct.evaluate, (ti, tr, ph)), (grey.evaluate, (ti, tr, ph)), (spec.evaluate, (ti, tr, ph, wl)),
 				(grey.DHR, (ti,)), (spec.DHR, (ti, wl))):
 			N.testing.assert_allclose(cupy.asnumpy(f(*[cupy.asarray(a) for a in args])), f(*args), rtol=1e-12, atol=1e-15)
+
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_nee_and_spectral_functions(self):
+		"""
+		Functions run with rays kept on the GPU, on the same inputs as on the CPU (draws given): BRDF
+		and BSDF values and densities (next-event estimation), the adapters' spectral reflectances,
+		spectral resampling, wavelength collapse, the rough dispersive mixture, the tally's bins.
+		"""
+		import cupy
+		from tracer import brdf, spectral, dispersion, reflectance as rf
+		from tracer.backward.bsdf import ReflectorAdapter
+		from tracer.backward.tally import Tally
+		from tracer.refraction import Refractor, Rough
+		from tracer.media import Medium
+		on, host = cupy.asarray, cupy.asnumpy
+		def same(gpu, cpu, msg):
+			N.testing.assert_allclose(host(gpu), cpu, rtol=1e-11, atol=1e-14, err_msg=msg)
+		class Metal(object):
+			def m(self, wl):
+				wl = N.asarray(wl, dtype=float)
+				return (.2 + wl/2000.) + 1j*(2. + wl/400.)
+		class Glass(object):
+			def m(self, wl):
+				return 1.45 + 4e3/N.asarray(wl, dtype=float)**2
+		rng = N.random.default_rng(9)
+		n, grid = 3000, N.linspace(400., 800., 9)
+		ti = rng.uniform(0., 1.4, n)
+		o = rng.normal(size=(3, n)); o /= N.sqrt((o**2).sum(axis=0))
+		up = o.copy(); up[2] = N.abs(up[2])
+		wl = rng.uniform(400., 800., n)
+		th = N.linspace(0., N.pi/2., 7)
+		ct = brdf.CookTorranceBRDF(Metal(), alpha=.3, R_lam=.1)
+		models = (('Cook-Torrance', ct, wl), ('Cook-Torrance grey', brdf.CookTorranceBRDF(m=1.5 + 3j, alpha=lambda t: .2 + .1*t), None),
+			('table spectral, exact weights', brdf.BRDFTable.from_model(ct, th, th, N.linspace(0., N.pi, 7), wavelengths=grid,
+				exact_weights=True), wl),
+			('table of a function', brdf.BRDFTable.from_model(lambda a, b, c: N.cos(b)/N.pi + 0.*a, th, th, N.linspace(0., N.pi, 7),
+				exact_weights=True, interpolation='nodes'), None),
+			('BSDF table', brdf.BSDFTable.from_model(lambda a, b, c: N.abs(N.cos(b))/N.pi + 0.*a, th, th,
+				N.linspace(0., N.pi, 7)), None),
+			('MERL sampler', brdf.MERLSampler(data=N.full((3, 90, 90, 180), 1500./N.pi), channel='red', theta_i_step=N.radians(5.)), None))
+		for name, m, w in models:
+			args = (ti, up if name != 'BSDF table' else o)
+			same(m.value(*[on(a) for a in args], None if w is None else on(w)), m.value(*args, w), name + ' value')
+			same(m.pdf(*[on(a) for a in args], None if w is None else on(w)), m.pdf(*args, w), name + ' pdf')
+		same(models[0][1].pdf(on(ti), on(up), grid, True), models[0][1].pdf(ti, up, grid, True), 'Cook-Torrance pdf, hyperspectral')
+		rd = brdf.RoughDielectricBSDF(1., 1.5, .2)
+		eta = N.where(rng.uniform(size=n) < .5, 1., 1.5)
+		for f in (rd.value, rd.pdf):
+			same(f(on(ti), on(o), on(eta)), f(ti, o, eta), 'rough dielectric ' + f.__name__)
+		# adapters' reflectances, per ray (one wavelength each) and per node of a grid
+		d = -up; nrm = N.tile(N.c_[[0., 0., 1.]], n)
+		for a in (rf.Spectral(N.r_[380., 600., 820.], N.r_[.2, .7, .4]),
+				rf.AngularSpectral(N.linspace(0., N.pi/2., 4), N.r_[400., 800.], N.linspace(.1, .9, 8)), rf.FresnelConductor(Metal())):
+			ad = ReflectorAdapter(oc.Reflector(a, rf.Diffuse()))
+			for wl_kind in (('mono', wl), ('grid', grid)):
+				gpu_wl = (wl_kind[0], on(wl_kind[1]) if wl_kind[0] == 'mono' else wl_kind[1])
+				same(ad._reflectance(on(d), on(nrm), gpu_wl), ad._reflectance(d, nrm, wl_kind), type(a).__name__ + ' ' + wl_kind[0])
+		# spectra: resampling, integration, wavelength collapse with given draws
+		S = rng.uniform(0., 1., (len(grid), n)); S[:, :50] = 0.; S[3, :50] = 2. # collapsed rays
+		fine = spectral.merge_grids(grid, N.r_[455., 612.5])
+		same(spectral.resample(on(S), grid, fine), spectral.resample(S, grid, fine), 'resample')
+		same(spectral.integrate(on(S), grid), spectral.integrate(S, grid), 'integrate')
+		u = rng.uniform(size=n)
+		for k, (a, b) in enumerate(zip(dispersion.collapse(on(S), grid, on(u)), dispersion.collapse(S, grid, u))):
+			same(a, b, 'collapse %d' % k)
+		same(dispersion.tag_wavelengths(on(S), grid), dispersion.tag_wavelengths(S, grid), 'tag wavelengths')
+		media = dispersion.Media([Glass()])
+		ref = N.where(rng.uniform(size=n) < .5, 1., Glass().m(grid[0]))
+		same(media.node_indices(on(ref), on(S), grid), media.node_indices(ref, S, grid), 'media node indices')
+		# rough dispersive mixture (Refractor's hyperspectral sampling and its adapter)
+		refr = Refractor((Medium(1.), Medium(Glass())), Rough(.2))
+		side = (rng.uniform(size=n) < .5).astype(int)
+		ei, eo = (N.array([N.real(Glass().m(grid))*0. + 1., N.real(Glass().m(grid))])[k].T for k in (side, 1 - side))
+		c = dispersion.node_probabilities(S, grid)
+		same(refr.mixture_pdf(on(ti), on(o), on(ei), on(eo), on(c)), refr.mixture_pdf(ti, o, ei, eo, c), 'mixture pdf')
+		same(refr.node_values(on(ti), on(o), on(ei), on(eo)), refr.node_values(ti, o, ei, eo), 'node values')
+		# tally: spectral and colour bins summed on the GPU, read at batch()
+		bins = rng.integers(0, 7, n)
+		for color in (False, True):
+			t_cpu, t_gpu = (Tally(bins, 7, grid, color=color) for k in range(2))
+			ids = rng.integers(0, n, 400)
+			t_cpu._bin_spectra(ids, S[:, :400]); t_gpu._bin_spectra(on(ids), on(S[:, :400]))
+			t_gpu._gather()
+			N.testing.assert_allclose(t_gpu.xyz if color else t_gpu.spectral, t_cpu.xyz if color else t_cpu.spectral, rtol=1e-12,
+				err_msg='tally color=%s' % color)
 
 	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
 	def test_gpu_photon_map(self):
@@ -570,61 +680,58 @@ class TestRaysOnDevice(unittest.TestCase):
 			sign = 1. if k % 2 == 0 else -1.
 			objs.append(AssembledObject(Surface(RectPlateGM(4., 4.), oc.copy_optical_manager(walls)),
 				bounds=BoundaryBox([[-2.1]*3, [2.1]*3]), transform=generate_transform(axis, sign*N.pi/2., N.c_[pos])))
-		# Scattering at periodic boundaries is drawn on the CPU for host rays, on the GPU for rays kept
-		# there: the same absorbed energy within the noise.
-		import cupy
+		self.exact_both(Assembly(objects=objs), lambda: rays_in(FOG()), rtol=1e-12)
+
+	def exact_both(self, asm, make_rays, rtol):
+		"""
+		Rays kept on the GPU and rays copied to the host at each bounce, with the same draws
+		(shared_draws): every record of every surface the same to rounding, no group on the host.
+		"""
 		from tracer.warp_backend import WarpClosestHit
-		from tracer.media import Medium
-		asm = Assembly(objects=objs)
 		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min
 		WarpClosestHit.SMALL = TracerEngine.device_group_min = 0
-		stats = []
+		res = []
 		try:
 			for keep in (False, True):
 				TracerEngine.keep_rays_on_device = keep
-				tot = []
-				for seed in range(8):
-					for s in asm.get_surfaces():
-						s.get_optics_manager().reset()
-					N.random.seed(seed); cupy.random.seed(seed)
-					b = rays()
-					b.set_medium(FOG())
-					e = TracerEngine(asm, loglevel=logging.NOTSET)
-					with gpu_for_all_calls():
-						e.ray_tracer(b, reps=40, min_energy=1e-9, tree=False, accel=True, backend='warp', device='cuda:0',
-							optics_device='cuda')
-					tot.append(asm.get_surfaces()[0].get_optics_manager().get_all_hits()[0].sum())
-				if keep:
-					self.assertEqual(e.host_groups, 0)
-				stats.append((N.mean(tot), N.std(tot)/N.sqrt(len(tot))))
+				for surf in asm.get_surfaces():
+					surf.get_optics_manager().reset()
+				e = TracerEngine(asm, loglevel=logging.NOTSET)
+				with shared_draws(3), gpu_for_all_calls():
+					e.ray_tracer(make_rays(), reps=40, min_energy=1e-9, tree=False, accel=True, backend='warp', device='cuda:0',
+						optics_device='cuda')
+				res.append(records(asm))
+			self.assertEqual(e.host_groups, 0)
 		finally:
 			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min = saved
-		(a, sa), (b, sb) = stats
-		self.assertGreater(a, 0.)
-		self.assertLess(abs(a - b), 5.*N.hypot(sa, sb) + 1e-9*a)
+		a, b = res
+		self.assertEqual([len(x) for x in a], [len(x) for x in b])
+		self.assertGreater(sum(x.size for x in a), 0)
+		for k, (x, y) in enumerate(zip(a, b)):
+			# relative to the record's scale (hit coordinates and energies near 0 differ by rounding only)
+			N.testing.assert_allclose(y, x, rtol=rtol, atol=rtol*N.abs(x).max(initial=0.), err_msg='record %d' % k)
 
 	def test_hyperspectral(self):
 		"""
 		Hyperspectral rays kept on the GPU (spectra there): dispersive absorbing glass (wavelength
 		collapse), smooth and rough, and a reflector with angle- and wavelength-dependent absorptance.
-		Their random draws differ from host rays': absorbed energies and spectra within the noise.
 		"""
-		import cupy
-		from tracer.warp_backend import WarpClosestHit
 		from tracer.refraction import Refractor, Rough
 		from tracer.media import Medium
 		from tracer import spectral, reflectance as rf
 		class Glass(object):
+			# absorption strong enough that the attenuated energy is not a difference of nearly equal
+			# numbers (1 - exp(-x) with x ~ 1e-9 would show the rounding of exp, amplified)
 			def m(self, wl):
 				wl = N.asarray(wl, dtype=float)
-				return 1.45 + 4e3/wl**2 + 1j*(2e-7 + 1e-10*wl)
+				return 1.45 + 4e3/wl**2 + 1j*(2e-3 + 1e-6*wl)
 		K = 9
 		grid = N.linspace(400., 1400., K)
-		def hrays(n):
-			b = rays(n)
-			S = N.random.uniform(.5, 1., (K, n))
+		def hrays():
+			b = rays(20000)
+			S = N.random.uniform(.5, 1., (K, 20000))
 			b = RayBundle(b.get_vertices(), b.get_directions(), energy=spectral.integrate(S, grid), spectra=S,
-				spectral_grid=grid, ref_index=N.ones(n))
+				spectral_grid=grid, ref_index=N.ones(20000))
 			b.set_medium(Medium(1.))
 			return b
 		air, glass = Medium(1.), Medium(Glass())
@@ -633,41 +740,14 @@ class TestRaysOnDevice(unittest.TestCase):
 		cases = (('smooth glass', oc.accounted(Refractor((air, glass)), 'Attenuator', 'HyperspectralAttenuator')),
 			('rough glass', oc.accounted(Refractor((air, glass), Rough(.2)), 'Attenuator', 'HyperspectralAttenuator')),
 			('reflector', oc.accounted(reflector, 'Absorber', 'HyperspectralAbsorber')))
-		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min
-		WarpClosestHit.SMALL = TracerEngine.device_group_min = 0
-		try:
-			for label, shared in cases:
-				with self.subTest(label):
-					rng = N.random.default_rng(7)
-					asm = Assembly(objects=[AssembledObject(Surface(SphericalGM(.2), oc.copy_optical_manager(shared)),
-						bounds=BoundaryBox([[-.3]*3, [.3]*3]), transform=generate_transform(N.r_[0., 0., 1.], 0.,
-						N.c_[rng.uniform(-2.8, 2.8, 3)])) for k in range(60)])
-					stats = []
-					for keep in (False, True):
-						TracerEngine.keep_rays_on_device = keep
-						vals = []
-						for seed in range(8):
-							for surf in asm.get_surfaces():
-								surf.get_optics_manager().reset()
-							N.random.seed(seed); cupy.random.seed(seed)
-							e = TracerEngine(asm, loglevel=logging.NOTSET)
-							with gpu_for_all_calls():
-								e.ray_tracer(hrays(20000), reps=40, min_energy=1e-9, tree=False, accel=True, backend='warp',
-									device='cuda:0', optics_device='cuda')
-							mgrs = [surf.get_optics_manager() for surf in asm.get_surfaces()]
-							energy = sum(m.get_all_hits()[0].sum() for m in mgrs)
-							spectra = sum(m.accountants[1].get_data()[1].sum(axis=1) for m in mgrs
-								if m.accountants[1].get_data()[1].size)
-							vals.append(N.r_[energy, spectra])
-						if keep:
-							self.assertEqual(e.host_groups, 0)
-						vals = N.array(vals)
-						stats.append((vals.mean(axis=0), vals.std(axis=0)/N.sqrt(len(vals))))
-					(a, sa), (b, sb) = stats
-					self.assertGreater(a[0], 0.)
-					N.testing.assert_array_less(N.abs(a - b), 5.*N.hypot(sa, sb) + 1e-9*N.abs(a))
-		finally:
-			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min = saved
+		for label, shared in cases:
+			with self.subTest(label):
+				rng = N.random.default_rng(7)
+				asm = Assembly(objects=[AssembledObject(Surface(SphericalGM(.2), oc.copy_optical_manager(shared)),
+					bounds=BoundaryBox([[-.3]*3, [.3]*3]), transform=generate_transform(N.r_[0., 0., 1.], 0.,
+					N.c_[rng.uniform(-2.8, 2.8, 3)])) for k in range(60)])
+				# arccos near normal incidence (angular absorptance) amplifies the rounding of cos
+				self.exact_both(asm, hrays, rtol=1e-9)
 
 	def test_host_groups(self):
 		"""A function shared with different accountants: processed on the host, its rays brought back."""
@@ -699,35 +779,29 @@ class TestBackwardRaysOnDevice(unittest.TestCase):
 		emitters = [SurfaceEmitter(lamp, exitance=1000., side='back'), PointEmitter(N.r_[2., 2., 3.5], 500.)]
 		self.compare(engine, lambda: SurfaceSensor(receiver, 20000, side='front'), emitters)
 
-	def compare(self, engine, sensor, emitters, seeds=12, spectral=False):
-		"""Values (and spectral values) of rays kept on the GPU and of rays copied to the host, within 5 sigma."""
-		import cupy
+	def compare(self, engine, sensor, emitters, spectral=False):
+		"""
+		Rays kept on the GPU and rays copied to the host at each bounce, with the same draws
+		(shared_draws): the same values (and spectral values) to rounding, no group on the host.
+		"""
 		from tracer.backward import backward_trace
 		from tracer.warp_backend import WarpClosestHit
 		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min
 		WarpClosestHit.SMALL = TracerEngine.device_group_min = 0
-		stats = []
+		res = []
 		try:
 			for keep in (False, True):
 				TracerEngine.keep_rays_on_device = keep
-				vals = []
-				for seed in range(seeds):
-					N.random.seed(seed); cupy.random.seed(seed)
-					with gpu_for_all_calls():
-						b = backward_trace(engine, sensor(), emitters, nee=True,
-							accel=True, reps=20, roulette=.05, backend='warp', device='cuda:0', optics_device='cuda')
-					vals.append(N.r_[b.values.sum(), b.spectral.sum(axis=tuple(range(b.spectral.ndim - 1)))] if spectral
-						else N.r_[b.values.sum()])
-				if keep:
-					self.assertEqual(engine.host_groups, 0)
-				vals = N.array(vals)
-				stats.append((vals.mean(axis=0), vals.std(axis=0)/N.sqrt(seeds)))
+				with shared_draws(5), gpu_for_all_calls():
+					b = backward_trace(engine, sensor(), emitters, nee=True, accel=True, reps=20, roulette=.05, backend='warp',
+						device='cuda:0', optics_device='cuda')
+				res.append(N.r_[b.values.ravel(), b.spectral.ravel()] if spectral else b.values.ravel())
+			self.assertEqual(engine.host_groups, 0)
 		finally:
 			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device, TracerEngine.device_group_min = saved
-		(a, sa), (b, sb) = stats
+		a, b = res
 		self.assertGreater(a[0], 0.)
-		# 5 sigma per value (with the spectral nodes, many values: 5 sigma keeps false alarms rare)
-		N.testing.assert_array_less(N.abs(a - b), 5.*N.hypot(sa, sb) + 1e-12*N.abs(a))
+		N.testing.assert_allclose(b, a, rtol=1e-11, atol=1e-11*N.abs(a).max())
 
 	def test_hyperspectral(self):
 		"""
