@@ -376,5 +376,27 @@ class TestGroupedTrace(unittest.TestCase):
 				(grey.DHR, (ti,)), (spec.DHR, (ti, wl))):
 			N.testing.assert_allclose(cupy.asnumpy(f(*[cupy.asarray(a) for a in args])), f(*args), rtol=1e-12, atol=1e-15)
 
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_photon_map(self):
+		"""Photon map trees on the GPU (cupyx.scipy.spatial.KDTree): the same radiance estimates."""
+		import cupy
+		from tracer.backward.caustics import PhotonMap
+		rng = N.random.default_rng(9)
+		class Lambert(object): # adapter: f cos = cos/pi
+			def f_cos(self, d, w, normals):
+				return N.abs(N.sum(w*normals, axis=0))/N.pi
+		maps = [PhotonMap(10, xp=xp) for xp in (N, cupy)]
+		pts = N.vstack((rng.uniform(-1., 1., (2, 5000)), N.zeros(5000)))
+		dirs = N.tile(N.c_[[0., .6, -.8]], 5000)
+		power = rng.uniform(0., 1., 5000)
+		for m in maps:
+			m.add('s', pts, dirs, power)
+			m.build()
+		q = N.vstack((rng.uniform(-.8, .8, (2, 300)), N.zeros(300)))
+		d = N.tile(N.c_[[0., 0., -1.]], 300)
+		nrm = N.tile(N.c_[[0., 0., 1.]], 300)
+		a, b = (m.radiance('s', q, d, nrm, Lambert()) for m in maps)
+		N.testing.assert_allclose(b, a, rtol=1e-12)
+
 if __name__ == '__main__':
 	unittest.main()

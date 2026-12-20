@@ -76,11 +76,13 @@ class PhotonMap(object):
 	"""
 	Photons of the light tracer per surface: positions, incoming directions and powers (energy, or
 	spectral density on the camera's grid), with a KD-tree per surface; k nearest photons per
-	query.
+	query. xp - array module of the trees: numpy (scipy.spatial.cKDTree) or cupy
+	(cupyx.scipy.spatial.KDTree: built and queried on the GPU).
 	"""
-	def __init__(self, k, grid=None):
+	def __init__(self, k, grid=None, xp=N):
 		self.k = int(k)
 		self.grid = grid
+		self.xp = xp
 		self._parts = {} # surface key -> lists
 		self.trees = None
 
@@ -88,7 +90,12 @@ class PhotonMap(object):
 		self._parts.setdefault(key, []).append((points, directions, power))
 
 	def build(self):
-		from scipy.spatial import cKDTree
+		if self.xp is N:
+			from scipy.spatial import cKDTree
+		else:
+			from cupyx.scipy.spatial import KDTree
+			# contiguous arrays: cupyx's KDTree (CuPy 14) returns wrong neighbours for transposed views
+			cKDTree = lambda pts: KDTree(self.xp.ascontiguousarray(self.xp.asarray(pts)))
 		self.trees = {}
 		for key, parts in self._parts.items():
 			pts = N.hstack([p[0] for p in parts])
@@ -111,7 +118,10 @@ class PhotonMap(object):
 		k = min(self.k, pts.shape[1])
 		if k < 2:
 			return None
-		dist, idx = tree.query(points.T, k=k)
+		if self.xp is N:
+			dist, idx = tree.query(points.T, k=k)
+		else: # on the GPU, the neighbours brought back
+			dist, idx = (a.get() for a in tree.query(self.xp.ascontiguousarray(self.xp.asarray(points.T)), k=k))
 		dist, idx = dist.reshape(n, k), idx.reshape(n, k)
 		r2 = N.maximum(dist[:,-1]**2, 1e-300)
 		side = N.sign(N.sum(d*normals, axis=0))

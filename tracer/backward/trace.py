@@ -147,7 +147,12 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		if not hasattr(sensor, 'resolution') or sensor.wavelength is not None:
 			raise ValueError('caustics: light tracing into grey or spectral cameras only')
 		from tracer.backward.caustics import CausticTracer, PhotonMap, Split
-		pmap = None if not photons else PhotonMap(photons, sensor.spectral_grid)
+		pmap = None
+		if photons:
+			xp = N
+			if optics_device: # the photon trees on the GPU
+				import cupy as xp
+			pmap = PhotonMap(photons, sensor.spectral_grid, xp)
 		# light tracing first: its photons are used by the backward rays
 		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap,
 			scattering, backend, device).run()
