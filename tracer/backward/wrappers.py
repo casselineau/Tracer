@@ -94,13 +94,13 @@ class AdjointOptics(object):
 		"""The AdjointGroup of this surface (see groups), or None: for the engine's grouping."""
 		return self.group
 
-	def on_device_rays(self):
+	def on_device_rays(self, hyperspectral=False):
 		"""
 		True if the rays kept on the GPU by the engine (TracerEngine.ray_tracer) are processed there:
 		optics and adapter that support it (see bsdf.DeltaAdapter.on_device), no caustics.
 		"""
 		return self.caustics is None and self.adapter is not None and self.adapter.on_device() and \
-			getattr(self._opt, 'on_device_rays', lambda: False)()
+			getattr(self._opt, 'on_device_rays', lambda h=False: False)(hyperspectral)
 
 	def __call__(self, geometry, rays, selector):
 		if self.emitter is not None and len(selector):

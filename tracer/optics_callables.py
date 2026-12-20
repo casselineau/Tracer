@@ -69,7 +69,7 @@ def scale_spectra(outg, factor):
 	"""
 	if not outg.has_property('spectra') or outg.get_spectra() is None:
 		return
-	factor = N.asarray(factor, dtype=float)
+	factor = xp_of(factor, outg.get_spectra()).asarray(factor, dtype=float)
 	spectra = outg.get_spectra()*factor # new array: never modifies the parent bundle's spectra
 	outg.set_spectra(spectra)
 	if factor.ndim == 2:
@@ -105,7 +105,7 @@ class Transparent(object):
 	def __init__(self):
 		pass
 
-	def on_device_rays(self):
+	def on_device_rays(self, hyperspectral=False):
 		"""Rays kept on the GPU (TracerEngine.ray_tracer) pass through there."""
 		return True
 	
@@ -185,16 +185,15 @@ class Reflector(object):
 	def on_device(self, hit):
 		"""
 		True if this hit can be evaluated on a GPU: all parts support it (guided diffuse reflections
-		included: the emitters are sampled on the GPU), and for hyperspectral rays the distribution does
-		not depend on wavelength (the absorptance's spectral factor is computed on the GPU).
+		included: the emitters are sampled on the GPU; spectral factors of hyperspectral rays computed
+		there).
 		"""
-		return ((not hit.hyperspectral or not getattr(self.distribution, 'spectral', False))
-			and all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals)))
+		return all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals))
 
-	def on_device_rays(self):
+	def on_device_rays(self, hyperspectral=False):
 		"""
 		True if this optics can take rays kept on the GPU (TracerEngine.ray_tracer) and give its
-		outgoing rays there: all parts run on the GPU (rays without spectra).
+		outgoing rays there: all parts run on the GPU.
 		"""
 		return all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals))
 
@@ -1056,6 +1055,7 @@ class HyperspectralAbsorptionAccountant(Accountant):
 	are not hyperspectral are not recorded.
 	"""
 	extra = ('spectral_attenuations',)
+	splittable = True
 
 	def __init__(self):
 		super().__init__()
@@ -1065,9 +1065,20 @@ class HyperspectralAbsorptionAccountant(Accountant):
 		"""Clear the memory of hits (best done before a new trace)."""
 		self._grids = []
 		self._spectra = []
+		self._counted = False
+
+	def split(self, others, starts):
+		if not self._counted:
+			return
+		last = to_numpy(self._spectra[-1]) # kept on the host (rays on the GPU: one copy)
+		for k, other in enumerate(others):
+			if starts[k+1] > starts[k]:
+				other._grids.append(self._grids[-1])
+				other._spectra.append(last[:, starts[k]:starts[k+1]])
 	
 	def count(self, geometry, rays, selector, new_bundle, spectral_attenuations=None):
-		if not (spectral.is_hyperspectral(rays) and spectral.is_hyperspectral(new_bundle)):
+		self._counted = spectral.is_hyperspectral(rays) and spectral.is_hyperspectral(new_bundle)
+		if not self._counted:
 			return
 		# The optics may have refined the grid: incident spectra on the outgoing grid (lossless).
 		grid = new_bundle.spectral_grid
@@ -1123,10 +1134,11 @@ class HyperspectralAttenuationAccountant(Accountant):
 	def split(self, others, starts):
 		if not self._counted:
 			return
+		last = to_numpy(self._spectra[-1]) # kept on the host (rays on the GPU: one copy)
 		for k, other in enumerate(others):
 			if starts[k+1] > starts[k]:
 				other._grids.append(self._grids[-1])
-				other._spectra.append(self._spectra[-1][:, starts[k]:starts[k+1]])
+				other._spectra.append(last[:, starts[k]:starts[k+1]])
 
 	def get_data(self):
 		"""

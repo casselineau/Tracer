@@ -116,11 +116,10 @@ class Refractor(object):
 		"""
 		return self.single_ray
 
-	def on_device_rays(self):
+	def on_device_rays(self, hyperspectral=False):
 		"""
 		True if this optics can take rays kept on the GPU (TracerEngine.ray_tracer) and give its
-		outgoing rays there: one ray per hit (rays without spectra; indices of dispersive media
-		evaluated on the host).
+		outgoing rays there: one ray per hit (indices of dispersive media evaluated on the host).
 		"""
 		return self.single_ray
 
@@ -136,7 +135,7 @@ class Refractor(object):
 		a, b = self.media
 		if self.dispersive and spectral.is_hyperspectral(rays):
 			grid = rays.spectral_grid
-			m = N.array([N.real(a.m(grid)), N.real(b.m(grid))]) # (2, n_wl)
+			m = xp_of(side).asarray(N.array([N.real(a.m(grid)), N.real(b.m(grid))])) # (2, n_wl)
 			return m[side].T, m[1 - side].T, side
 		xp = xp_of(side) # rays kept on the GPU: there
 		if self.dispersive:
@@ -148,15 +147,17 @@ class Refractor(object):
 
 	def mixture_pdf(self, theta_i, o, eta_i, eta_o, c):
 		"""Rough, hyperspectral: density of the sampled directions o, sum over the nodes of c_k pdf_k."""
-		out = N.empty(o.shape[1])
-		for s in _chunks(o.shape[1], self.CHUNK):
-			out[s] = N.sum(c[:,s]*self.model.pdf(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s]), axis=0)
+		xp = xp_of(o, c)
+		out = xp.empty(o.shape[1])
+		for s in _chunks(o.shape[1], self.CHUNK if xp is N else 8*self.CHUNK):
+			out[s] = xp.sum(c[:,s]*self.model.pdf(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s]), axis=0)
 		return out
 
 	def node_values(self, theta_i, o, eta_i, eta_o):
 		"""Rough, hyperspectral: BSDF values (n_wl, n) at the directions o with each node's indices."""
-		out = N.empty(eta_i.shape)
-		for s in _chunks(o.shape[1], self.CHUNK):
+		xp = xp_of(o, eta_i)
+		out = xp.empty(eta_i.shape)
+		for s in _chunks(o.shape[1], self.CHUNK if xp is N else 8*self.CHUNK):
 			out[:,s] = self.model.value(theta_i[None,s], o[:,None,s], eta_i[:,s], eta_o[:,s])
 		return out
 
@@ -223,7 +224,7 @@ class Refractor(object):
 		if spectral.is_hyperspectral(rays):
 			S = [p[6] if p[6] is not None else rays.get_spectra(selector[p[0]]) for p in parts]
 			dtype = rays.get_spectra().dtype
-			props['spectra'] = N.concatenate([N.asarray(s, dtype=dtype) for s in S], axis=-1)[:, order]
+			props['spectra'] = xp.concatenate([xp.asarray(s, dtype=dtype) for s in S], axis=-1)[:, order]
 		elif prop(rays, 'spectra') is not None: # spectra without a grid: kept with the energy
 			props['spectra'] = rays.get_spectra(selector[loc])*N.where(rays.get_energy(selector[loc]) != 0.,
 				energy/N.where(rays.get_energy(selector[loc]) != 0., rays.get_energy(selector[loc]), 1.), 0.)
@@ -249,7 +250,8 @@ class Refractor(object):
 		if not medium.dispersive:
 			return xp.full(len(sel), medium.index)
 		if spectra is not None and spectral.is_hyperspectral(rays):
-			return medium.m(dispersion.tag_wavelengths(spectra[:, these], rays.spectral_grid))
+			lam = dispersion.tag_wavelengths(spectra[:, these], rays.spectral_grid)
+			return xp.asarray(medium.m(to_numpy(lam))) # materials on the host
 		return xp.asarray(medium.m(to_numpy(rays.get_wavelengths(sel)))) # materials on the host
 
 	# Smooth -------------------------------------------------------------------------------------
@@ -310,24 +312,26 @@ class Refractor(object):
 		"""
 		grid = rays.spectral_grid
 		S = rays.get_spectra(sel)
+		rx = xp_of(S) # the rays' module: CuPy for rays kept on the GPU (everything there)
 		n, K = len(sel), len(grid)
-		mk = [m.m(grid) for m in self.media]
+		mk = [m.m(grid) for m in self.media] # materials on the host
+		mk_r = [rx.asarray(m) for m in mk]
 		def indices(nodes, rays_):
 			s0 = side[rays_] == 0
-			return N.where(s0, mk[0][nodes], mk[1][nodes]), N.where(s0, mk[1][nodes], mk[0][nodes])
+			return rx.where(s0, mk_r[0][nodes], mk_r[1][nodes]), rx.where(s0, mk_r[1][nodes], mk_r[0][nodes])
 		normals = self.interface.perturb(normals)
-		cos_i = N.abs(N.sum(directions*normals, axis=0))
+		cos_i = rx.abs(rx.sum(directions*normals, axis=0))
 		j1 = dispersion.single_node(S)
-		one, many = N.flatnonzero(j1 >= 0), N.flatnonzero(j1 < 0)
-		P = N.ones(n)
-		R1 = N.ones(len(one))
+		one, many = rx.flatnonzero(j1 >= 0), rx.flatnonzero(j1 < 0)
+		P = rx.ones(n)
+		R1 = rx.ones(len(one))
 		if len(one):
 			R1 = _fresnel_nodes(cos_i[one], *indices(j1[one], one))
 			P[one] = R1
-		Rm = N.ones((K, len(many)))
-		w = dispersion.trapezoid(grid)[:,None]
+		Rm = rx.ones((K, len(many)))
+		w = rx.asarray(dispersion.trapezoid(grid))[:,None]
 		xp = getattr(self, '_xp', N)
-		if xp is not N and len(many): # on the GPU: the reflectances at every node
+		if rx is N and xp is not N and len(many): # host rays, optics on the GPU: the reflectances there
 			mk_d = [xp.asarray(m) for m in mk]
 			for c0 in range(0, len(many), 65536):
 				c = many[c0:c0 + 65536]
@@ -335,27 +339,28 @@ class Refractor(object):
 				n1, n2 = xp.where(s0, mk_d[0][:,None], mk_d[1][:,None]), xp.where(s0, mk_d[1][:,None], mk_d[0][:,None])
 				Rm[:, c0:c0 + len(c)] = to_numpy(_fresnel_nodes(xp.asarray(cos_i[c]), n1, n2))
 		else:
-			for c0 in range(0, len(many), 8192):
-				c = many[c0:c0 + 8192]
-				Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(N.arange(K)[:,None], c[None,:]))
+			chunk = 8192 if rx is N else 65536
+			for c0 in range(0, len(many), chunk):
+				c = many[c0:c0 + chunk]
+				Rm[:, c0:c0 + len(c)] = _fresnel_nodes(cos_i[c], *indices(rx.arange(K)[:,None], c[None,:]))
 		if len(many):
 			Sm = S[:, many]
-			E = N.sum(w*Sm, axis=0)
-			P[many] = N.where(E > 0., N.sum(w*Sm*Rm, axis=0)/N.where(E > 0., E, 1.), 1.)
+			E = rx.sum(w*Sm, axis=0)
+			P[many] = rx.where(E > 0., rx.sum(w*Sm*Rm, axis=0)/rx.where(E > 0., E, 1.), 1.)
 		u = dispersion.strata(rays, sel)
-		f_refl, f_refr = N.ones((K, n)), N.ones((K, n))
+		f_refl, f_refr = rx.ones((K, n)), rx.ones((K, n))
 		if self.single_ray:
-			refl = N.random.uniform(size=n) < P
+			refl = rx.random.uniform(size=n) < P
 			if len(many):
 				Pm = P[many]
-				f_refl[:, many] = Rm/N.where(Pm > 0., Pm, 1.)
-				f_refr[:, many] = (1. - Rm)/N.where(Pm < 1., 1. - Pm, 1.)
+				f_refl[:, many] = Rm/rx.where(Pm > 0., Pm, 1.)
+				f_refr[:, many] = (1. - Rm)/rx.where(Pm < 1., 1. - Pm, 1.)
 			trans = ~refl
 		else:
-			refl = N.ones(n, dtype=bool)
+			refl = rx.ones(n, dtype=bool)
 			f_refl[:, one] = R1; f_refr[:, one] = 1. - R1
 			f_refl[:, many] = Rm; f_refr[:, many] = 1. - Rm
-			trans = N.any(f_refr*S > 0., axis=0)
+			trans = rx.any(f_refr*S > 0., axis=0)
 		if refl.any():
 			S_refl = (S[:, refl]*f_refl[:, refl]).astype(S.dtype, copy=False)
 			out.add(loc[refl], 0, inters[:, refl], optics.reflections(directions[:, refl], normals[:, refl]),
@@ -363,9 +368,9 @@ class Refractor(object):
 		if trans.any():
 			S_refr = S[:, trans]*f_refr[:, trans]
 			j, S_col = dispersion.collapse(S_refr.astype(S.dtype, copy=False), grid, None if u is None else u[trans])
-			n1, n2 = indices(j, N.flatnonzero(trans))
-			refr, dirs = optics.refractions(N.real(n1), N.real(n2), directions[:, trans], normals[:, trans])
-			assert refr.all() # the drawn node has 1 - R > 0: it refracts
+			n1, n2 = indices(j, rx.flatnonzero(trans))
+			refr, dirs = optics.refractions(n1.real, n2.real, directions[:, trans], normals[:, trans])
+			assert bool(refr.all()) # the drawn node has 1 - R > 0: it refracts
 			out.add(loc[trans], 1, inters[:, trans], dirs, spectral.integrate(S_col, grid), 1 - side[trans], S_col)
 
 	# Rough --------------------------------------------------------------------------------------
@@ -374,7 +379,9 @@ class Refractor(object):
 		"""GGX microfacets: one direction per hit; per node weights for hyperspectral dispersive rays."""
 		eta_i, eta_o, _ = self.indices(rays, sel, side)
 		poly = spectral.is_hyperspectral(rays)
-		xp = N if poly and self.dispersive else getattr(self, '_xp', N) # CuPy on the GPU: the sampling (indices from the CPU)
+		# CuPy on the GPU: the sampling (indices from the CPU); rays kept on the GPU: everything there
+		rx = xp_of(side)
+		xp = rx if rx is not N else (N if poly and self.dispersive else getattr(self, '_xp', N))
 		if xp is not N:
 			directions, normals, eta_i, eta_o = (xp.asarray(a) for a in (directions, normals, eta_i, eta_o))
 		if self.normals is not None:
@@ -392,15 +399,15 @@ class Refractor(object):
 			return
 		grid = rays.spectral_grid
 		S = rays.get_spectra(sel)
-		ray = N.arange(len(sel))
+		ray = xp.arange(len(sel))
 		c = dispersion.node_probabilities(S, grid)
 		k = dispersion.draw_nodes(c)
 		w_o, g, trans = self.model.sample_local(w_i, eta_i[k, ray], eta_o[k, ray])
-		theta_i = N.arccos(N.clip(cos_i, -1., 1.))
+		theta_i = xp.arccos(xp.clip(cos_i, -1., 1.))
 		f = self.node_values(theta_i, w_o, eta_i, eta_o)
 		p = self.mixture_pdf(theta_i, w_o, eta_i, eta_o, c)
 		ok = (g > 0.) & (p > 0.) # samples on the wrong side of the macro-surface are absorbed
-		weight = N.where(ok[None,:], f*N.abs(w_o[2])[None,:]/N.where(ok, p, 1.)[None,:], 0.)
+		weight = xp.where(ok[None,:], f*xp.abs(w_o[2])[None,:]/xp.where(ok, p, 1.)[None,:], 0.)
 		spectra = S*weight
 		out.add(loc, 0, inters, rf.to_global(t, b, nn, w_o), spectral.integrate(spectra, grid),
-			N.where(trans, 1 - side, side), spectra)
+			xp.where(trans, 1 - side, side), spectra)

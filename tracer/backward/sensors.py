@@ -181,8 +181,8 @@ class SurfaceSensor(object):
 		return 1. - opt.reflected_fraction(-dirs, normals)
 
 	def on_device(self):
-		"""True if generate() can make its rays on the GPU (generate(xp=cupy)): no spectra, no medium."""
-		return self.spectral_grid is None and self.medium is None
+		"""True if generate() can make its rays on the GPU (generate(xp=cupy))."""
+		return True
 
 	def generate(self, nee=False, xp=N):
 		"""

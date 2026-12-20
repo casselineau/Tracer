@@ -29,7 +29,7 @@ class Periodic(object):
 		self.medium = medium
 		self.attenuations = self.spectral_attenuations = None
 
-	def on_device_rays(self):
+	def on_device_rays(self, hyperspectral=False):
 		"""Rays kept on the GPU (TracerEngine.ray_tracer) are processed there."""
 		return True
 
@@ -69,7 +69,7 @@ class Periodic(object):
 			energy=cat(energy[hs], xp.zeros(len(ns)), energy[ns]), parents=selector[loc])
 		S = prop(rays, 'spectra', selector)
 		if S is not None:
-			props['spectra'] = cat(S[:,hs], N.zeros((S.shape[0], len(ns))), S[:,ns])
+			props['spectra'] = cat(S[:,hs], xp.zeros((S.shape[0], len(ns)), dtype=S.dtype), S[:,ns])
 		if keep:
 			left = s_c[ns].real + 1j*to_scatter[~scat] if s_c is not None else N.real(m.scat_coeff) + 1j*to_scatter[~scat]
 			real = s_c[hs].real if s_c is not None else xp.full(len(hs), m.scat_coeff)
@@ -81,7 +81,7 @@ class Periodic(object):
 					path_ends=ends, xp=getattr(geometry, 'xp', N))
 			else:
 				self.attenuations = xp.zeros(len(loc))
-				self.spectral_attenuations = N.zeros(props['spectra'].shape) \
+				self.spectral_attenuations = xp.zeros(props['spectra'].shape) \
 					if S is not None and spectral.is_hyperspectral(rays) else None
 			tag(outg, m)
 		return outg

@@ -175,13 +175,14 @@ class CookTorranceBRDF(object):
 	def lambertian_probability(self, cos_i, wavelength=None):
 		"""Probability of sampling the Lambertian lobe, R_lam/(R_lam + F(theta_i)) (0 without R_lam)."""
 		if not self.R_lam > 0.:
-			return N.zeros(N.shape(cos_i))
+			return xp_of(cos_i).zeros(N.shape(cos_i))
 		return self.R_lam/(self.R_lam + self.fresnel(cos_i, wavelength))
 
 	def value(self, theta_i, o, wavelength=None):
-		theta_r = N.arccos(N.clip(o[2], 0., 1.))
-		f = self.evaluate(theta_i, theta_r, N.arctan2(o[1], o[0]), wavelength if self.spectral else None)
-		return N.where(o[2] > 0., f, 0.)
+		xp = xp_of(o)
+		theta_r = xp.arccos(xp.clip(o[2], 0., 1.))
+		f = self.evaluate(theta_i, theta_r, xp.arctan2(o[1], o[0]), wavelength if self.spectral else None)
+		return xp.where(o[2] > 0., f, 0.)
 
 	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""
@@ -191,18 +192,19 @@ class CookTorranceBRDF(object):
 		"""
 		if self.spectral and hyperspectral:
 			wavelength = wavelength[len(wavelength)//2]
-		theta_i = N.asarray(theta_i, dtype=float)
+		xp = xp_of(theta_i, o)
+		theta_i = xp.asarray(theta_i, dtype=float)
 		alpha = self.alphas(theta_i)
-		cos_i = N.cos(theta_i)
-		i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), cos_i])
+		cos_i = xp.cos(theta_i)
+		i = xp.stack([xp.sin(theta_i), xp.zeros(theta_i.shape), cos_i])
 		cos_o = o[2]
 		h = i + o
-		norm = N.sqrt(N.sum(h**2, axis=0))
+		norm = xp.sqrt(xp.sum(h**2, axis=0))
 		ok = (cos_o > 0.) & (cos_i > 0.) & (norm > 0.)
-		h_z = N.where(ok, h[2]/N.where(ok, norm, 1.), 0.)
-		p_spec = N.where(ok, self.G1(N.where(ok, cos_i, 1.), alpha)*self.D(h_z, alpha)/(4.*N.where(ok, cos_i, 1.)), 0.)
+		h_z = xp.where(ok, h[2]/xp.where(ok, norm, 1.), 0.)
+		p_spec = xp.where(ok, self.G1(xp.where(ok, cos_i, 1.), alpha)*self.D(h_z, alpha)/(4.*xp.where(ok, cos_i, 1.)), 0.)
 		p_d = self.lambertian_probability(cos_i, wavelength if self.spectral else None)
-		return (1. - p_d)*p_spec + p_d*N.where(ok, cos_o/N.pi, 0.)
+		return (1. - p_d)*p_spec + p_d*xp.where(ok, cos_o/N.pi, 0.)
 
 	def sample(self, hit, normals):
 		xp = xp_of(hit.directions, normals)
@@ -553,20 +555,22 @@ class BRDFTable(object):
 		Deterministic node mixture of the sampled tables (tab, idx, coef), each (n, K): the blend of
 		interpolation='exact', the probabilities of the node picked with 'nodes'.
 		"""
-		theta_i = N.atleast_1d(N.asarray(theta_i, dtype=float))
+		xp = xp_of(theta_i)
+		theta_i = xp.atleast_1d(xp.asarray(theta_i, dtype=float))
 		nr = len(theta_i)
 		ki, ci = self._axis_mixture(theta_i, self.thetas_i, True)
 		if hyperspectral and self.wavelengths is not None:
 			tab = self.proxy_tables
-			kl, cl = N.zeros((nr, 1), dtype=int), N.ones((nr, 1))
+			kl, cl = xp.zeros((nr, 1), dtype=int), xp.ones((nr, 1))
 		elif self.wavelengths is not None:
 			if wavelength is None:
 				raise ValueError('This table depends on wavelength: give the wavelengths')
 			tab = self.tables
-			kl, cl = self._axis_mixture(N.broadcast_to(wavelength, (nr,)), self.wavelengths, True)
+			kl, cl = self._axis_mixture(xp.broadcast_to(xp.asarray(wavelength, dtype=float), (nr,)), self.wavelengths, True)
 		else:
 			tab = self.tables
-			kl, cl = N.zeros((nr, 1), dtype=int), N.ones((nr, 1))
+			kl, cl = xp.zeros((nr, 1), dtype=int), xp.ones((nr, 1))
+		tab = self._on(tab, xp)
 		L = tab['L']
 		idx = (ki[:,:,None]*L + kl[:,None,:]).reshape(nr, -1)
 		coef = (ci[:,:,None]*cl[:,None,:]).reshape(nr, -1)
@@ -575,7 +579,7 @@ class BRDFTable(object):
 	def sampled_total(self, theta_i, wavelength=None, hyperspectral=False):
 		"""Expected sampled_DHR (deterministic node mixture), (n,)."""
 		tab, idx, coef = self._node_coefficients(theta_i, wavelength, hyperspectral)
-		return N.sum(coef*tab['C'][idx, len(self.thetas_r) - 1], axis=1)
+		return xp_of(coef).sum(coef*tab['C'][idx, len(self.thetas_r) - 1], axis=1)
 
 	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""
@@ -585,18 +589,19 @@ class BRDFTable(object):
 		hyperspectral - rays sampled from the proxy table.
 		"""
 		tab, idx, coef = self._node_coefficients(theta_i, wavelength, hyperspectral)
-		cos_o = N.clip(o[2], -1., 1.)
+		xp = xp_of(coef, o)
+		cos_o = xp.clip(o[2], -1., 1.)
 		above = cos_o > 0.
-		theta = N.arccos(N.clip(cos_o, 0., 1.))
-		phi = N.mod(N.arctan2(o[1], o[0]), 2.*N.pi)
+		theta = xp.arccos(xp.clip(cos_o, 0., 1.))
+		phi = xp.mod(xp.arctan2(o[1], o[0]), 2.*N.pi)
 		if self.mirror == 2.:
-			phi = N.where(phi > N.pi, 2.*N.pi - phi, phi)
-		tr, ph = self.thetas_r, self.phis
+			phi = xp.where(phi > N.pi, 2.*N.pi - phi, phi)
+		tr, ph = device_copy(self, 'thetas_r', self.thetas_r, xp), device_copy(self, 'phis', self.phis, xp)
 		Nt, Np = len(tr), len(ph)
-		j = N.clip(N.searchsorted(tr, theta, side='right') - 1, 0, Nt - 2)
-		tt = N.clip((theta - tr[j])/(tr[j+1] - tr[j]), 0., 1.)[:,None]
-		k = N.clip(N.searchsorted(ph, phi, side='right') - 1, 0, Np - 2)
-		tp = N.clip((phi - ph[k])/(ph[k+1] - ph[k]), 0., 1.)[:,None]
+		j = xp.clip(xp.searchsorted(tr, theta, side='right') - 1, 0, Nt - 2)
+		tt = xp.clip((theta - tr[j])/(tr[j+1] - tr[j]), 0., 1.)[:,None]
+		k = xp.clip(xp.searchsorted(ph, phi, side='right') - 1, 0, Np - 2)
+		tp = xp.clip((phi - ph[k])/(ph[k+1] - ph[k]), 0., 1.)[:,None]
 		J, K = j[:,None], k[:,None]
 		f = tab['f']
 		f_n = (1. - tt)*((1. - tp)*f[idx, J, K] + tp*f[idx, J, K+1]) + tt*((1. - tp)*f[idx, J+1, K] + tp*f[idx, J+1, K+1])
@@ -604,19 +609,19 @@ class BRDFTable(object):
 		newton = self.theta_sampling == 'newton'
 		total_n = (tab['C'] if newton else tab['Q'])[idx, Nt - 1]
 		m_n = (1. - tt)*tab['m'][idx, J] + tt*tab['m'][idx, J+1]
-		cs = (N.cos(theta)*N.sin(theta))[:,None]
-		sin = N.sin(theta)[:,None]
+		cs = (xp.cos(theta)*xp.sin(theta))[:,None]
+		sin = xp.sin(theta)[:,None]
 		def density(fv, Av, mv, tot):
 			# (n, K): p_theta*p_phi/sin(theta), p_phi = f/A over the full azimuth, p_theta per theta_sampling
-			p_theta = (Av*cs if newton else mv)/N.where(tot > 0., tot, 1.)
+			p_theta = (Av*cs if newton else mv)/xp.where(tot > 0., tot, 1.)
 			ok = (tot > 0.) & (Av > 0.) & (sin > 0.)
-			return N.where(ok, p_theta*fv/N.where(ok, Av, 1.)/N.where(ok, sin, 1.), 0.)
+			return xp.where(ok, p_theta*fv/xp.where(ok, Av, 1.)/xp.where(ok, sin, 1.), 0.)
 		if self.interpolation == 'exact': # the blended table is sampled
-			blend = lambda x: N.sum(coef*x, axis=1, keepdims=True)
+			blend = lambda x: xp.sum(coef*x, axis=1, keepdims=True)
 			p = density(blend(f_n), blend(A_n), blend(m_n), blend(total_n))[:,0]
 		else: # one node picked with its probability: mixture of the nodes' densities
-			p = N.sum(coef*density(f_n, A_n, m_n, total_n), axis=1)
-		return N.where(above, p, 0.)
+			p = xp.sum(coef*density(f_n, A_n, m_n, total_n), axis=1)
+		return xp.where(above, p, 0.)
 
 	def value(self, theta_i, o, wavelength=None):
 		"""
@@ -624,18 +629,19 @@ class BRDFTable(object):
 		directions o, 0 below the surface. wavelength - broadcast with the angles (e.g. a grid as a
 		column for a spectral BRDF: result (len(grid), n)); not used by grey BRDFs.
 		"""
-		theta_r = N.arccos(N.clip(o[2], -1., 1.))
-		phi = N.mod(N.arctan2(o[1], o[0]), 2.*N.pi)
+		xp = xp_of(theta_i, o)
+		theta_r = xp.arccos(xp.clip(o[2], -1., 1.))
+		phi = xp.mod(xp.arctan2(o[1], o[0]), 2.*N.pi)
 		above = o[2] > 0.
-		theta_r = N.where(above, theta_r, 0.)
-		if self._exact is not None:
-			f = self._exact(*N.broadcast_arrays(theta_i, theta_r, phi, wavelength)) if self._exact_spectral \
-				else self._exact(theta_i, theta_r, phi)
+		theta_r = xp.where(above, theta_r, 0.)
+		if self._exact is not None: # user functions on the CPU (see _call)
+			f = _call(self._exact, xp, *xp.broadcast_arrays(xp.asarray(theta_i), theta_r, phi, xp.asarray(wavelength))) \
+				if self._exact_spectral else _call(self._exact, xp, theta_i, theta_r, phi)
 		elif self.wavelengths is not None:
 			f = self.evaluate(theta_i, theta_r, phi, wavelength)
 		else:
 			f = self.evaluate(theta_i, theta_r, phi)
-		return N.where(above, f, 0.)
+		return xp.where(above, f, 0.)
 
 	def sampled_DHR(self, hit, theta_i):
 		"""
@@ -799,7 +805,8 @@ class RoughDielectricBSDF(object):
 		return 1./(1. + self.Lambda(cos_i, alpha) + self.Lambda(cos_o, alpha))
 
 	def other_index(self, eta_i):
-		return N.where(N.asarray(eta_i) == self.n1, self.n2, self.n1)
+		xp = xp_of(eta_i)
+		return xp.where(xp.asarray(eta_i) == self.n1, self.n2, self.n1)
 
 	def evaluate(self, theta_i, theta_o, phi, eta_i=None, eta_o=None):
 		"""
@@ -807,28 +814,29 @@ class RoughDielectricBSDF(object):
 		medium of index eta_o (default: the other of n1 and n2; given for dispersive media, see
 		optics_callables.RoughRefractive); arguments broadcast together.
 		"""
+		xp = xp_of(theta_i, theta_o, phi, eta_i, eta_o) # NumPy or CuPy arrays
 		eta_i = self.n1 if eta_i is None else eta_i
 		eta_o = self.other_index(eta_i) if eta_o is None else eta_o
-		theta_i, theta_o, phi, eta_i, eta_o = N.broadcast_arrays(*[N.asarray(a, dtype=float) for a in (theta_i, theta_o, phi, eta_i, eta_o)])
+		theta_i, theta_o, phi, eta_i, eta_o = xp.broadcast_arrays(*[xp.asarray(a, dtype=float) for a in (theta_i, theta_o, phi, eta_i, eta_o)])
 		alpha = self.alphas(theta_i)
-		w_i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), N.cos(theta_i)])
-		w_o = N.array([N.sin(theta_o)*N.cos(phi), N.sin(theta_o)*N.sin(phi), N.cos(theta_o)])
+		w_i = xp.stack([xp.sin(theta_i), xp.zeros(theta_i.shape), xp.cos(theta_i)])
+		w_o = xp.stack([xp.sin(theta_o)*xp.cos(phi), xp.sin(theta_o)*xp.sin(phi), xp.cos(theta_o)])
 		cos_i, cos_o = w_i[2], w_o[2]
 		refl = cos_o > 0.
 		# half vectors: reflection (i + o), transmission -(eta_i i + eta_o o), both turned to +z
-		h = N.where(refl, w_i + w_o, -(eta_i*w_i + eta_o*w_o))
-		h = h/N.sqrt(N.clip(N.sum(h**2, axis=0), 1e-300, None))
-		h = h*N.where(h[2] < 0., -1., 1.)
-		i_h, o_h = N.sum(w_i*h, axis=0), N.sum(w_o*h, axis=0)
-		F = fresnel_dielectric(N.abs(i_h), eta_i, eta_o)
-		ac_i, ac_o = N.clip(N.abs(cos_i), 1e-300, None), N.clip(N.abs(cos_o), 1e-300, None)
+		h = xp.where(refl, w_i + w_o, -(eta_i*w_i + eta_o*w_o))
+		h = h/xp.sqrt(xp.clip(xp.sum(h**2, axis=0), 1e-300, None))
+		h = h*xp.where(h[2] < 0., -1., 1.)
+		i_h, o_h = xp.sum(w_i*h, axis=0), xp.sum(w_o*h, axis=0)
+		F = fresnel_dielectric(xp.abs(i_h), eta_i, eta_o)
+		ac_i, ac_o = xp.clip(xp.abs(cos_i), 1e-300, None), xp.clip(xp.abs(cos_o), 1e-300, None)
 		DG = self.D(h[2], alpha)*self.G2(ac_i, ac_o, alpha)
 		f_r = DG*F/(4.*ac_i*ac_o)
 		den = (eta_i*i_h + eta_o*o_h)**2
-		f_t = N.abs(i_h*o_h)*eta_o**2*(1. - F)*DG/(ac_i*ac_o*N.clip(den, 1e-300, None))
+		f_t = xp.abs(i_h*o_h)*eta_o**2*(1. - F)*DG/(ac_i*ac_o*xp.clip(den, 1e-300, None))
 		valid_t = (i_h > 0.) & (o_h < 0.)
-		f = N.where(refl, N.where(i_h > 0., f_r, 0.), N.where(valid_t, f_t, 0.))
-		return N.where((cos_i > 0.) & (cos_o != 0.), f, 0.)
+		f = xp.where(refl, xp.where(i_h > 0., f_r, 0.), xp.where(valid_t, f_t, 0.))
+		return xp.where((cos_i > 0.) & (cos_o != 0.), f, 0.)
 
 	def DHR_DHT(self, theta_i, eta_i=None, n_theta=400, n_phi=400, eta_o=None):
 		"""Directional-hemispherical reflectance and transmittance by Gauss-Legendre quadrature."""
@@ -845,8 +853,9 @@ class RoughDielectricBSDF(object):
 		evaluate() at local outgoing directions o (3 by ...; below the surface: transmission),
 		broadcast with theta_i and the indices.
 		"""
-		theta_o = N.arccos(N.clip(o[2], -1., 1.))
-		return self.evaluate(theta_i, theta_o, N.arctan2(o[1], o[0]), eta_i, eta_o)
+		xp = xp_of(theta_i, o, eta_i, eta_o)
+		theta_o = xp.arccos(xp.clip(o[2], -1., 1.))
+		return self.evaluate(theta_i, theta_o, xp.arctan2(o[1], o[0]), eta_i, eta_o)
 
 	def pdf(self, theta_i, o, eta_i, eta_o=None):
 		"""
@@ -856,25 +865,26 @@ class RoughDielectricBSDF(object):
 		respect to h. Directions sampled on the wrong side of the macro-surface (absorbed, weight 0)
 		are not counted.
 		"""
+		xp = xp_of(theta_i, o, eta_i, eta_o)
 		eta_o = self.other_index(eta_i) if eta_o is None else eta_o
-		theta_i, eta_i, eta_o, _ = N.broadcast_arrays(N.asarray(theta_i, dtype=float), N.asarray(eta_i, dtype=float),
-			N.asarray(eta_o, dtype=float), o[2])
+		theta_i, eta_i, eta_o, _ = xp.broadcast_arrays(xp.asarray(theta_i, dtype=float), xp.asarray(eta_i, dtype=float),
+			xp.asarray(eta_o, dtype=float), o[2])
 		alpha = self.alphas(theta_i)
-		cos_i = N.cos(theta_i)
-		i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), cos_i])
+		cos_i = xp.cos(theta_i)
+		i = xp.stack([xp.sin(theta_i), xp.zeros(theta_i.shape), cos_i])
 		refl = o[2] > 0.
-		h = N.where(refl, i + o, -(eta_i*i + eta_o*o))
-		h = h/N.sqrt(N.clip(N.sum(h**2, axis=0), 1e-300, None))
-		h = h*N.where(h[2] < 0., -1., 1.)
-		i_h, o_h = N.sum(i*h, axis=0), N.sum(o*h, axis=0)
-		ac_i = N.clip(cos_i, 1e-300, None)
-		p_h = self.G1(ac_i, alpha)*N.clip(i_h, 0., None)*self.D(h[2], alpha)/ac_i
-		F = fresnel_dielectric(N.clip(i_h, 0., 1.), eta_i, eta_o)
-		jac_r = 1./(4.*N.clip(N.abs(o_h), 1e-300, None))
+		h = xp.where(refl, i + o, -(eta_i*i + eta_o*o))
+		h = h/xp.sqrt(xp.clip(xp.sum(h**2, axis=0), 1e-300, None))
+		h = h*xp.where(h[2] < 0., -1., 1.)
+		i_h, o_h = xp.sum(i*h, axis=0), xp.sum(o*h, axis=0)
+		ac_i = xp.clip(cos_i, 1e-300, None)
+		p_h = self.G1(ac_i, alpha)*xp.clip(i_h, 0., None)*self.D(h[2], alpha)/ac_i
+		F = fresnel_dielectric(xp.clip(i_h, 0., 1.), eta_i, eta_o)
+		jac_r = 1./(4.*xp.clip(xp.abs(o_h), 1e-300, None))
 		den = (eta_i*i_h + eta_o*o_h)**2
-		jac_t = eta_o**2*N.abs(o_h)/N.clip(den, 1e-300, None)
-		p = N.where(refl, F*p_h*jac_r, N.where((i_h > 0.) & (o_h < 0.), (1. - F)*p_h*jac_t, 0.))
-		return N.where((cos_i > 0.) & (o[2] != 0.), p, 0.)
+		jac_t = eta_o**2*xp.abs(o_h)/xp.clip(den, 1e-300, None)
+		p = xp.where(refl, F*p_h*jac_r, xp.where((i_h > 0.) & (o_h < 0.), (1. - F)*p_h*jac_t, 0.))
+		return xp.where((cos_i > 0.) & (o[2] != 0.), p, 0.)
 
 	def sample_local(self, w_i, eta_i, eta_o):
 		"""
@@ -948,11 +958,11 @@ class BSDFTable(object):
 	@staticmethod
 	def _far(o):
 		"""Directions below the surface mirrored to the transmission table's hemisphere."""
-		return N.array([o[0], o[1], -o[2]])
+		return xp_of(o).stack([o[0], o[1], -o[2]])
 
 	def value(self, theta_i, o, wavelength=None):
 		"""Reflection table above the surface, transmission table below."""
-		return N.where(o[2] > 0., self.reflection.value(theta_i, o, wavelength),
+		return xp_of(o).where(o[2] > 0., self.reflection.value(theta_i, o, wavelength),
 			self.transmission.value(theta_i, self._far(o), wavelength))
 
 	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
@@ -964,8 +974,9 @@ class BSDFTable(object):
 		R = self.reflection.sampled_total(theta_i, mono, hyperspectral)
 		T = self.transmission.sampled_total(theta_i, mono, hyperspectral)
 		total = R + T
-		p_t = N.where(total > 0., T/N.where(total > 0., total, 1.), 0.)
-		return N.where(o[2] > 0., (1. - p_t)*self.reflection.pdf(theta_i, o, mono, hyperspectral),
+		xp = xp_of(total, o)
+		p_t = xp.where(total > 0., T/xp.where(total > 0., total, 1.), 0.)
+		return xp.where(o[2] > 0., (1. - p_t)*self.reflection.pdf(theta_i, o, mono, hyperspectral),
 			p_t*self.transmission.pdf(theta_i, self._far(o), mono, hyperspectral))
 
 	def DHT(self, theta_i, wavelength=None):
@@ -1189,28 +1200,31 @@ class MERLSampler(object):
 
 	def pdf(self, theta_i, o, wavelength=None, hyperspectral=False):
 		"""Density per solid angle of the sampled local direction o (3 by n) (mixture of the two nodes)."""
-		theta_i = N.atleast_1d(N.asarray(theta_i, dtype=float))
+		xp = xp_of(theta_i, o)
+		theta_i = xp.atleast_1d(xp.asarray(theta_i, dtype=float))
 		k, s = self._node_mixture(theta_i)
-		i = N.array([N.sin(theta_i), N.zeros(len(theta_i)), N.cos(theta_i)])
+		i = xp.stack([xp.sin(theta_i), xp.zeros(len(theta_i)), xp.cos(theta_i)])
 		h = i + o
-		norm = N.sqrt(N.sum(h**2, axis=0))
+		norm = xp.sqrt(xp.sum(h**2, axis=0))
 		ok = (o[2] > 0.) & (i[2] > 0.) & (norm > 0.)
-		h = h/N.where(ok, norm, 1.)
-		c = N.sum(i*h, axis=0)
+		h = h/xp.where(ok, norm, 1.)
+		c = xp.sum(i*h, axis=0)
 		ok &= c > 0.
 		# cell of h: u = sqrt(theta_h/(pi/2)), |phi_h| in [0, pi]
-		u = N.sqrt(N.arccos(N.clip(h[2], -1., 1.))/(N.pi/2.))
-		iu = N.clip((u/self.du).astype(int), 0, self.Nu - 1)
-		ip = N.clip((N.abs(N.arctan2(h[1], h[0]))/self.dp).astype(int), 0, self.Np - 1)
+		u = xp.sqrt(xp.arccos(xp.clip(h[2], -1., 1.))/(N.pi/2.))
+		iu = xp.clip((u/self.du).astype(int), 0, self.Nu - 1)
+		ip = xp.clip((xp.abs(xp.arctan2(h[1], h[0]))/self.dp).astype(int), 0, self.Np - 1)
 		cell = iu*self.Np + ip
-		p_h = (1. - s)*self.pdf_h[k, cell] + s*self.pdf_h[k+1, cell]
-		return N.where(ok, p_h/(4.*N.where(ok, c, 1.)), 0.)
+		pdf_h = device_copy(self, 'pdf_h', self.pdf_h, xp)
+		p_h = (1. - s)*pdf_h[k, cell] + s*pdf_h[k+1, cell]
+		return xp.where(ok, p_h/(4.*xp.where(ok, c, 1.)), 0.)
 
 	def value(self, theta_i, o, wavelength=None):
 		"""Measured BRDF at the local outgoing directions o, 0 below the surface."""
+		xp = xp_of(theta_i, o)
 		above = o[2] > 0.
-		theta_o = N.arccos(N.clip(o[2], 0., 1.))
-		return N.where(above, self.merl.evaluate(theta_i, theta_o, N.arctan2(o[1], o[0])), 0.)
+		theta_o = xp.arccos(xp.clip(o[2], 0., 1.))
+		return xp.where(above, self.merl.evaluate(theta_i, theta_o, xp.arctan2(o[1], o[0])), 0.)
 
 	def _search(self, node, x):
 		"""Cell index of each ray in its node's cumulative (vectorised over the nodes present)."""

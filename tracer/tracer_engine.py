@@ -65,6 +65,9 @@ class TracerEngine():
 	# ray_tracer(optics_device=...): optics calls of fewer hits stay on the CPU, where they are
 	# faster (a Reflector call breaks even at about 20000 hits on an RTX 3060 Ti).
 	optics_gpu_min = 20000
+	# Rays kept on the GPU: a group (surfaces sharing optics) with fewer hits is processed on a host
+	# copy of the bundle, where few rays are faster (GPU calls cost their launch, whatever their size).
+	device_group_min = 5000
 	# Rays kept on the GPU between bounces when the closest-hit search and the optics both run
 	# there (see ray_tracer); False: copied to the host at each bounce, as before.
 	keep_rays_on_device = True
@@ -200,13 +203,20 @@ class TracerEngine():
 			kinds = [tuple(type(a) for a in o.accountants) if isinstance(o, AccountedOptics) else () for o in opts]
 			b, mins, kernel_normals = bundle, rays_mins, getattr(self, '_kernel_normals', None)
 			back = False # outgoing rays to bring back to the GPU
-			if xp_of(rays) is not N and not self._group_on_device(g['model'], kinds):
+			unsupported = small = False
+			if xp_of(rays) is not N:
+				unsupported = not self._group_on_device(g['model'], kinds, spectral.is_hyperspectral(bundle))
+				small = len(rays) < self.device_group_min
+			if unsupported or small:
 				if not host:
 					host.update(bundle=bundle.on(N), mins=to_numpy(rays_mins),
 						normals=None if kernel_normals is None else to_numpy(kernel_normals))
 				b, mins, kernel_normals = host['bundle'], host['mins'], host['normals']
 				rays, back = to_numpy(rays), True
-				self.host_groups += 1
+				if unsupported:
+					self.host_groups += 1
+				else:
+					self.small_groups += 1
 				for s in members:
 					surfaces[s].register_hits(b)
 			v, d, prm = b.get_vertices()[:,rays], b.get_directions()[:,rays], mins[rays]
@@ -278,12 +288,13 @@ class TracerEngine():
 		return N.concatenate(([0], N.cumsum(to_numpy(xp.bincount(member, minlength=len(starts) - 1)))))
 
 	@staticmethod
-	def _group_on_device(model, kinds):
+	def _group_on_device(model, kinds, hyperspectral=False):
 		"""
 		True if a group's hits can be processed with its rays on the GPU: optics that support it
-		(on_device_rays()), and accountants counted once for the group (the same splittable ones).
+		(on_device_rays(hyperspectral)), and accountants counted once for the group (the same splittable
+		ones).
 		"""
-		return getattr(model, 'on_device_rays', lambda: False)() and len(set(kinds)) == 1 and \
+		return getattr(model, 'on_device_rays', lambda h=False: False)(hyperspectral) and len(set(kinds)) == 1 and \
 			all(a.splittable for a in kinds[0])
 
 	def _device_groups(self, bundle, front_surf, surfaces, group_of):
@@ -431,12 +442,13 @@ class TracerEngine():
 			calls of fewer than TracerEngine.optics_gpu_min hits stay on the CPU (faster there).
 			With backend='warp' on the same GPU, every surface in the kernel and in a group, and rays
 			without spectra, the rays stay on the GPU between bounces (bundles of at least
-			WarpClosestHit.SMALL rays; TracerEngine.keep_rays_on_device = False to disable). Optics with
-			on_device_rays() (Reflector with GPU parts, with or without a medium; Refractor with one ray
-			per hit; Periodic; Transparent; backward tracing's adjoint optics with grey or angular
-			reflectors and next-event estimation) process them there; other groups, and groups with
-			different or unsplittable accountants, get a host copy. The tree, records and escaping rays
-			are on the host.
+			WarpClosestHit.SMALL rays; TracerEngine.keep_rays_on_device = False to disable), hyperspectral
+			rays with their spectra. Optics with on_device_rays() (Reflector with GPU parts, BRDFs
+			included, with or without a medium; Refractor with one ray per hit; Periodic; Transparent;
+			backward tracing's adjoint optics with next-event estimation through them) process them there;
+			other groups, groups with different or unsplittable accountants, and groups of fewer than
+			TracerEngine.device_group_min hits (faster on the CPU) get a host copy. The tree, records
+			and escaping rays are on the host.
 		
 		Returns: 
 		A tuple containing an array of vertices and an array of the the direcitons
@@ -522,12 +534,13 @@ class TracerEngine():
 		device_rays = False
 		if self.keep_rays_on_device and compiled is not None and self._optics_xp is not None and group_optics \
 				and not len(compiled.unsupported) and all(m is not None for m in group_of) \
-				and not spectral.is_hyperspectral(bund) and getattr(bund, '_spectra', None) is None:
+				and (spectral.is_hyperspectral(bund) or getattr(bund, '_spectra', None) is None):
 			import warp as wp
 			dev = wp.get_device(compiled.device)
 			device_rays = dev.is_cuda and dev.ordinal == self._optics_gpu.id
 		self._group_index = None
-		self.host_groups = 0 # group calls of this trace processed on the host with the rays on the GPU
+		self.host_groups = 0 # group calls of this trace processed on the host with the rays on the GPU (optics)
+		self.small_groups = 0 # ... and those with too few hits (device_group_min)
 		last_full = concatenate_rays([])
 		for i in range(reps):
 			t0 = time.time()

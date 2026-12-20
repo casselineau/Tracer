@@ -839,12 +839,14 @@ def make_hyperspectral(bundle, grid, spectra, dtype=float):
 	Returns the bundle.
 	"""
 	from tracer import spectral
+	from tracer.array_module import xp_of
+	xp = xp_of(bundle.get_vertices()) # rays on the GPU: their spectra there (the grid on the host)
 	grid = N.asarray(grid, dtype=float)
-	spectra = N.asarray(spectra, dtype=float)
+	spectra = xp.asarray(spectra, dtype=float)
 	n = bundle.get_num_rays()
 	if spectra.ndim == 1:
 		shape = spectra/spectral.integrate(spectra, grid)
-		energy = bundle.get_energy() if bundle.has_property('energy') and bundle.get_energy() is not None else N.ones(n)
+		energy = bundle.get_energy() if bundle.has_property('energy') and bundle.get_energy() is not None else xp.ones(n)
 		spectra = shape[:, None]*energy[None, :]
 	if not bundle.has_property('spectra'):
 		bundle._create_property('spectra', None)

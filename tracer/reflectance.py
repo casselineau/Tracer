@@ -575,7 +575,7 @@ def outgoing(hit, factor, **props):
 	factor = xp.asarray(factor, dtype=float)
 	rays, selector = hit.rays, hit.selector
 	if hit.hyperspectral and (factor.ndim == 2 or hit.refined):
-		spectra = hit.spectra*(factor if factor.ndim == 2 else N.broadcast_to(factor, (hit.n,)))
+		spectra = hit.spectra*(factor if factor.ndim == 2 else xp.broadcast_to(factor, (hit.n,)))
 		return rays.inherit(selector, energy=spectral.integrate(spectra, hit.grid), spectra=spectra,
 			spectral_grid=hit.grid, parents=selector, **props)
 	if factor.ndim == 2:

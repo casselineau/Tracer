@@ -145,16 +145,18 @@ class RayBundle:
 		if not isinstance(medium, Medium):
 			medium = Medium(medium)
 		n = self.get_num_rays()
-		sel = N.arange(n) if selector is None else N.arange(n)[selector]
+		from tracer.array_module import xp_of
+		xp = xp_of(self.get_vertices()) # rays on the GPU: their properties there
+		sel = xp.arange(n) if selector is None else xp.arange(n)[selector]
 		from tracer.media import prop
 		if prop(self, 'medium_tag') is None:
 			if not self.has_property('medium_tag'):
 				self._create_property('medium_tag', None)
-			self.set_medium_tag(N.full(n, UNTAGGED, dtype=int))
+			self.set_medium_tag(xp.full(n, UNTAGGED, dtype=int))
 		self.set_medium_tag(medium.tag, sel)
 		ref = medium.ref_index(self, sel)
 		if prop(self, 'ref_index') is None:
-			self.set_ref_index(N.zeros(n, dtype=N.result_type(ref, float)))
+			self.set_ref_index(xp.zeros(n, dtype=N.result_type(ref, float)))
 		elif N.iscomplexobj(ref) and not N.iscomplexobj(self.get_ref_index()):
 			self.set_ref_index(self.get_ref_index().astype(complex))
 		self.set_ref_index(ref, sel)
@@ -162,7 +164,7 @@ class RayBundle:
 			if prop(self, 'scat_coeff') is None:
 				if not self.has_property('scat_coeff'):
 					self._create_property('scat_coeff', None)
-				self.set_scat_coeff(N.zeros(n))
+				self.set_scat_coeff(xp.zeros(n))
 			self.set_scat_coeff(medium.scat_coeff, sel)
 
 	def on(self, xp):
@@ -444,10 +446,11 @@ def _stack(bundles, attr, grid):
 	"""Property attr of the bundles side by side; single-precision spectra stay so if any is."""
 	single = attr == '_spectra' and any(getattr(b.__dict__.get(attr), 'dtype', None) == N.float32 for b in bundles)
 	values = [_on_grid(b, attr, grid) for b in bundles] # resampled spectra are in double precision
-	if single:
-		values = [N.asarray(v, dtype=N.float32) for v in values]
 	from tracer.array_module import xp_of
-	return xp_of(*values).hstack(values)
+	xp = xp_of(*values)
+	if single:
+		values = [xp.asarray(v, dtype=N.float32) for v in values]
+	return xp.hstack(values)
 
 def _keep_dtype(old, new):
 	"""
@@ -455,7 +458,8 @@ def _keep_dtype(old, new):
 	replaced or inherited (optics compute their factors in double precision).
 	"""
 	if new is not None and getattr(old, 'dtype', None) == N.float32 and getattr(new, 'dtype', None) != N.float32:
-		return N.asarray(new, dtype=N.float32)
+		from tracer.array_module import xp_of
+		return xp_of(new).asarray(new, dtype=N.float32)
 	return new
 
 # Properties with a value for rays that lack them: kept when bundles with and without them are joined.

@@ -171,7 +171,7 @@ class Medium(object):
 			return xp_of(selector).full(n, self.index)
 		if spectral.is_hyperspectral(rays):
 			lam = dispersion.tag_wavelengths(rays.get_spectra(selector), rays.spectral_grid)
-			return self.m(lam)
+			return xp_of(lam).asarray(self.m(to_numpy(lam))) # materials on the host
 		xp = xp_of(selector)
 		return xp.asarray(self.m(to_numpy(rays.get_wavelengths(selector))))
 
@@ -380,25 +380,28 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 	if poly:
 		# As before media: a grey coefficient scales the spectra and the energy alike; an absorption
 		# index per wavelength, the energy then being the integral of the new spectra.
+		if ax is not N: # rays on the GPU: the transmittances and spectra there
+			xp = ax
+		back = to_numpy if ax is N else (lambda a: a)
 		grid = new_bundle.spectral_grid
 		T = xp.ones((len(grid), n))
 		new_energy = energy.copy()
 		on = xp.asarray # the host arrays on xp (themselves for NumPy)
 		if grey.any():
-			Tg = N.exp(-mu[grey]*lengths[grey])
+			Tg = ax.exp(-mu[grey]*lengths[grey])
 			T[:,on(grey)] = on(Tg)[None,:]
 			new_energy[grey] = energy[grey]*Tg
 		k_rays = absorbing[parent_side]
 		L, g = on(lengths), on(grid)
 		if k_rays.any():
 			k = on(N.array([N.zeros(len(grid)) if isinstance(m, RaysMedium) else N.imag(m.m(grid))
-				for m in media]))[on(parent_side[k_rays])].T # (n_wl, n_k)
+				for m in media]))[on(parent_side[k_rays])].T # (n_wl, n_k): materials on the host
 			T[:,on(k_rays)] = xp.exp(-4.*N.pi*L[None,on(k_rays)]*k/g[:,None])
 		if rays_k.any():
 			T[:,on(rays_k)] = xp.exp(-4.*N.pi*L[None,on(rays_k)]*on(k_own)[None,:]/g[:,None])
 			k_rays = k_rays | rays_k
 		if grey.any() or k_rays.any():
-			P = spectra_before*to_numpy(T) # new array
+			P = spectra_before*back(T) # new array
 			new_bundle.set_spectra(P)
 			if k_rays.all(): # the whole array: the same rounding as the former code
 				new_energy = spectral.integrate(P, grid)
