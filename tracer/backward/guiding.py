@@ -41,14 +41,16 @@ def guided_cosine_directions(points, normals, ang_range, guide):
 	if guide is None or guide.alpha == 0.:
 		return dirs, xp.ones(n)
 	to_emitters = xp.random.uniform(size=n) < guide.alpha
+	failed = xp.zeros(n, dtype=bool)
 	if to_emitters.any():
 		idx = xp.flatnonzero(to_emitters)
 		pick = xp.random.randint(len(guide.emitters), size=len(idx))
 		for k, e in enumerate(guide.emitters):
 			sel = idx[pick == k]
 			if len(sel):
-				dirs[:,sel] = e.sample_from(points[:,sel])[0]
+				dirs[:,sel], pdf = e.sample_from(points[:,sel])
+				failed[sel] = pdf == 0. # a sample off the emitter (weighted area sampling): weight 0
 	p_cos = cosine_pdf(xp.sum(dirs*normals, axis=0), ang_range)
 	p_mix = guide.alpha*guide.emitters_pdf(points, dirs) + (1. - guide.alpha)*p_cos
-	weights = xp.where(p_mix > 0., p_cos/xp.where(p_mix > 0., p_mix, 1.), 0.)
+	weights = xp.where((p_mix > 0.) & ~failed, p_cos/xp.where(p_mix > 0., p_mix, 1.), 0.)
 	return dirs, weights

@@ -70,6 +70,12 @@ class FiniteCylinder(InfiniteCylinder):
 		area = self._R*(self._ang_range[1] - self._ang_range[0])*2.*self._half_h
 		return points, self._unit_normals(points), area
 
+	def _covering(self):
+		from tracer.area_sampling import axial_map
+		R = self._R
+		return axial_map(-self._half_h, self._half_h, lambda z, xp: xp.full(z.shape, R), lambda z, xp: xp.zeros(z.shape),
+			self._ang_range[0], self._ang_range[1], key=(R,))
+
 	def _on_surface(self, points):
 		xp = xp_of(points)
 		if self._clipping_is(FiniteCylinder):

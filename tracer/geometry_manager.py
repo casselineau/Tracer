@@ -146,6 +146,9 @@ def _mul(R, x):
 	"""R x for a 3 by 3 R and 3 by n x, summed in a fixed order (see _mul_transposed)."""
 	return N.stack([R[i,0]*x[0] + R[i,1]*x[1] + R[i,2]*x[2] for i in range(3)])
 
+class _EstimatedArea(Exception):
+	"""Raised by GeometryManager.area() when probed for exactness (_area_is_exact)."""
+
 _TRACE_STATE = ('_working_frame', '_working_bundle', '_idxs', '_prm', '_global')
 
 def _same(a, b):
@@ -416,12 +419,116 @@ class GeometryManager(object):
 		return xp.ones(points.shape[1], dtype=bool)
 
 	def area(self):
-		"""Area of the surface (estimated by rejection sampling if not known exactly)."""
-		if getattr(self, '_area_cache', None) is None:
+		"""
+		Area of the surface: exact where subclasses override this; otherwise estimated from
+		_area_estimate_samples weighted samples (see sample_weighted), cached per sampling state.
+		"""
+		if getattr(self, '_probe_area', False):
+			raise _EstimatedArea
+		key = self._sampling_key()
+		if getattr(self, '_area_cache', None) is None or getattr(self, '_area_key', None) != key:
 			n = self._area_estimate_samples
-			points, _, parent_area = self._sample_parent(n)
-			self._area_cache = parent_area*N.count_nonzero(self._on_surface(points))/float(n)
+			if self._covering() is not None:
+				gm, proposal = self._proposal()
+				u, v, density = proposal.sample(N, n, random=N.random.default_rng(1))
+				inside = gm._in_surface(proposal.param.point(u, v, N))
+				self._area_cache = float(N.sum(N.where(inside, 1./density, 0.))/n)
+			else:
+				points, _, parent_area = self._sample_parent(n)
+				self._area_cache = parent_area*N.count_nonzero(self._on_surface(points))/float(n)
+			self._area_key = key
 		return self._area_cache
+
+	# Weighted area sampling: points with known densities on a covering surface, weighted by the
+	# inverse density on this surface and 0 off it. Unbiased without the area: used by the
+	# backward sensors and emitters. Geometries with an exact area are sampled uniformly (weights
+	# the area); the others through _covering(), a parametrisation of a covering surface sampled
+	# by importance (area_sampling.GridProposal).
+
+	def _area_is_exact(self):
+		"""True if area() is exact (not estimated)."""
+		self._probe_area = True
+		try:
+			self.area()
+			return True
+		except _EstimatedArea:
+			return False
+		finally:
+			del self._probe_area
+
+	def _covering(self):
+		"""
+		An area_sampling.Parametrisation of a surface covering this one, or None (then the parent
+		sampler, uniform, is used with its area).
+		"""
+		return None
+
+	def _in_surface(self, points):
+		"""Which local points of the covering surface are on this surface (all its clips)."""
+		return self._on_surface(points)
+
+	def _framed(self):
+		"""This geometry, or a copy with the identity frame if no frame was set (clips by volume)."""
+		if getattr(self, '_working_frame', None) is not None:
+			return self
+		import copy
+		gm = copy.copy(self)
+		gm._working_frame = N.eye(4)
+		return gm
+
+	def _sampling_key(self):
+		"""The state the samples depend on: the frame for clips by bounding volume, added clips."""
+		from tracer.clipping import Bounds
+		frame = b''
+		if any(isinstance(c, Bounds) for c in self.get_clips()):
+			frame = self._framed()._working_frame.tobytes()
+		cover = self._covering()
+		return frame, tuple(id(c) for c in self.added_clips), None if cover is None else cover.key
+
+	def _proposal(self):
+		"""(framed geometry, GridProposal), cached per sampling state."""
+		from tracer.area_sampling import GridProposal
+		key = self._sampling_key()
+		cache = getattr(self, '_proposal_cache', None)
+		gm = self._framed()
+		if cache is None or cache[0] != key:
+			cache = (key, GridProposal(self._covering(), gm._in_surface))
+			self._proposal_cache = cache
+		return gm, cache[1]
+
+	def sample_weighted(self, n, xp=N):
+		"""
+		n points on a surface covering this one, with known densities.
+
+		Returns points, normals (3 by n, local, see _sample_parent) and weights: the inverse area
+		density of each point, 0 for those off this surface. For a function f on the surface,
+		mean(f*weights) is an unbiased estimate of its integral; for geometries of exact area the
+		points are uniform on the surface and the weights its area.
+		"""
+		n = int(n)
+		if self._area_is_exact():
+			points, normals, area = self.sample(n, xp=xp)
+			return points, normals, xp.full(n, area)
+		if self._covering() is None:
+			points, normals, parent_area = self._sample_parent(n, xp=xp)
+			return points, normals, xp.where(self._framed()._on_surface(points), parent_area, 0.)
+		gm, proposal = self._proposal()
+		u, v, density = proposal.sample(xp, n)
+		points = proposal.param.point(u, v, xp)
+		inside = gm._in_surface(points)
+		return points, self._outward_normals(points), xp.where(inside, 1./density, 0.)
+
+	def density(self, points):
+		"""
+		Area density of sample_weighted() at local points of this surface (1/area for geometries
+		of exact area).
+		"""
+		xp = xp_of(points)
+		if self._area_is_exact():
+			return xp.full(points.shape[1], 1./self.area())
+		if self._covering() is None:
+			return xp.full(points.shape[1], 1./self._sample_parent(1)[2])
+		return self._proposal()[1].density(xp, points)
 
 	def sample(self, n, xp=N):
 		"""

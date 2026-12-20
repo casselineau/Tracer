@@ -47,6 +47,12 @@ class TriangularFace(FiniteFlatGM):
 		xy = area_sampling.triangles(xp, n, (0., 0.), u, w)
 		return xp.vstack((xy, xp.zeros(n))), self._flat_normals(n, xp=xp), self._triangle_area()
 
+	def _covering(self):
+		from .area_sampling import rectangle_map
+		x = np.r_[0., self._verts[0,0], self._verts[0,1]]
+		y = np.r_[0., self._verts[1,0], self._verts[1,1]]
+		return rectangle_map(x.min(), x.max(), y.min(), y.max())
+
 	def _triangle_area(self):
 		u, w = self._verts[:2,0], self._verts[:2,1]
 		return abs(float(u[0]*w[1] - u[1]*w[0]))/2.

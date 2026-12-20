@@ -1,8 +1,9 @@
 """
 Sensors: where backward rays start. A sensor samples the quantity it measures (importance):
-- SurfaceSensor: positions uniform on its area A, directions cosine-weighted over the sensed
-  hemisphere, so that each of the N rays starts with the weight A*pi/N and the scores are
-  fluxes in W;
+- SurfaceSensor: positions on its area (uniform, or weighted by their density: see
+  GeometryManager.sample_weighted), directions cosine-weighted over the sensed
+  hemisphere, so that each of the N rays starts with the weight w*pi/N (w the area per sample:
+  A for uniform positions) and the scores are fluxes in W;
 - PinholeCamera, OrthographicCamera: rays through the pixels (jittered in each pixel), each
   starting with the weight 1/spp, so that the scores are the mean radiance seen by each pixel.
 
@@ -180,9 +181,14 @@ class SurfaceSensor(object):
 	def generate(self, nee=False):
 		n = self.n_rays
 		g = self.surface.get_geometry_manager()
-		local, normals_local, area = g.sample(n)
+		frame = self.surface._temp_frame
+		g._working_frame = frame # for clips by bounding volume (global)
+		local, normals_local, weights = g.sample_weighted(n)
+		keep = weights > 0. # weighted samples: the area per sample, 0 off the surface
+		local, normals_local, weights = local[:,keep], normals_local[:,keep], weights[keep]
+		drawn, n = n, int(keep.sum())
 		if self.bins is None:
-			index, areas, shape = (lambda p: N.zeros(p.shape[1], dtype=int)), N.array([area]), (1,)
+			index, areas, shape = (lambda p: N.zeros(p.shape[1], dtype=int)), N.array([g.area()]), (1,)
 		elif callable(self.bins):
 			index = lambda p: self.bins(p)[0]
 			_, areas, shape = self.bins(local)
@@ -192,15 +198,15 @@ class SurfaceSensor(object):
 		# Sort samples by bin, so sample ids follow the bins.
 		order = N.argsort(bin_of_sample, kind='stable')
 		local, normals_local, bin_of_sample = local[:,order], normals_local[:,order], bin_of_sample[order]
+		weights = weights[order]
 
-		frame = self.surface._temp_frame
 		R, t = frame[:3,:3], frame[:3,3]
 		points = N.dot(R, local) + t[:,None]
 		normals = N.dot(R, normals_local)
 		if self.side == 'back':
 			normals = -normals
 		dirs = cosine_hemisphere(normals)
-		energy = N.full(n, area*N.pi/n)*self._absorptance(dirs, normals)
+		energy = weights*N.pi/drawn*self._absorptance(dirs, normals)
 		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n))
 		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid, self.ref_index, self.wavelength is not None,
@@ -208,7 +214,7 @@ class SurfaceSensor(object):
 		vertex0 = None
 		if nee:
 			# Importance of a direction w: (A/N)*cos*absorptance, sampled with the density cos/pi.
-			unit = RayBundle(vertices=points, directions=dirs, energy=N.full(n, area/n), sample_id=N.arange(n))
+			unit = RayBundle(vertices=points, directions=dirs, energy=weights/drawn, sample_id=N.arange(n))
 			_finish(unit, n, self.ref_index, self.spectral_grid, False, None, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 			def f_cos(w):
 				c = N.sum(w*normals, axis=0)

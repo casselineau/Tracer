@@ -30,6 +30,18 @@ class Paraboloid(QuadricGM):
 		self.a = 1./(a**2)
 		self.b = 1./(b**2)
 
+	def _cover_radius(self):
+		"""Radius of a disc of the xy plane covering the surface (None: unbounded)."""
+		return None
+
+	def _covering(self):
+		R = self._cover_radius()
+		if R is None:
+			return None
+		a, b = self.a, self.b
+		return area_sampling.polar_map(0., R, lambda x, y, xp: a*x**2 + b*y**2,
+			lambda x, y, xp: xp.sqrt(1. + (2.*a*x)**2 + (2.*b*y)**2), key=(a, b))
+
 	def _graph_points(self, xy, xp):
 		x, y = xy
 		return xp.vstack((x, y, self.a*x**2 + self.b*y**2))
@@ -82,6 +94,9 @@ class ParabolicDishGM(Paraboloid):
 	def _clips(self):
 		"""Below the plane cutting the circular aperture."""
 		return (Slab(2, 0., self._h),)
+
+	def _cover_radius(self):
+		return self._R
 
 	def _sample_parent(self, n, xp=N):
 		"""
@@ -173,6 +188,9 @@ class HexagonalParabolicDishGM(Paraboloid):
 		"""The hexagonal aperture."""
 		return (Hexagon(self._R),)
 
+	def _cover_radius(self):
+		return self._R
+
 	def _hexagon(self):
 		R = self._R
 		ap = N.sqrt(3)*R/2.
@@ -252,6 +270,9 @@ class RectangularParabolicDishGM(Paraboloid):
 		if self._off_axis_normal is not None:
 			rect = Transformed(rect, self._rect_rot, self._rect_center)
 		return (rect,)
+
+	def _cover_radius(self):
+		return None if self._off_axis_normal is not None else float(N.hypot(self._w, self._h))
 
 	def _rectangle(self):
 		w, h = self._w, self._h
@@ -353,6 +374,11 @@ class ParabolicTroughGM(ParabolicCylinder):
 	def _clips(self):
 		"""Within the trough length and below the aperture plane."""
 		return (Slab(1, -self._l/2., self._l/2.), Slab(2, 0., self._h))
+
+	def _covering(self):
+		X, a = self._w/2., self.a
+		return area_sampling.rectangle_map(-X, X, -self._l/2., self._l/2., lambda x, y, xp: a*x**2,
+			lambda x, y, xp: xp.sqrt(1. + (2.*a*x)**2), key=(a,))
 
 	def _arc(self, x, xp=N):
 		"""Arc length of the parabola z = a x**2 from 0 to x."""

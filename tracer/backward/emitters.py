@@ -102,7 +102,8 @@ class SurfaceSampler(object):
 		"""
 		xp = xp_of(points, directions)
 		g, R, t = self._geometry()
-		area = g.area()
+		# Uniform samples (exact area): d**2/(A cos); otherwise the density of the samples.
+		area = g.area() if g._area_is_exact() else None
 		R, t = xp.asarray(R), xp.asarray(t)
 		v = xp.dot(R.T, points - t[:,None])
 		d = xp.dot(R.T, directions)
@@ -121,16 +122,20 @@ class SurfaceSampler(object):
 			v[:,active] = v[:,active] + prm*d[:,active]
 			dist[active] += prm
 			cos = xp.abs(xp.sum(g._outward_normals(v[:,active])*d[:,active], axis=0))
-			pdf[active] += dist[active]**2/(area*xp.maximum(cos, 1e-12))
+			if area is None:
+				pdf[active] += dist[active]**2*g.density(v[:,active])/xp.maximum(cos, 1e-12)
+			else:
+				pdf[active] += dist[active]**2/(area*xp.maximum(cos, 1e-12))
 		return pdf
 
 	def sample_from(self, points):
 		xp = xp_of(points)
 		n = points.shape[1]
-		targets, _, _ = self.surface.sample(n, xp=xp)
+		targets, _, weights = self.surface.sample_weighted(n, xp=xp)
 		dirs = targets - points
 		dirs /= xp.sqrt(xp.sum(dirs**2, axis=0))
-		return dirs, self.pdf(points, dirs)
+		# A sample off the surface (weight 0) fails: density 0, its direction must not be scored.
+		return dirs, xp.where(weights > 0., self.pdf(points, dirs), 0.)
 
 class Target(SurfaceSampler):
 	"""
@@ -193,7 +198,10 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 		Emitted rays: uniform on the surface, directions following the radiance profile.
 		spectral_grid - for an emitter with a spectrum: hyperspectral rays on this grid.
 		"""
-		positions, normals, area = self.surface.sample(num_rays)
+		positions, normals, area = self.surface.sample_weighted(num_rays)
+		keep = area > 0. # weighted samples: the area per sample; 0 off the surface
+		positions, normals, area = positions[:,keep], normals[:,keep], area[keep]
+		num_drawn, num_rays = num_rays, int(keep.sum())
 		if self.side == 'back':
 			normals = -normals
 		elif self.side == 'both':
@@ -203,7 +211,7 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 		# Exact energies: true density f(u)*u over the tabulated one.
 		weights = self._f(u)*u/self._emission.total/N.maximum(self._emission.pdf(u), 1e-300)
 		power = self.exitance*area*(2. if self.side == 'both' else 1.)
-		bundle = RayBundle(vertices=positions, directions=dirs, energy=power/num_rays*weights)
+		bundle = RayBundle(vertices=positions, directions=dirs, energy=power/num_drawn*weights)
 		return self._with_spectrum(bundle, spectral_grid)
 
 class DirectionalEmitter(Emitter):
@@ -270,7 +278,10 @@ class DirectionalEmitter(Emitter):
 		Rays crossing a flat aperture surface (a Surface, not necessarily in the scene, e.g. a
 		disc or rectangle facing the light), with the flux it intercepts.
 		"""
-		positions, normals, area = aperture.sample(num_rays)
+		positions, normals, area = aperture.sample_weighted(num_rays)
+		keep = area > 0. # weighted samples (see Surface.sample_weighted)
+		positions, normals, area = positions[:,keep], normals[:,keep], area[keep]
+		num_drawn, num_rays = num_rays, int(keep.sum())
 		cos_ap = N.abs(N.dot(self.direction, normals[:,0]))
 		if self.delta:
 			dirs = N.tile(self.direction[:,None], (1, num_rays))
@@ -281,7 +292,7 @@ class DirectionalEmitter(Emitter):
 				N.tile(self.direction[:,None], (1, num_rays)))
 			weights = self._f(u)*u/self._flux_table.total/N.maximum(self._flux_table.pdf(u), 1e-300)
 		bundle = RayBundle(vertices=positions, directions=dirs,
-			energy=self.irradiance*area*cos_ap/num_rays*weights*N.ones(num_rays))
+			energy=self.irradiance*area*cos_ap/num_drawn*weights*N.ones(num_rays))
 		return self._with_spectrum(bundle, spectral_grid)
 
 class PointEmitter(Emitter):

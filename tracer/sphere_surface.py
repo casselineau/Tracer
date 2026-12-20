@@ -61,6 +61,17 @@ class SphericalGM(QuadricGM):
 			return 4.*N.pi*self._rad**2
 		return QuadricGM.area(self)
 
+	def _covering(self):
+		"""z = R (2u - 1) and phi = 2 pi v: uniform on the sphere (Archimedes)."""
+		from tracer.area_sampling import Parametrisation, angle01
+		R = self._rad
+		def point(u, v, xp):
+			z, phi = R*(2.*u - 1.), 2.*N.pi*v
+			s = xp.sqrt(xp.maximum(R**2 - z**2, 0.))
+			return xp.vstack((s*xp.cos(phi), s*xp.sin(phi), z))
+		return Parametrisation(point, lambda u, v, xp: xp.full(u.shape, 4.*N.pi*R**2),
+			lambda p, xp: ((p[2]/R + 1.)/2., angle01(xp, p[1], p[0])), ('sphere', R))
+
 	def mesh(self, resolution):
 		"""
 		Represent the surface as a mesh in local coordinates. Uses spherical-
@@ -233,10 +244,7 @@ class CutSphereGM(SphericalGM):
 		cap = self._cap()
 		if cap is not None:
 			return 2.*N.pi*self._rad**2*(1. - max(cap[1]/self._rad, -1.))
-		key = self._frame().tobytes()
-		if getattr(self, '_area_frame', None) != key:
-			self._area_cache, self._area_frame = None, key
-		return SphericalGM.area(self)
+		return SphericalGM.area(self) # estimated, per frame (see GeometryManager.area)
 
 	def _clips(self):
 		"""Inside the bounding volume (moved with the surface, tested in global coordinates)."""

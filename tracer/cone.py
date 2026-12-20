@@ -52,6 +52,11 @@ class InfiniteCone(QuadricGM):
 		C = v[0]**2 + v[1]**2 - (self.c*(v[2] - self.a))**2
 		return A, B, C
 
+	def _frustum_covering(self, z1, z2):
+		from tracer.area_sampling import axial_map
+		c, a = self.c, self.a
+		return axial_map(z1, z2, lambda z, xp: xp.abs(c*(z - a)), lambda z, xp: xp.full(z.shape, c), key=(c, a))
+
 	def _frustum_sample(self, n, z1, z2, xp=N):
 		"""
 		Uniform samples on the cone between the planes z1 and z2 (radii r = |c|*|z - a|,
@@ -88,6 +93,9 @@ class FiniteCone(InfiniteCone):
 
 	def _sample_parent(self, n, xp=N):
 		return self._frustum_sample(n, 0., self.h, xp=xp)
+
+	def _covering(self):
+		return self._frustum_covering(0., self.h)
 
 	def _on_surface(self, points):
 		xp = xp_of(points)
@@ -248,6 +256,9 @@ class ConicalFrustum(InfiniteCone):
 
 	def _sample_parent(self, n, xp=N):
 		return self._frustum_sample(n, self.z1, self.z2, xp=xp)
+
+	def _covering(self):
+		return self._frustum_covering(self.z1, self.z2)
 
 	def _on_surface(self, points):
 		xp = xp_of(points)

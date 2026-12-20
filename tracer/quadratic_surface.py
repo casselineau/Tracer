@@ -98,6 +98,12 @@ class RectFlatQuadricSurfaceGM(FlatQuadricSurfaceGM):
 		self._graph_cache = (key, graph)
 		return graph
 
+	def _covering(self):
+		a, b, c, d, e, f = self.a, self.b, self.c, self.d, self.e, self.f
+		return area_sampling.rectangle_map(-self._w, self._w, -self._h, self._h,
+			lambda x, y, xp: a*x**2 + b*y**2 + c*x*y + d*x + e*y + f,
+			lambda x, y, xp: self._element(x, y), key=(a, b, c, d, e, f))
+
 	def _element(self, x, y):
 		"""Area element of the graph z(x, y): sqrt(1 + z_x**2 + z_y**2)."""
 		return (1. + (2.*self.a*x + self.c*y + self.d)**2 + (2.*self.b*y + self.c*x + self.e)**2)**.5

@@ -83,6 +83,9 @@ class FiniteFlatGM(FlatGeometryManager):
 		xp = xp_of(points)
 		return self._in_aperture(points[0], points[1])
 
+	def _in_surface(self, points):
+		return self._in_aperture(points[0], points[1])
+
 	def _outward_normals(self, points):
 		xp = xp_of(points)
 		return self._flat_normals(points.shape[1], xp=xp)
@@ -132,6 +135,11 @@ class RectPlateGM(FiniteFlatGM):
 		if self._clipping_is(RectPlateGM):
 			return float(self.width*self.height)
 		return FiniteFlatGM.area(self)
+
+	def _covering(self):
+		from tracer.area_sampling import rectangle_map
+		w, h = self.width/2., self.height/2.
+		return rectangle_map(-w, w, -h, h)
 	
 	def mesh(self, resolution):
 		"""
@@ -420,6 +428,10 @@ class RoundPlateGM(FiniteFlatGM):
 			Ri = 0. if self._Ri is None else self._Ri
 			return N.pi*(self._Re**2 - Ri**2)
 		return FiniteFlatGM.area(self)
+
+	def _covering(self):
+		from tracer.area_sampling import polar_map
+		return polar_map(0. if self._Ri is None else self._Ri, self._Re)
 	
 	def mesh(self, resolution=None):
 		"""

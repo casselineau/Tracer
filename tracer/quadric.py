@@ -54,6 +54,10 @@ class QuadricGM(GeometryManager):
             return xp.ones(points.shape[1], dtype=bool)
         return self._inside_local(points[None])[0]
 
+    def _in_surface(self, points):
+        """Which local points of the covering surface pass all the clips."""
+        return self._inside_local(points[None])[0]
+
     def _unit_normals(self, points):
         xp = xp_of(points)
         normals = self._normals_local(points, None)

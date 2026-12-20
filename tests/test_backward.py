@@ -198,6 +198,77 @@ class TestAreaSampling(unittest.TestCase):
 			frac = s._geom._on_surface(u).mean()
 			self.assertAlmostEqual(a, 4.*N.pi*frac, delta=4.*N.pi*5.*N.sqrt(frac*(1. - frac)/1e6))
 
+	def test_weighted_sampling(self):
+		"""
+		Geometries of estimated area sampled by importance on a covering parametrisation: the mean
+		weight an unbiased area (against an independent estimate), the weights the inverse
+		densities, 0 off the surface; geometries of exact area: uniform, weights the area.
+		"""
+		from tracer.sphere_surface import CutSphereGM, SphericalRectFacet
+		from tracer.ellipsoid import EllipsoidGM
+		from tracer.cylinder import RectCutCylinder
+		from tracer.clipping import clipped, Disc
+		N.random.seed(6)
+		n = 200000
+		sphere = lambda: Surface(SphericalGM(1.), oc.Reflective(0.)).get_geometry_manager()
+		cases = [CutSphereGM(1., BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])), SphericalRectFacet(1., .8, .6),
+			EllipsoidGM(1., 2., .5, xlim=[-.5, .9], ylim=[-1., 1.5]), RectCutCylinder(2., 2., 1.6, 2.4),
+			clipped(SphericalGM(1.), Disc(.5, (.2, .1)))]
+		for g in cases:
+			name = type(g).__name__
+			g._working_frame = N.eye(4)
+			self.assertFalse(g._area_is_exact(), name)
+			p, q, w = g.sample_weighted(n)
+			on = g._in_surface(p)
+			N.testing.assert_array_equal(w > 0., on)
+			N.testing.assert_allclose(g.density(p[:,on])*w[on], 1., rtol=1e-9, err_msg=name)
+			N.testing.assert_allclose(N.sum(q**2, axis=0), 1.)
+			# independent area: uniform points of the whole parent kept by the clips
+			parent = g._sample_parent(2000000)
+			ref = parent[2]*g._in_surface(parent[0]).mean()
+			err = N.hypot(w.std()/N.sqrt(n), ref*N.sqrt(1./2e6))
+			self.assertLess(abs(w.mean() - ref), 5.*err, name)
+			self.assertLess(abs(g.area() - ref), 5.*err, name)
+			self.assertGreater(on.mean(), .6, name) # the proposal follows the surface
+		for g, area in ((SphericalGM(2.), 16.*N.pi), (RoundPlateGM(1., .5), N.pi*.75)):
+			p, q, w = g.sample_weighted(1000)
+			N.testing.assert_array_equal(w, area)
+			N.testing.assert_allclose(g.density(p), 1./area)
+
+	def test_weighted_sensor_and_emitter(self):
+		"""
+		A sphere clipped by a box (global, so in a rotated frame): as a sensor in a uniform
+		environment it receives pi L A; as an emitter of exitance M inside an absorbing sphere it
+		delivers M A, also with next-event estimation (densities of the clipped surface).
+		"""
+		from tracer.sphere_surface import CutSphereGM
+		from tracer.spatial_geometry import general_axis_rotation
+		rot = general_axis_rotation(N.r_[1., 2., .5]/N.linalg.norm([1., 2., .5]), .7)
+		box = BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])
+		cut = lambda: Surface(CutSphereGM(1., box), oc.LambertianReceiver(1.), location=N.r_[.2, -.1, .3], rotation=rot)
+		s = cut()
+		g = s.get_geometry_manager()
+		g._working_frame = s._temp_frame
+		rng = N.random.default_rng(5)
+		u = rng.normal(size=(3, 4000000))
+		u /= N.sqrt(N.sum(u**2, axis=0))
+		f = g._in_surface(u).mean()
+		A, dA = 4.*N.pi*f, 4.*N.pi*N.sqrt(f*(1. - f)/4e6)
+		def runs(trace, k=6):
+			v = N.array([trace() for _ in range(k)])
+			return v.mean(), v.std(ddof=1)/N.sqrt(k)
+		N.random.seed(7)
+		far = Surface(SphericalGM(.001), oc.Reflective(1.), location=N.r_[50., 0., 0.])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[far])]))
+		m, e = runs(lambda: backward_trace(engine, SurfaceSensor(cut(), 50000), [EnvironmentEmitter(2.)]).flux[0]/(2.*N.pi))
+		self.assertLess(abs(m - A), 5.*N.hypot(e, dA))
+		for nee in (False, True):
+			lamp, recv = cut(), Surface(SphericalGM(4.), oc.LambertianReceiver(1.))
+			engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[lamp, recv])]))
+			em = SurfaceEmitter(lamp, exitance=3.)
+			m, e = runs(lambda: backward_trace(engine, SurfaceSensor(recv, 50000, side='back'), [em], nee=nee).flux[0]/3.)
+			self.assertLess(abs(m - A), 5.*N.hypot(e, dA), msg='nee=%s' % nee)
+
 	def test_surface_global(self):
 		s = Surface(RectPlateGM(1., 1.), oc.Reflective(0.), location=N.r_[0., 0., 2.], rotation=rotx(N.pi/2.)[:3,:3])
 		p, n, a = s.sample(100)

@@ -168,12 +168,14 @@ class NEE(object):
 		xp = self.xp if n >= TracerEngine.optics_gpu_min else N
 		p = xp.asarray(points)
 		w = xp.empty((3, n))
+		failed = xp.zeros(n, dtype=bool)
 		pick = xp.random.randint(len(self.lights), size=n)
 		for k, l in enumerate(self.lights):
 			sel = xp.flatnonzero(pick == k)
 			if len(sel):
-				w[:,sel] = l.sample_from(p[:,sel])[0]
-		pl = self.light_pdf(p, w)
+				w[:,sel], pdf = l.sample_from(p[:,sel])
+				failed[sel] = pdf == 0. # a sample off the light (weighted area sampling): not scored
+		pl = xp.where(failed, 0., self.light_pdf(p, w))
 		if xp is not N:
 			w, pl = w.get(), pl.get()
 		return w, pl

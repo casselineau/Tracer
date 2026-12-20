@@ -151,6 +151,17 @@ class Surface(HasFrame):
 		R, t = xp.asarray(self._temp_frame[:3,:3]), xp.asarray(self._temp_frame[:3,3])
 		return xp.dot(R, points) + t[:,None], xp.dot(R, normals), area
 
+	def sample_weighted(self, n, xp=N):
+		"""
+		n points with known densities, in global coordinates (see
+		GeometryManager.sample_weighted): points, normals and weights (inverse area densities,
+		0 off the surface).
+		"""
+		self._geom._working_frame = self._temp_frame # for clips by bounding volume (global)
+		points, normals, weights = self._geom.sample_weighted(n, xp=xp)
+		R, t = xp.asarray(self._temp_frame[:3,:3]), xp.asarray(self._temp_frame[:3,3])
+		return xp.dot(R, points) + t[:,None], xp.dot(R, normals), weights
+
 	def mesh(self, resolution):
 		"""
 		Represent the surface as a mesh in global coordinates.

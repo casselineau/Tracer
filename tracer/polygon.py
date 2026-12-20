@@ -33,6 +33,11 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 			return self._polygon().area
 		return FiniteFlatGM.area(self)
 
+	def _covering(self):
+		from tracer.area_sampling import rectangle_map
+		xmin, ymin, xmax, ymax = self._polygon().bounds
+		return rectangle_map(xmin, xmax, ymin, ymax)
+
 	def _polygon(self):
 		"""Shapely polygon of the profile, rebuilt only if the profile changes."""
 		profile = N.asarray(self.profile, dtype=float)

@@ -509,6 +509,12 @@ class TestGeometryOnGPUArrays(unittest.TestCase):
 				self.assertTrue(gm._on_surface(points).all())
 				N.testing.assert_allclose((cupy.asnumpy(normals)**2).sum(axis=0), 1.)
 				self.assertEqual(area, gm.area())
+				points, normals, weights = gm.sample_weighted(5000, xp=cupy) # importance on a covering
+				self.assertIsInstance(weights, cupy.ndarray)
+				points, weights = cupy.asnumpy(points), cupy.asnumpy(weights)
+				N.testing.assert_array_equal(weights > 0., gm._in_surface(points))
+				on = weights > 0.
+				N.testing.assert_allclose(cupy.asnumpy(gm.density(cupy.asarray(points[:,on])))*weights[on], 1., rtol=1e-9)
 
 def gpu_model(model, kind):
 	"""True if optics_device='cuda' evaluates this model on the GPU for these rays."""

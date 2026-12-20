@@ -40,6 +40,34 @@ class Ellipsoid(QuadricGM):
 	def _semi_axes(self):
 		return 1./N.sqrt(self.a), 1./N.sqrt(self.b), 1./N.sqrt(self.c)
 
+	@staticmethod
+	def _band_element(xp, P, Q, S, u, phi):
+		"""
+		Area element of (P s cos(phi), Q s sin(phi), S u), s = sqrt(1 - u**2), in du dphi:
+		sqrt(s**2 S**2 (Q**2 cos**2 + P**2 sin**2) + P**2 Q**2 u**2), analytic and positive.
+		"""
+		return xp.sqrt((1. - u**2)*S**2*((Q*xp.cos(phi))**2 + (P*xp.sin(phi))**2) + (P*Q*u)**2)
+
+	def _cover_band(self):
+		"""(k, i, j, P, Q, S, u0, u1): the band of axis k to cover (whole: z from -1 to 1)."""
+		A, B, C = self._semi_axes()
+		return 2, 0, 1, A, B, C, -1., 1.
+
+	def _covering(self):
+		"""
+		The band: u0 + (u1 - u0) u along its axis k, phi = 2 pi v (see _band_element).
+		"""
+		k, i, j, P, Q, S, u0, u1 = self._cover_band()
+		def point(u, v, xp):
+			t, phi = u0 + (u1 - u0)*u, 2.*N.pi*v
+			s = xp.sqrt(xp.maximum(1. - t**2, 0.))
+			out = xp.empty((3, u.shape[0]))
+			out[i], out[j], out[k] = P*s*xp.cos(phi), Q*s*xp.sin(phi), S*t
+			return out
+		jac = lambda u, v, xp: 2.*N.pi*(u1 - u0)*self._band_element(xp, P, Q, S, u0 + (u1 - u0)*u, 2.*N.pi*v)
+		inverse = lambda p, xp: ((xp.clip(p[k]/S, -1., 1.) - u0)/(u1 - u0), area_sampling.angle01(xp, p[j]/Q, p[i]/P))
+		return area_sampling.Parametrisation(point, jac, inverse, ('ellipsoid', k, P, Q, S, u0, u1))
+
 	def _sample_parent(self, n, xp=N):
 		"""
 		The whole ellipsoid: uniform directions u mapped to (A ux, B uy, C uz), kept with a
@@ -102,20 +130,20 @@ class EllipsoidGM(Ellipsoid):
 		i, j = [m for m in range(3) if m != k]
 		return k, i, j, axes[i], axes[j], axes[k], u0, u1
 
-	@staticmethod
-	def _band_element(xp, P, Q, S, u, phi):
-		"""
-		Area element of (P s cos(phi), Q s sin(phi), S u), s = sqrt(1 - u**2), in du dphi:
-		sqrt(s**2 S**2 (Q**2 cos**2 + P**2 sin**2) + P**2 Q**2 u**2), analytic and positive.
-		"""
-		return xp.sqrt((1. - u**2)*S**2*((Q*xp.cos(phi))**2 + (P*xp.sin(phi))**2) + (P*Q*u)**2)
+	def _cover_band(self):
+		band = self._band() if self.truncated else None
+		return Ellipsoid._cover_band(self) if band is None else band
 
 	def _band_area(self):
 		"""
 		Area of the band: Gauss-Legendre in u, periodic trapezoid in phi (both exponentially
 		convergent for this analytic integrand), orders doubled until two agree to rounding.
 		"""
-		_, _, _, P, Q, S, u0, u1 = self._band()
+		band = self._band()
+		cache = getattr(self, '_band_area_cache', None)
+		if cache is not None and cache[0] == band:
+			return cache[1]
+		_, _, _, P, Q, S, u0, u1 = band
 		def integral(order):
 			t, w = N.polynomial.legendre.leggauss(order)
 			u = (u0 + u1)/2. + (u1 - u0)/2.*t
@@ -128,6 +156,7 @@ class EllipsoidGM(Ellipsoid):
 			if abs(current - previous) <= 1e-14*abs(current):
 				break
 			previous = current
+		self._band_area_cache = (band, current)
 		return current
 
 	def _sample_parent(self, n, xp=N):
