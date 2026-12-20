@@ -51,6 +51,27 @@ class _HitsGeometry(object):
 		"""Up direction of the surface of each hit (3 by n)."""
 		return N.repeat(N.array([g.up() for g in self._geoms]).T, self._counts, axis=1)
 
+# Attributes that traces set on surfaces and geometry managers, not part of what they are
+_TRANSIENT = frozenset(('_working_frame', '_working_bundle', '_idxs', '_prm', '_global', '_device_copies',
+	'_current_bundle', '_selected'))
+
+def _state(obj, depth=0):
+	"""Hashable state of obj: its attributes (arrays by value), nested objects to a few levels."""
+	if isinstance(obj, N.ndarray):
+		return (obj.shape, obj.dtype.str, obj.tobytes())
+	if isinstance(obj, (int, float, complex, str, bool, type(None))):
+		return obj
+	if isinstance(obj, (list, tuple)):
+		return tuple(_state(v, depth + 1) for v in obj) if depth < 4 else id(obj)
+	if hasattr(obj, '__dict__') and depth < 4:
+		return (type(obj).__name__,) + tuple((k, _state(v, depth + 1)) for k, v in vars(obj).items() if k not in _TRANSIENT)
+	return id(obj)
+
+def _scene_fingerprint(surfaces):
+	"""What a compiled search is built from: the surfaces' frames and their geometry managers' state."""
+	return (N.array([s._temp_frame for s in surfaces]).tobytes(),
+		hash(tuple(_state(s.get_geometry_manager()) for s in surfaces)))
+
 class _GroupPieces(object):
 	"""
 	The pieces of _device_groups (every surface hit in a group): keys - per surface hit, in surface
@@ -449,15 +470,27 @@ class TracerEngine():
 				self._compiled_scope = None
 
 	def warp_closest_hit(self, surfaces, kd_tree, device):
-		"""The compiled closest-hit search of surfaces (warp_backend.WarpClosestHit), reused in a fixed_scene()."""
+		"""
+		The compiled closest-hit search of surfaces (warp_backend.WarpClosestHit): reused in a
+		fixed_scene() as is, and across traces while the surfaces are unchanged (_scene_fingerprint:
+		their frames and geometries).
+		"""
 		from tracer.warp_backend import WarpClosestHit
 		scope = getattr(self, '_compiled_scope', None)
-		if scope is None:
-			return WarpClosestHit(surfaces, kd_tree, device)
 		key = (id(kd_tree), len(surfaces), device)
-		hit = scope.get(key)
-		if hit is None or hit._kd_tree is not kd_tree or hit._surfaces is not surfaces and list(hit._surfaces) != list(surfaces):
-			hit = scope[key] = WarpClosestHit(surfaces, kd_tree, device)
+		def same(h):
+			return h is not None and h._kd_tree is kd_tree and (h._surfaces is surfaces or list(h._surfaces) == list(surfaces))
+		if scope is not None and same(scope.get(key)):
+			return scope[key]
+		fp = _scene_fingerprint(surfaces)
+		cached = getattr(self, '_compiled_kept', None) # (key, fingerprint, search)
+		if cached is not None and cached[0] == key and cached[1] == fp and same(cached[2]):
+			hit = cached[2]
+		else:
+			hit = WarpClosestHit(surfaces, kd_tree, device)
+			self._compiled_kept = (key, fp, hit)
+		if scope is not None:
+			scope[key] = hit
 		return hit
 
 	def build_kd_tree(self, accel=True, force=False, **kwargs):

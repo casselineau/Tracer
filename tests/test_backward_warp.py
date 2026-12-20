@@ -117,7 +117,10 @@ class TestBackwardWarp(unittest.TestCase):
 		self.assertEqual(set(calls), {8}) # the Diagonal-clipped plates
 
 	def test_scene_compiled_once(self):
-		"""A render compiles the scene once for its batches, bands and shadow rays: the same image as compiling each trace."""
+		"""
+		A render compiles the scene once for its batches, bands and shadow rays, and the next render of
+		the unchanged scene not at all: the same image as compiling each trace.
+		"""
 		import contextlib
 		from tracer import warp_backend
 		from tracer.backward.render import render
@@ -137,12 +140,16 @@ class TestBackwardWarp(unittest.TestCase):
 		try:
 			once = run()
 			self.assertEqual(builds.count(DEVICES[-1]), 1)
-			fixed = TracerEngine.fixed_scene
+			self.assertEqual(N.abs(run() - once).max(), 0.)
+			self.assertEqual(builds.count(DEVICES[-1]), 0) # kept from the first render
+			from tracer import tracer_engine
+			fixed, fp = TracerEngine.fixed_scene, tracer_engine._scene_fingerprint
 			TracerEngine.fixed_scene = lambda self: contextlib.nullcontext(self) # compiled for each trace
+			tracer_engine._scene_fingerprint = lambda surfaces: object() # never the same
 			try:
 				each = run()
 			finally:
-				TracerEngine.fixed_scene = fixed
+				TracerEngine.fixed_scene, tracer_engine._scene_fingerprint = fixed, fp
 			self.assertEqual(builds.count(DEVICES[-1]), 6) # 3 batches of 2 bands
 		finally:
 			warp_backend.WarpClosestHit.__init__ = orig

@@ -273,3 +273,28 @@ class TestSinglePrecision(unittest.TestCase):
 		near = t64[diff] < 2.*hit.t_off # (t_off, with the rounding of the offset start)
 		bad = ~(tie | near)
 		self.assertTrue(N.all(tie | near), (diff.sum(), bad.sum(), t32[diff][bad][:5], t64[diff][bad][:5], s32[diff][bad][:5], s64[diff][bad][:5]))
+
+class TestCompiledKept(unittest.TestCase):
+	"""The compiled search is kept across traces while the surfaces are unchanged, and rebuilt when one moves or changes."""
+	def test_kept_and_invalidated(self):
+		plates = [Surface(clipped(RectPlateGM(1., 1.), Disc(.4)), Reflective(0.), location=N.r_[0., 0., z]) for z in (1., 2.)]
+		objs = [AssembledObject(surfs=[p], bounds=[BoundaryBox([[-.6, -.6, z - .1], [.6, .6, z + .1]])])
+			for p, z in zip(plates, (1., 2.))]
+		engine = TracerEngine(Assembly(objects=objs), loglevel=logging.NOTSET)
+		def trace(backend='warp'):
+			rays = RayBundle(vertices=N.tile(N.c_[[.3, 0., 0.]], (1, 4)), directions=N.tile(N.c_[[0., 0., 1.]], (1, 4)),
+				energy=N.ones(4))
+			engine.ray_tracer(rays, reps=1, accel=True, tree=True, backend=backend, device='cpu')
+			return engine.compiled_hit, engine.tree._bunds[1].get_vertices()[2]
+		first, z = trace()
+		self.assertIs(trace()[0], first) # unchanged: kept
+		N.testing.assert_array_equal(z, 1.)
+		objs[0].set_transform(generate_transform(N.r_[1., 0., 0.], 0., N.c_[[0., 0., .5]])) # moved up by .5
+		moved, z = trace()
+		self.assertIsNot(moved, first)
+		N.testing.assert_array_equal(z, 1.5)
+		plates[0].get_geometry_manager().added_clips[0].radius = .2 # nested clip changed: the ray at x=.3 now misses it
+		changed, z = trace()
+		self.assertIsNot(changed, moved)
+		N.testing.assert_array_equal(z, 2.)
+		N.testing.assert_array_equal(z, trace('numpy')[1])

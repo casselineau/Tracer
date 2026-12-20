@@ -748,8 +748,17 @@ class WarpClosestHit:
 		if n >= self.SMALL or self.device == 'cpu':
 			return self
 		if self._cpu is None:
-			self._cpu = WarpClosestHit(self._surfaces, self._kd_tree, 'cpu')
+			self._cpu = self.on_device('cpu')
 		return self._cpu
+
+	def on_device(self, device):
+		"""The same search on another device: the surfaces' encoding shared, its arrays copied there."""
+		twin = object.__new__(WarpClosestHit)
+		twin.__dict__.update((k, v) for k, v in self.__dict__.items() if k in ('_surfaces', '_kd_tree', 'kinds',
+			'unsupported', '_data', '_has_always', 't_off'))
+		twin.device, twin._cpu, twin._single, twin.single = device, None, None, False
+		twin._sc, twin._kd = twin._structs(sys.modules[__name__])
+		return twin
 
 	def closest_hit(self, bundle, normals=False):
 		"""

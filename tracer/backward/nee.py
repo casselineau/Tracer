@@ -181,6 +181,34 @@ class NEE(object):
 			T[...,local] = T[...,local]*f
 		return T
 
+	def _grid_transmittance(self, crossed, n, grid, xp):
+		"""
+		_crossed_transmittance() of n shadow rays of hyperspectral rays on grid: the same for every
+		ray, from a table of the parts' transmittances at the nodes (one gather per crossing level).
+		"""
+		key = N.asarray(grid).tobytes()
+		cache = self.__dict__.setdefault('_tau', {})
+		if (key, xp) not in cache:
+			g = xp.asarray(grid)
+			rows = []
+			for part in self.pass_parts:
+				if type(part) is rf.Constant:
+					rows.append(xp.full(len(grid), 1. - float(part.a)))
+				else: # rf.Spectral
+					wl, a = device_copy(part, 'wl', part.wavelengths, xp), device_copy(part, 'a', part.absorptances, xp)
+					rows.append(1. - xp.interp(g, wl, a))
+			cache[(key, xp)] = xp.stack(rows) if rows else xp.zeros((0, len(grid)))
+		tau = cache[(key, xp)]
+		T = None
+		for todo, parts in crossed:
+			if not len(todo):
+				continue
+			if T is None:
+				T = xp.ones((len(grid), n))
+			f = xp.zeros((len(grid), len(todo))) if parts is None else tau[parts].T
+			T[:,todo] = T[:,todo]*f
+		return T
+
 	def _transmittance(self, part_index, rays, selector, xp):
 		"""Transmittance of the pass-through parts (indices in pass_parts) for the rays selector."""
 		hyper = spectral.is_hyperspectral(rays)
@@ -280,11 +308,19 @@ class NEE(object):
 			p = cat([points[:,s][:,ok] for s, (k, ok, f) in zip(sl, todo)])
 			d = cat([w[:,s][:,ok] for s, (k, ok, f) in zip(sl, todo)])
 			idx, t, crossed = self._through(p, d)
+			# hyperspectral rays on one grid: the transmittances of all the shadow rays at once
+			grids = set(N.asarray(r[0].spectral_grid).tobytes() if spectral.is_hyperspectral(r[0]) else None for r in reqs)
+			T_all = None
+			if crossed and None not in grids and len(grids) == 1:
+				T_all = self._grid_transmittance(crossed, len(idx), reqs[0][0].spectral_grid, xp_of(idx))
 			o = 0
 			for k, ok, f in todo:
 				n = len(ok)
 				rays, selector = reqs[k][0], reqs[k][1]
-				T = self._crossed_transmittance(crossed, o, n, rays, selector[ok])
+				if T_all is not None:
+					T = T_all[:,o:o+n]
+				else:
+					T = self._crossed_transmittance(crossed, o, n, rays, selector[ok])
 				yield k, ok, (f if T is None else f*T), p[:,o:o+n], d[:,o:o+n], idx[o:o+n], t[o:o+n]
 				o += n
 		if self.lights:
