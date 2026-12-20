@@ -1,6 +1,7 @@
 # Implements a circular conical surface
 
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.clipping import Slab, Rectangle
 from tracer.quadric import QuadricGM
 import logging
@@ -35,9 +36,10 @@ class InfiniteCone(QuadricGM):
 		of the cone equation. At the apex, where it is undefined, the local -Z
 		axis is used (then oriented against the ray as any other normal).
 		"""
-		normals = N.vstack((2.*hits[0], 2.*hits[1], -2.*(hits[2] - self.a)*self.c**2))
+		xp = xp_of(hits)
+		normals = xp.vstack((2.*hits[0], 2.*hits[1], -2.*(hits[2] - self.a)*self.c**2))
 		apex = hits[2] == self.a
-		normals[:,apex] = N.c_[[0., 0., -1.]]
+		normals[:,apex] = xp.c_[[0., 0., -1.]]
 		return normals
 	
 	def get_ABC(self, v, d):
@@ -50,16 +52,16 @@ class InfiniteCone(QuadricGM):
 		C = v[0]**2 + v[1]**2 - (self.c*(v[2] - self.a))**2
 		return A, B, C
 
-	def _frustum_sample(self, n, z1, z2):
+	def _frustum_sample(self, n, z1, z2, xp=N):
 		"""
 		Uniform samples on the cone between the planes z1 and z2 (radii r = |c|*|z - a|,
 		on one side of the apex): the area density is proportional to r, so r**2 is uniform.
 		"""
 		r1, r2 = abs(self.c*(z1 - self.a)), abs(self.c*(z2 - self.a))
-		rs = N.sqrt(r1**2 + N.random.uniform(size=n)*(r2**2 - r1**2))
+		rs = xp.sqrt(r1**2 + xp.random.uniform(size=n)*(r2**2 - r1**2))
 		zs = z1 + (rs - r1)/(r2 - r1)*(z2 - z1)
-		phis = N.random.uniform(0., 2.*N.pi, n)
-		points = N.vstack((rs*N.cos(phis), rs*N.sin(phis), zs))
+		phis = xp.random.uniform(0., 2.*N.pi, n)
+		points = xp.vstack((rs*xp.cos(phis), rs*xp.sin(phis), zs))
 		area = N.pi*(r1 + r2)*N.sqrt((r2 - r1)**2 + (z2 - z1)**2)
 		return points, self._unit_normals(points), area
 
@@ -84,12 +86,13 @@ class FiniteCone(InfiniteCone):
 		"""Between the apex plane and the cone height."""
 		return (Slab(2, 0., self.h),)
 
-	def _sample_parent(self, n):
-		return self._frustum_sample(n, 0., self.h)
+	def _sample_parent(self, n, xp=N):
+		return self._frustum_sample(n, 0., self.h, xp=xp)
 
 	def _on_surface(self, points):
+		xp = xp_of(points)
 		if self._clipping_is(FiniteCone):
-			return N.ones(points.shape[1], dtype=bool)
+			return xp.ones(points.shape[1], dtype=bool)
 		return InfiniteCone._on_surface(self, points)
 
 	def area(self):
@@ -243,12 +246,13 @@ class ConicalFrustum(InfiniteCone):
 		"""Between the two slicing planes."""
 		return (Slab(2, self.zmin, self.zmax),)
 
-	def _sample_parent(self, n):
-		return self._frustum_sample(n, self.z1, self.z2)
+	def _sample_parent(self, n, xp=N):
+		return self._frustum_sample(n, self.z1, self.z2, xp=xp)
 
 	def _on_surface(self, points):
+		xp = xp_of(points)
 		if self._clipping_is(ConicalFrustum):
-			return N.ones(points.shape[1], dtype=bool)
+			return xp.ones(points.shape[1], dtype=bool)
 		return InfiniteCone._on_surface(self, points)
 
 	def area(self):

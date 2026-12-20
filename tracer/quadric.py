@@ -5,6 +5,7 @@
 # [2] http://en.wikipedia.org/wiki/Quadric
 
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.geometry_manager import GeometryManager
 from tracer.clipping import inside_all
 
@@ -48,13 +49,15 @@ class QuadricGM(GeometryManager):
 
     def _on_surface(self, points):
         """Area sampling: the parent surface clipped by _inside_local, if clipped."""
+        xp = xp_of(points)
         if not self._clipped():
-            return N.ones(points.shape[1], dtype=bool)
+            return xp.ones(points.shape[1], dtype=bool)
         return self._inside_local(points[None])[0]
 
     def _unit_normals(self, points):
+        xp = xp_of(points)
         normals = self._normals_local(points, None)
-        return normals/N.sqrt(N.sum(normals**2, axis=0))
+        return normals/xp.sqrt(xp.sum(normals**2, axis=0))
 
     _outward_normals = _unit_normals
 
@@ -68,7 +71,8 @@ class QuadricGM(GeometryManager):
         A 1D array with the parametric position of intersection along each of
             the rays. Rays that missed the surface return +infinity.
         """
-        params = N.full(v.shape[1], N.inf)
+        xp = xp_of(v, d)
+        params = xp.full(v.shape[1], N.inf)
 
         # Gets the relevant A, B, C from whichever quadric surface, see [1]
         A, B, C = self.get_ABC(v, d)
@@ -76,15 +80,15 @@ class QuadricGM(GeometryManager):
         # Real roots. (An absolute threshold here depends on the length unit: delta >= 1e-6
         # dropped a quarter of the rays hitting a 1 mm sphere in a scene in metres.) Roots
         # that the rounded inputs do not determine are discarded below.
-        inters = N.flatnonzero(delta >= 0.)
+        inters = xp.flatnonzero(delta >= 0.)
         if len(inters) == 0:
             return params
         A = A[inters]
         B = B[inters]
         C = C[inters]
-        sqrt_delta = N.sqrt(delta[inters])
+        sqrt_delta = xp.sqrt(delta[inters])
 
-        hits = N.full((2, len(inters)), N.nan)
+        hits = xp.full((2, len(inters)), N.nan)
         is_linear = A == 0
         is_Bnull = B == 0
         # Linear equations (both candidates identical):
@@ -92,13 +96,13 @@ class QuadricGM(GeometryManager):
         hits[:,lin] = -C[lin]/B[lin]
         # B = 0 cases (N.sign(0) would give bad information):
         quad_B0 = ~is_linear & is_Bnull
-        root = N.sqrt(-C[quad_B0]/A[quad_B0])
+        root = xp.sqrt(-C[quad_B0]/A[quad_B0])
         hits[0,quad_B0] = -root
         hits[1,quad_B0] = root
         # Regular quadratic equations, numerically stable form; hits[1] is the
         # closest of two intersections in front of the ray:
         quad = ~is_linear & ~is_Bnull
-        q = -0.5*(B[quad] + N.sign(B[quad])*sqrt_delta[quad])
+        q = -0.5*(B[quad] + xp.sign(B[quad])*sqrt_delta[quad])
         hits[0,quad] = q/A[quad]
         hits[1,quad] = C[quad]/q
 
@@ -111,7 +115,7 @@ class QuadricGM(GeometryManager):
         # Only the candidate that would be used is checked: the second where valid, then
         # the first where the second is not (see _well_conditioned()).
         for k in (1, 0):
-            c = N.flatnonzero(valid[k] if k == 1 else (valid[0] & ~valid[1]))
+            c = xp.flatnonzero(valid[k] if k == 1 else (valid[0] & ~valid[1]))
             if len(c):
                 vc, dc, tc = vi[:,c], di[:,c], hits[k,c]
                 valid[k,c] = self._well_conditioned(vc, dc, tc, vc + dc*tc)
@@ -119,7 +123,7 @@ class QuadricGM(GeometryManager):
         # Use the second candidate if valid, otherwise the first one if valid.
         hit = valid[0] | valid[1]
         second = valid[1][hit]
-        params[inters[hit]] = N.where(second, hits[1,hit], hits[0,hit])
+        params[inters[hit]] = xp.where(second, hits[1,hit], hits[0,hit])
         return params
 
     def _well_conditioned(self, v, d, t, pts):
@@ -137,13 +141,14 @@ class QuadricGM(GeometryManager):
         (k); pts - candidate points (3 by k).
         Returns: a boolean array (k).
         """
+        xp = xp_of(v, d, t)
         eps = N.finfo(float).eps
         dot = lambda a, b: a[0]*b[0] + a[1]*b[1] + a[2]*b[2] # faster than N.sum(a*b, axis=0)
         dd = dot(d, d)
         n = self._normals_local(pts, d)
         with N.errstate(divide='ignore', invalid='ignore'):
             # rel <= tol, squared: eps**2 (1 + |v|/(t|d|))**2 |n|**2 |d|**2 <= tol**2 (n.d)**2
-            lhs = (eps*(1. + N.sqrt(dot(v, v)/dd)/N.abs(t)))**2*dot(n, n)*dd
+            lhs = (eps*(1. + xp.sqrt(dot(v, v)/dd)/xp.abs(t)))**2*dot(n, n)*dd
             return lhs <= self._root_rtol**2*dot(n, d)**2
 
 # vim: et:ts=4

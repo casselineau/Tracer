@@ -5,6 +5,7 @@
 # [1]http://www.siggraph.org/education/materials/HyperGraph/raytrace/rayplane_intersection.htm
 
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.geometry_manager import GeometryManager, resolution_pair
 from tracer.clipping import Rectangle, Disc, Slab, Hole, inside_all
 
@@ -20,13 +21,14 @@ class FlatGeometryManager(GeometryManager):
 		the ray vertex (or at it) return +infinity, and so do hits outside the aperture
 		(_in_aperture()).
 		"""
-		params = N.full(v.shape[1], N.inf)
-		unparallel = N.abs(d[2]) > 1e-7
+		xp = xp_of(v, d)
+		params = xp.full(v.shape[1], N.inf)
+		unparallel = xp.abs(d[2]) > 1e-7
 		params[unparallel] = -v[2,unparallel]/d[2,unparallel]
 		params[params < 1e-7] = N.inf
 		if self._clipped():
 			# Clip only the rays that hit the infinite plane:
-			idx = N.flatnonzero(params != N.inf)
+			idx = xp.flatnonzero(params != N.inf)
 			if len(idx):
 				t = params[idx]
 				x = v[0,idx] + t*d[0,idx]
@@ -78,14 +80,16 @@ class FiniteFlatGM(FlatGeometryManager):
 	that are on the surface.
 	"""
 	def _on_surface(self, points):
+		xp = xp_of(points)
 		return self._in_aperture(points[0], points[1])
 
 	def _outward_normals(self, points):
-		return self._flat_normals(points.shape[1])
+		xp = xp_of(points)
+		return self._flat_normals(points.shape[1], xp=xp)
 
 	@staticmethod
-	def _flat_normals(n):
-		normals = N.zeros((3, n))
+	def _flat_normals(n, xp=N):
+		normals = xp.zeros((3, n))
 		normals[2] = 1.
 		return normals
 
@@ -119,10 +123,10 @@ class RectPlateGM(FiniteFlatGM):
 		"""The centered rectangle."""
 		return (Rectangle(self._half_dims[0,0], self._half_dims[1,0]),)
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		hw, hh = self._half_dims[0,0], self._half_dims[1,0]
-		points = N.vstack((N.random.uniform(-hw, hw, n), N.random.uniform(-hh, hh, n), N.zeros(n)))
-		return points, self._flat_normals(n), 4.*hw*hh
+		points = xp.vstack((xp.random.uniform(-hw, hw, n), xp.random.uniform(-hh, hh, n), xp.zeros(n)))
+		return points, self._flat_normals(n, xp=xp), 4.*hw*hh
 
 	def area(self):
 		if self._clipping_is(RectPlateGM):
@@ -398,16 +402,17 @@ class RoundPlateGM(FiniteFlatGM):
 		"""Inside the external radius and outside the internal one (if any)."""
 		return (Disc(self._Re),) + (() if self._Ri is None else (Hole(Disc(self._Ri, strict=True)),))
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		Ri = 0. if self._Ri is None else self._Ri
-		rs = N.sqrt(Ri**2 + N.random.uniform(size=n)*(self._Re**2 - Ri**2))
-		phis = N.random.uniform(0., 2.*N.pi, n)
-		points = N.vstack((rs*N.cos(phis), rs*N.sin(phis), N.zeros(n)))
-		return points, self._flat_normals(n), N.pi*(self._Re**2 - Ri**2)
+		rs = xp.sqrt(Ri**2 + xp.random.uniform(size=n)*(self._Re**2 - Ri**2))
+		phis = xp.random.uniform(0., 2.*N.pi, n)
+		points = xp.vstack((rs*xp.cos(phis), rs*xp.sin(phis), xp.zeros(n)))
+		return points, self._flat_normals(n, xp=xp), N.pi*(self._Re**2 - Ri**2)
 
 	def _on_surface(self, points):
+		xp = xp_of(points)
 		if self._clipping_is(RoundPlateGM):
-			return N.ones(points.shape[1], dtype=bool) # the annulus sampled is the surface
+			return xp.ones(points.shape[1], dtype=bool) # the annulus sampled is the surface
 		return FiniteFlatGM._on_surface(self, points)
 
 	def area(self):

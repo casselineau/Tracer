@@ -23,10 +23,10 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		"""The polygon, boundary included (see clipping.in_polygon())."""
 		return (Polygon(self.profile),)
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		xmin, ymin, xmax, ymax = self._polygon().bounds
-		points = N.vstack((N.random.uniform(xmin, xmax, n), N.random.uniform(ymin, ymax, n), N.zeros(n)))
-		return points, self._flat_normals(n), (xmax - xmin)*(ymax - ymin)
+		points = xp.vstack((xp.random.uniform(xmin, xmax, n), xp.random.uniform(ymin, ymax, n), xp.zeros(n)))
+		return points, self._flat_normals(n, xp=xp), (xmax - xmin)*(ymax - ymin)
 
 	def area(self):
 		if self._clipping_is(FlatSimplePolygonGM):

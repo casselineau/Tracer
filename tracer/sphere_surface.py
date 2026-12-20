@@ -48,11 +48,11 @@ class SphericalGM(QuadricGM):
 		C = (v**2).sum(axis=0) - self.get_radius()**2
 		return A, B, C
 
-	def _sample_parent(self, n):
-		phis = N.random.uniform(0., 2.*N.pi, n)
-		cos_ths = N.random.uniform(-1., 1., n)
-		sin_ths = N.sqrt(1. - cos_ths**2)
-		normals = N.vstack((sin_ths*N.cos(phis), sin_ths*N.sin(phis), cos_ths))
+	def _sample_parent(self, n, xp=N):
+		phis = xp.random.uniform(0., 2.*N.pi, n)
+		cos_ths = xp.random.uniform(-1., 1., n)
+		sin_ths = xp.sqrt(1. - cos_ths**2)
+		normals = xp.vstack((sin_ths*xp.cos(phis), sin_ths*xp.sin(phis), cos_ths))
 		return self._rad*normals, normals, 4.*N.pi*self._rad**2
 
 	def area(self):

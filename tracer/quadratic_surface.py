@@ -1,4 +1,5 @@
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.clipping import Rectangle
 from .quadric import QuadricGM
 
@@ -20,8 +21,9 @@ class FlatQuadricSurfaceGM(QuadricGM):
 
 	def _normals_local(self, hits, d):
 		"""Normal to the surface at the local hit points (partial derivatives)."""
-		return N.vstack((2.*hits[0]*self.a + self.c*hits[1] + self.d,
-			2.*hits[1]*self.b + self.c*hits[0] + self.e, -N.ones(hits.shape[1])))
+		xp = xp_of(hits)
+		return xp.vstack((2.*hits[0]*self.a + self.c*hits[1] + self.d,
+			2.*hits[1]*self.b + self.c*hits[0] + self.e, -xp.ones(hits.shape[1])))
  
 	
 	def get_ABC(self, v, d):

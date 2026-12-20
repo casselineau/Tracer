@@ -5,6 +5,7 @@
 # [2] http://en.wikipedia.org/wiki/Parabola
 
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.clipping import Slab, Rectangle, Hexagon, Transformed
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
@@ -40,7 +41,8 @@ class Paraboloid(QuadricGM):
 		
 	def _normals_local(self, hits, d):
 		"""Normal to the paraboloid at the local hit points (partial derivatives)."""
-		return N.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, -N.ones(hits.shape[1])))
+		xp = xp_of(hits)
+		return xp.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, -xp.ones(hits.shape[1])))
 
 class ParabolicDishGM(Paraboloid):
 	"""
@@ -264,7 +266,8 @@ class ParabolicCylinder(QuadricGM):
 		
 	def _normals_local(self, hits, d):
 		"""Normal to the parabolic cylinder at the local hit points (partial derivatives)."""
-		return N.vstack((2*hits[0]*self.a, N.zeros(hits.shape[1]), -N.ones(hits.shape[1])))
+		xp = xp_of(hits)
+		return xp.vstack((2*hits[0]*self.a, xp.zeros(hits.shape[1]), -xp.ones(hits.shape[1])))
 
 class ParabolicTroughGM(ParabolicCylinder):
 	"""

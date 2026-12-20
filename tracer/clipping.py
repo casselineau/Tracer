@@ -20,10 +20,12 @@ Boundaries: points on the boundary of a region are inside it unless strict=True.
 strict, so that its boundary stays on the surface.
 """
 import numpy as N
+from tracer.array_module import xp_of, to_numpy
 
 class Clip(object):
 	"""Base class: a region of the surface's local frame that keeps the hits inside it."""
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		raise NotImplementedError
 
 	def __repr__(self):
@@ -45,9 +47,10 @@ class Rectangle(Clip):
 		self.strict = bool(strict)
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		if self.center is not None:
 			x, y = x - self.center[0], y - self.center[1]
-		return _le(N.abs(x), self.half_width, self.strict) & _le(N.abs(y), self.half_height, self.strict)
+		return _le(xp.abs(x), self.half_width, self.strict) & _le(xp.abs(y), self.half_height, self.strict)
 
 class Disc(Clip):
 	"""(x - cx)**2 + (y - cy)**2 <= radius**2. center - (cx, cy), default the origin."""
@@ -57,6 +60,7 @@ class Disc(Clip):
 		self.strict = bool(strict)
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		if self.center is not None:
 			x, y = x - self.center[0], y - self.center[1]
 		return _le(x**2 + y**2, self.radius**2, self.strict)
@@ -70,8 +74,9 @@ class Slab(Clip):
 		self.strict = bool(strict)
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		c = (x, y, z)[self.axis]
-		keep = N.ones(N.shape(c), dtype=bool)
+		keep = xp.ones(N.shape(c), dtype=bool)
 		if self.low is not None:
 			keep &= _le(self.low, c, self.strict)
 		if self.high is not None:
@@ -84,6 +89,7 @@ class Polygon(Clip):
 		self.vertices = N.asarray(vertices, dtype=float)[:2]
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		return in_polygon(self.vertices, x, y)
 
 	def edges(self):
@@ -107,11 +113,12 @@ def in_polygon(profile, x, y):
 	exactly on an edge (zero cross product within the edge's box). The same arithmetic, edge by
 	edge, can be reproduced exactly in compiled kernels.
 	"""
-	x, y = N.asarray(x, dtype=float), N.asarray(y, dtype=float)
+	xp = xp_of(x, y)
+	x, y = xp.asarray(x, dtype=float), xp.asarray(y, dtype=float)
 	ax, ay = profile[0], profile[1]
-	bx, by = N.roll(ax, -1), N.roll(ay, -1)
-	inside = N.zeros(N.broadcast(x, y).shape, dtype=bool)
-	on_edge = N.zeros_like(inside)
+	bx, by = N.roll(ax, -1), N.roll(ay, -1) # the vertices: NumPy
+	inside = xp.zeros(xp.broadcast(x, y).shape, dtype=bool)
+	on_edge = xp.zeros_like(inside)
 	for k in range(profile.shape[1]):
 		x0, y0, x1, y1 = ax[k], ay[k], bx[k], by[k]
 		if (y0 > y1) or (y0 == y1 and x0 > x1): # same arithmetic for an edge in either direction
@@ -140,6 +147,7 @@ class Triangle(Clip):
 		return uw, uu, ww, uw**2 - uu*ww
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		u, w = self.u, self.w
 		uw, uu, ww, denom = self.constants()
 		pu = x*u[0] + y*u[1]
@@ -157,9 +165,10 @@ class Hexagon(Clip):
 		return N.sqrt(3)*self.radius/2., N.tan(N.pi/6.)
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		apothem, slope = self.constants()
-		abs_x = N.abs(x)
-		abs_y = N.abs(y)
+		abs_x = xp.abs(x)
+		abs_y = xp.abs(y)
 		return (abs_x <= apothem) & (abs_y <= self.radius - slope*abs_x)
 
 class Sector(Clip):
@@ -181,6 +190,7 @@ class Sector(Clip):
 			self.phi_max - self.phi_min > N.pi
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		c0, s0, c1, s1, wide = self.constants()
 		from_min = c0*y - s0*x # cross(edge min, p): >= 0 counterclockwise of the min edge
 		to_max = x*s1 - y*c1 # cross(p, edge max): >= 0 clockwise of the max edge
@@ -194,6 +204,7 @@ class Hole(Clip):
 		self.region = region
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		return ~self.region.inside(x, y, z, gm)
 
 class Transformed(Clip):
@@ -207,6 +218,7 @@ class Transformed(Clip):
 		self.offset = N.array(offset, dtype=float).reshape(3)
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		R, o = self.rotation, self.offset
 		px, py, pz = x + o[0], y + o[1], z + o[2]
 		return self.region.inside(R[0,0]*px + R[0,1]*py + R[0,2]*pz, R[1,0]*px + R[1,1]*py + R[1,2]*pz,
@@ -222,13 +234,17 @@ class Bounds(Clip):
 		self.shape = shape
 
 	def inside(self, x, y, z, gm=None):
+		xp = xp_of(x, y, z)
 		self.shape.transform_frame(gm._working_frame)
+		# boundary shapes test NumPy points: on the CPU
+		x, y, z = (to_numpy(a) for a in (x, y, z))
 		g = gm.to_global(N.stack(N.broadcast_arrays(x, y, z)).reshape(3, -1))
-		return self.shape.in_bounds(g.T).reshape(N.shape(x))
+		return xp.asarray(self.shape.in_bounds(g.T).reshape(N.shape(x)))
 
 def inside_all(clips, x, y, z, gm=None):
 	"""Hits kept by every clip (boolean array of the shape of x)."""
-	keep = N.ones(N.shape(x), dtype=bool)
+	xp = xp_of(x, y, z)
+	keep = xp.ones(N.shape(x), dtype=bool)
 	for c in clips:
 		keep &= c.inside(x, y, z, gm)
 	return keep

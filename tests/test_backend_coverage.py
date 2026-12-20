@@ -476,6 +476,45 @@ class TestOptics(CoverageCase):
 					N.testing.assert_array_equal(b.get_vertices(), a.get_vertices())
 					N.testing.assert_allclose(b.get_energy(), a.get_energy(), rtol=1e-11, atol=1e-13)
 
+@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+class TestGeometryOnGPUArrays(unittest.TestCase):
+	"""
+	The geometries' own methods (used outside the Warp kernel: emitters, sensors, NEE) on CuPy
+	arrays: the CPU values for local intersections, normals and apertures; samples on the surface.
+	"""
+	def test_geometries(self):
+		rng = N.random.default_rng(0)
+		n = 20000
+		for cls, factory in GEOMETRIES.items():
+			if factory is None:
+				continue
+			with self.subTest(geometry=cls.__name__):
+				gm = factory(1.)
+				gm._working_frame = N.eye(4)
+				v = rng.uniform(-1., 1., (3, n))
+				d = rng.normal(size=(3, n))
+				d /= N.sqrt((d**2).sum(axis=0))
+				t = gm._intersect_local(v, d)
+				t_gpu = cupy.asnumpy(gm._intersect_local(cupy.asarray(v), cupy.asarray(d)))
+				hit = N.isfinite(t)
+				N.testing.assert_array_equal(N.isfinite(t_gpu), hit)
+				N.testing.assert_allclose(t_gpu[hit], t[hit], rtol=1e-12, atol=1e-14)
+				p = v[:,hit] + t[hit]*d[:,hit]
+				N.testing.assert_allclose(cupy.asnumpy(gm._outward_normals(cupy.asarray(p))), gm._outward_normals(p),
+					rtol=1e-12, atol=1e-14)
+				if cls is CutSphereGM: # no area sampling (needs its bounding volume's frame)
+					continue
+				N.testing.assert_array_equal(cupy.asnumpy(gm._on_surface(cupy.asarray(p))), gm._on_surface(p))
+				try:
+					points, normals, area = gm.sample(5000, xp=cupy)
+				except NotImplementedError: # no area sampling for this class
+					continue
+				self.assertIsInstance(points, cupy.ndarray)
+				points = cupy.asnumpy(points)
+				self.assertTrue(gm._on_surface(points).all())
+				N.testing.assert_allclose((cupy.asnumpy(normals)**2).sum(axis=0), 1.)
+				self.assertEqual(area, gm.area())
+
 def gpu_model(model, kind):
 	"""True if optics_device='cuda' evaluates this model on the GPU for these rays."""
 	if isinstance(model, Refractor):

@@ -6,6 +6,7 @@
 import copy
 import numbers
 import numpy as N
+from tracer.array_module import xp_of
 
 class Nodes(object):
 	"""
@@ -390,9 +391,10 @@ class GeometryManager(object):
 	# if the dimensions change).
 	_area_estimate_samples = 1000000
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		"""
-		n uniform samples on a surface containing this one.
+		n uniform samples on a surface containing this one (xp: numpy, or cupy for samples drawn on
+		the GPU).
 
 		Returns points, normals (3 by n, local coordinates, unit normals pointing to the
 		local +z for flat surfaces and away from the axis or centre for quadrics) and the
@@ -410,7 +412,8 @@ class GeometryManager(object):
 
 	def _on_surface(self, points):
 		"""Which of the local points (3 by n) of the parent surface are on this surface."""
-		return N.ones(points.shape[1], dtype=bool)
+		xp = xp_of(points)
+		return xp.ones(points.shape[1], dtype=bool)
 
 	def area(self):
 		"""Area of the surface (estimated by rejection sampling if not known exactly)."""
@@ -420,7 +423,7 @@ class GeometryManager(object):
 			self._area_cache = parent_area*N.count_nonzero(self._on_surface(points))/float(n)
 		return self._area_cache
 
-	def sample(self, n):
+	def sample(self, n, xp=N):
 		"""
 		n points uniformly distributed on the surface.
 
@@ -432,15 +435,15 @@ class GeometryManager(object):
 		points, normals = [], []
 		got, tries = 0, 0
 		while got < n:
-			p, q, _ = self._sample_parent(max(2*(n - got), 64))
+			p, q, _ = self._sample_parent(max(2*(n - got), 64), xp=xp)
 			keep = self._on_surface(p)
 			points.append(p[:,keep])
 			normals.append(q[:,keep])
-			got += N.count_nonzero(keep)
+			got += int(xp.count_nonzero(keep))
 			tries += 1
 			if got == 0 and tries > 20:
 				raise ValueError("%s: no sample falls on the surface" % type(self).__name__)
-		return N.hstack(points)[:,:n], N.hstack(normals)[:,:n], self.area()
+		return xp.hstack(points)[:,:n], xp.hstack(normals)[:,:n], self.area()
 
 	def get_scene_graph(self, resolution=None, frame=None):
 		"""

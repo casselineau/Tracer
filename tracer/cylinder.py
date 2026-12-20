@@ -8,6 +8,7 @@ References:
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.clipping import Slab, Rectangle, Sector
 import logging
 
@@ -63,15 +64,16 @@ class FiniteCylinder(InfiniteCylinder):
 		sector = self._ang_range[0] > 0. or self._ang_range[1] < 2.*N.pi
 		return (Slab(2, -self._half_h, self._half_h),) + ((Sector(*self._ang_range),) if sector else ())
 
-	def _sample_parent(self, n):
-		phis = N.random.uniform(self._ang_range[0], self._ang_range[1], n)
-		points = N.vstack((self._R*N.cos(phis), self._R*N.sin(phis), N.random.uniform(-self._half_h, self._half_h, n)))
+	def _sample_parent(self, n, xp=N):
+		phis = xp.random.uniform(self._ang_range[0], self._ang_range[1], n)
+		points = xp.vstack((self._R*xp.cos(phis), self._R*xp.sin(phis), xp.random.uniform(-self._half_h, self._half_h, n)))
 		area = self._R*(self._ang_range[1] - self._ang_range[0])*2.*self._half_h
 		return points, self._unit_normals(points), area
 
 	def _on_surface(self, points):
+		xp = xp_of(points)
 		if self._clipping_is(FiniteCylinder):
-			return N.ones(points.shape[1], dtype=bool) # the parent is the surface
+			return xp.ones(points.shape[1], dtype=bool) # the parent is the surface
 		return InfiniteCylinder._on_surface(self, points)
 
 	def area(self):

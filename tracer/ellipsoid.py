@@ -1,4 +1,5 @@
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.clipping import Slab
 from .quadric import QuadricGM
 from .spatial_geometry import rotx, roty, rotz
@@ -31,7 +32,8 @@ class Ellipsoid(QuadricGM):
 		
 	def _normals_local(self, hits, d):
 		"""Normal to the ellipsoid at the local hit points (partial derivatives)."""
-		return N.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, 2*hits[2]*self.c))
+		xp = xp_of(hits)
+		return xp.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, 2*hits[2]*self.c))
 		
 class EllipsoidGM(Ellipsoid):
 	def __init__(self, a, b, c, xlim=None, ylim=None, zlim=None):
