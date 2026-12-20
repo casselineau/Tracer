@@ -187,6 +187,14 @@ class Reflector(object):
 		return ((not hit.hyperspectral or not getattr(self.distribution, 'spectral', False))
 			and all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals)))
 
+	def on_device_rays(self):
+		"""
+		True if this optics can take rays kept on the GPU (TracerEngine.ray_tracer) and give its
+		outgoing rays there: no medium, and all parts run on the GPU (rays without spectra).
+		"""
+		return getattr(self, 'medium', None) is None and \
+			all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals))
+
 	def __call__(self, geometry, rays, selector):
 		m = getattr(self, 'medium', None)
 		if m is None:
@@ -241,7 +249,7 @@ class Reflector(object):
 				up = xp.asarray(up)
 			proj = (hit.directions*(up[:,None] if up.ndim == 1 else up)).sum(axis=0) # per ray if several surfaces
 			factor = factor*(proj <= 0)
-		if hit is not host_hit:
+		if hit is not host_hit and xp_of(rays.get_vertices()) is N: # rays on the host: results there
 			directions, factor = to_numpy(directions), to_numpy(factor)
 		return rf.outgoing(host_hit, factor, vertices=geometry.get_intersection_points_global(), direction=directions)
 
@@ -752,6 +760,7 @@ class Accountant(ABC):
 		for attr, val in vars(self).items():
 			if isinstance(val, list) and len(val):
 				last = val[-1]
+				last = to_numpy(last) # records are kept on the host (rays kept on the GPU: one copy)
 				for k, other in enumerate(others):
 					getattr(other, attr).append(last[..., starts[k]:starts[k+1]])
 

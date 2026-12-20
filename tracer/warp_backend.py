@@ -707,6 +707,9 @@ class WarpClosestHit:
 			res = N.full(0, -1, dtype=int), N.zeros(0), self._has_always
 			return res + (N.zeros((3, 0)),) if normals else res
 		dev = self.device
+		from tracer.array_module import xp_of
+		if xp_of(bundle.get_vertices()) is not N:
+			return self._closest_hit_device(bundle, normals)
 		o = wp.array(N.ascontiguousarray(bundle.get_vertices().T), dtype=wp.vec3d, device=dev)
 		d = wp.array(N.ascontiguousarray(bundle.get_directions().T), dtype=wp.vec3d, device=dev)
 		out_s = wp.empty(n, dtype=wp.int32, device=dev)
@@ -717,3 +720,26 @@ class WarpClosestHit:
 			outputs=[out_s, out_t, out_n, any_box], device=dev)
 		res = out_s.numpy().astype(int), out_t.numpy(), bool(any_box.numpy()[0]) or self._has_always
 		return res + (out_n.numpy().T,) if normals else res
+
+	def _closest_hit_device(self, bundle, normals):
+		"""
+		closest_hit() of a bundle whose arrays are on the GPU (CuPy, on this search's device): read
+		in place, and the outputs are CuPy arrays (surf, t, normals) without leaving the GPU.
+		"""
+		import cupy
+		if not str(self.device).startswith('cuda'):
+			raise ValueError('Rays on the GPU need a search on the GPU, not %s' % self.device)
+		n = bundle.get_num_rays()
+		o = cupy.ascontiguousarray(bundle.get_vertices().T)
+		d = cupy.ascontiguousarray(bundle.get_directions().T)
+		out_s = cupy.empty(n, dtype=cupy.int32)
+		out_t = cupy.empty(n, dtype=cupy.float64)
+		out_n = cupy.empty((n if normals else 1, 3), dtype=cupy.float64)
+		any_box = cupy.zeros(1, dtype=cupy.int32)
+		cupy.cuda.get_current_stream().synchronize() # the inputs are written (Warp has its own stream)
+		wp.launch(closest_hit, dim=n, inputs=[wp.from_dlpack(o, dtype=wp.vec3d), wp.from_dlpack(d, dtype=wp.vec3d),
+			self._sc, self._kd, int(normals)], outputs=[wp.from_dlpack(out_s), wp.from_dlpack(out_t),
+			wp.from_dlpack(out_n, dtype=wp.vec3d), wp.from_dlpack(any_box)], device=self.device)
+		wp.synchronize_device(self.device)
+		res = out_s.astype(int), out_t, bool(any_box.get()[0]) or self._has_always
+		return res + (out_n.T,) if normals else res

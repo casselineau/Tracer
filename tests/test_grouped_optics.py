@@ -440,3 +440,101 @@ class TestGroupedTrace(unittest.TestCase):
 
 if __name__ == '__main__':
 	unittest.main()
+
+def FOG():
+	from tracer.media import Medium, HenyeyGreenstein
+	return Medium(1., attenuation=.05, scattering=HenyeyGreenstein(.04, .5))
+
+def media_scene():
+	"""
+	In a scattering medium (FOG): glass spheres sharing a refractive optics, plates sharing a diffuse
+	reflector seen through the medium, and a floor sharing a Lambertian receiver: the first two need
+	the host.
+	"""
+	from tracer.media import Medium, HenyeyGreenstein
+	from tracer.refraction import Refractor
+	glass, fog = Medium(1.5), FOG()
+	lens = oc.accounted(Refractor((fog, glass)), 'Location')
+	foggy = oc.accounted(oc.Reflector(oc.rf.Constant(.3), oc.rf.Diffuse(), medium=fog), 'Location')
+	floor = oc.accounted(oc.Reflector(oc.rf.Constant(.4), oc.rf.Diffuse(), medium=fog), 'Absorber')
+	rng = N.random.default_rng(8)
+	objs = [AssembledObject(Surface(RectPlateGM(10., 10.), floor), bounds=BoundaryBox([[-5., -5., -.1], [5., 5., .1]]),
+		transform=generate_transform(N.r_[1., 0., 0.], 0., N.c_[[0., 0., -3.5]]))]
+	for k in range(30):
+		pos = N.c_[[-3. + 1.2*(k % 6), -3. + 1.2*(k//6), rng.uniform(-1., 2.)]] # apart: no object inside another
+		if k % 2:
+			surf = Surface(SphericalGM(.4), oc.copy_optical_manager(lens))
+		else:
+			surf = Surface(RectPlateGM(.8, .8), oc.copy_optical_manager(foggy))
+		objs.append(AssembledObject(surf, bounds=BoundaryBox([[-.6]*3, [.6]*3]), transform=generate_transform(N.r_[0., 0., 1.], 0., pos)))
+	return Assembly(objects=objs)
+
+@unittest.skipUnless(HAVE_CUPY and warp is not None, 'needs CuPy, Warp and a CUDA GPU')
+class TestRaysOnDevice(unittest.TestCase):
+	"""
+	Rays kept on the GPU between bounces (TracerEngine.keep_rays_on_device): the same trees, records
+	and escaping rays as rays copied to the host at each bounce, with the same kernel and the same
+	optics and random numbers on the GPU. Groups whose optics or accountants need the host (different
+	accountants on one function, refraction, media) are processed there and their rays brought back.
+	"""
+	def run_both(self, asm, media=False, small=0):
+		import cupy
+		from tracer.warp_backend import WarpClosestHit
+		from tracer.media import Medium
+		calls = []
+		orig = TracerEngine._device_groups
+		def spy(self, *args):
+			calls.append(1)
+			return orig(self, *args)
+		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device
+		WarpClosestHit.SMALL = small # 0: every bounce on the GPU, whatever its size
+		TracerEngine._device_groups = spy
+		out = []
+		try:
+			for keep in (False, True):
+				TracerEngine.keep_rays_on_device = keep
+				escaped = []
+				def escape(b):
+					self.assertIs(type(b.get_energy()), N.ndarray)
+					escaped.append(b.get_energy().sum())
+				for s in asm.get_surfaces():
+					if hasattr(s.get_optics_manager(), 'reset'):
+						s.get_optics_manager().reset()
+				cupy.random.seed(2)
+				N.random.seed(5)
+				b = rays()
+				if media:
+					b.set_medium(FOG())
+				e = TracerEngine(asm, loglevel=logging.NOTSET)
+				with gpu_for_all_calls():
+					e.ray_tracer(b, reps=20, min_energy=1e-9, tree=True, accel=True, escape=escape,
+						backend='warp', device='cuda:0', optics_device='cuda')
+				records = [s.get_optics_manager().get_all_hits() if hasattr(s.get_optics_manager(), 'get_all_hits') else None
+					for s in asm.get_surfaces()]
+				out.append(((e.tree, records), escaped, len(calls)))
+				calls.clear()
+		finally:
+			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device = saved
+			TracerEngine._device_groups = orig
+		(host, esc_host, n_host), (dev, esc_dev, n_dev) = out
+		self.assertEqual(n_host, 0)
+		self.assertGreater(n_dev, 0) # the bounces ran with the rays on the GPU
+		for level in range(dev[0].num_bunds()):
+			self.assertIs(type(dev[0][level].get_vertices()), N.ndarray) # the tree is on the host
+		assert_same(self, host, dev)
+		N.testing.assert_array_equal(esc_dev, esc_host)
+		self.assertTrue(len(esc_dev))
+
+	def test_shared_and_own_optics(self):
+		"""Specular and Lambertian scenes: shared, unshared, one-sided, mixed accountants."""
+		for stochastic in (False, True):
+			with self.subTest(stochastic=stochastic):
+				self.run_both(scene(stochastic))
+
+	def test_back_to_host(self):
+		"""Bundles falling below WarpClosestHit.SMALL rays continue on the host."""
+		self.run_both(scene(True), small=15000)
+
+	def test_host_groups(self):
+		"""Refractive and media optics: processed on the host within a trace on the GPU."""
+		self.run_both(media_scene(), media=True)

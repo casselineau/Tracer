@@ -571,7 +571,8 @@ def outgoing(hit, factor, **props):
 	Outgoing bundle of the hitting rays with their energy (and spectra) scaled by factor.
 	props - other properties of the new bundle (vertices, direction, ...).
 	"""
-	factor = N.asarray(factor, dtype=float)
+	xp = xp_of(factor, hit.energy) # NumPy, or CuPy for rays kept on the GPU
+	factor = xp.asarray(factor, dtype=float)
 	rays, selector = hit.rays, hit.selector
 	if hit.hyperspectral and (factor.ndim == 2 or hit.refined):
 		spectra = hit.spectra*(factor if factor.ndim == 2 else N.broadcast_to(factor, (hit.n,)))

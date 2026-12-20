@@ -165,6 +165,20 @@ class RayBundle:
 				self.set_scat_coeff(N.zeros(n))
 			self.set_scat_coeff(medium.scat_coeff, sel)
 
+	def on(self, xp):
+		"""
+		A copy of this bundle with its per-ray arrays on the array module xp: numpy (host) or cupy
+		(GPU, see TracerEngine.ray_tracer: bundles kept on the GPU between bounces). The spectral
+		grid stays on the host.
+		"""
+		from tracer.array_module import to_numpy
+		move = to_numpy if xp is N else xp.asarray
+		vals = {}
+		for attr in self._check_attr:
+			v = getattr(self, attr, None)
+			vals[attr[1:]] = None if v is None else move(v)
+		return RayBundle(spectral_grid=self.spectral_grid, **vals)
+
 	def get_media(self, selector=None):
 		"""The media (tracer.media.Medium) of the rays, None for untagged rays (a list)."""
 		from tracer.media import Medium, tags_of
@@ -432,7 +446,8 @@ def _stack(bundles, attr, grid):
 	values = [_on_grid(b, attr, grid) for b in bundles] # resampled spectra are in double precision
 	if single:
 		values = [N.asarray(v, dtype=N.float32) for v in values]
-	return N.hstack(values)
+	from tracer.array_module import xp_of
+	return xp_of(*values).hstack(values)
 
 def _keep_dtype(old, new):
 	"""
@@ -455,7 +470,8 @@ def _default_properties(bundles):
 				if getattr(b, attr, None) is None and _num_rays(b) > 0:
 					if not b.has_property(prop):
 						b._create_property(prop, None)
-					b.__dict__[attr] = N.full(_num_rays(b), value, dtype=int)
+					from tracer.array_module import xp_of
+					b.__dict__[attr] = xp_of(b._vertices).full(_num_rays(b), value, dtype=int)
 
 def _num_rays(bundle):
 	v = getattr(bundle, '_vertices', None)
