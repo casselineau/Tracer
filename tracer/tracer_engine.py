@@ -36,7 +36,7 @@ class _HitsGeometry(object):
 				self._normals = batch_normals(self._geoms, self._counts, self._v, self._d, self._prm)
 			else:
 				self._normals = self._known_normals
-				missing = [k for k, ok in enumerate(self._known) if not ok and self._counts[k]]
+				missing = N.flatnonzero(~N.asarray(self._known, dtype=bool) & (N.asarray(self._counts) > 0)).tolist()
 				if missing:
 					starts = N.concatenate(([0], N.cumsum(self._counts)))
 					rays = N.concatenate([N.arange(starts[k], starts[k+1]) for k in missing])
@@ -50,6 +50,14 @@ class _HitsGeometry(object):
 	def up(self):
 		"""Up direction of the surface of each hit (3 by n)."""
 		return N.repeat(N.array([g.up() for g in self._geoms]).T, self._counts, axis=1)
+
+class _GroupPieces(object):
+	"""
+	The pieces of _device_groups (every surface hit in a group): keys - per surface hit, in surface
+	order, the key of its group; its outgoing rays are the next ones of its group's (see _surface_order).
+	"""
+	def __init__(self, keys):
+		self.keys = keys
 
 class _nothing(object):
 	"""A context doing nothing (for an optional GPU device context)."""
@@ -200,8 +208,10 @@ class TracerEngine():
 			else:
 				counts, rays = [len(h) for h in g['hits']], N.concatenate(g['rays'])
 			starts = N.concatenate(([0], N.cumsum(counts)))
-			opts = [surfaces[s].get_optics_manager() for s in members]
-			kinds = [tuple(type(a) for a in o.accountants) if isinstance(o, AccountedOptics) else () for o in opts]
+			info = self._surface_info(surfaces)
+			opts = [info['opts'][s] for s in members]
+			uniform = info['uniform'].get(id(g['model'])) # the accountant classes of all the function's surfaces, if the same
+			kinds = [uniform]*len(members) if uniform is not None else [info['kinds'][s] for s in members]
 			b, mins, kernel_normals = bundle, rays_mins, getattr(self, '_kernel_normals', None)
 			back = False # outgoing rays to bring back to the GPU
 			parent_of = None # for a group copied to the host: its rays' indices in bundle
@@ -224,7 +234,7 @@ class TracerEngine():
 					surfaces[s].register_hits(b)
 			v, d, prm = b.get_vertices()[:,rays], b.get_directions()[:,rays], mins[rays]
 			points = v + prm*d # as GeometryManager.select_rays
-			geoms = [surfaces[s].get_geometry_manager() for s in members]
+			geoms = [info['geoms'][s] for s in members]
 			if xp_of(rays) is N:
 				# Surface.select_rays, with the group's values. Not needed for groups processed with
 				# their rays on the GPU: their optics and accountants only see the group's geometry.
@@ -234,10 +244,10 @@ class TracerEngine():
 					geoms[k]._prm, geoms[k]._global = prm[sl], points[:,sl]
 			if self._want_normals:
 				hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points, kernel_normals[:,rays],
-					[self._kernel_supported[s] for s in members])
+					self._kernel_supported[members])
 			else:
 				hits_geom = _HitsGeometry(geoms, counts, v, d, prm, points)
-			hits_geom.surfaces = [surfaces[s] for s in members]
+			hits_geom.surfaces = [info['surfaces'][s] for s in members]
 			if self._optics_xp is not None and (xp_of(rays) is not N or len(rays) >= self.optics_gpu_min):
 				hits_geom.xp = self._optics_xp # optics parts evaluated on the GPU (see Reflector)
 				with self._optics_gpu:
@@ -267,6 +277,7 @@ class TracerEngine():
 			if xp_of(rays) is N: # (groups with their rays on the GPU keep nothing on the surfaces)
 				for s in members:
 					surfaces[s].done()
+				self._unframe(members)
 			if parent_of is not None: # parents: from the group's copy to bundle
 				outg.set_parents(parent_of[to_numpy(outg.get_parents())])
 			if back:
@@ -322,23 +333,26 @@ class TracerEngine():
 		order = xp.argsort(key)
 		counts = to_numpy(xp.bincount(front_surf + 1, minlength=nsurfs + 1))[1:]
 		hit = N.flatnonzero(counts)
-		made, pos, place = [], 0, {}
-		for gi in N.unique(index[hit]):
-			members = hit[index[hit] == gi]
+		# no bundle kept on the surfaces (groups processed on the host register their copy): their
+		# geometries' working frames only, once per trace (see _unframe)
+		need = hit[~self._framed[hit]]
+		for s in need.tolist():
+			surfaces[s].register_frame()
+		self._framed[need] = True
+		gi_of_hit = index[hit]
+		made, pos = [], 0
+		for gi in N.unique(gi_of_hit):
+			members = hit[gi_of_hit == gi]
 			c = counts[members]
 			model = models[gi]
-			made.append((members[0], id(model), {'model': model, 'surfaces': list(members), 'counts': list(c),
+			made.append((members[0], id(model), {'model': model, 'surfaces': members.tolist(), 'counts': c,
 				'rays': order[pos:pos + c.sum()]}))
 			pos += c.sum()
-			for k, s in enumerate(members):
-				place[s] = (id(model), k)
-				# no bundle kept on the surfaces (groups processed on the host register their copy)
-				surfaces[s].register_frame()
 		# Processed in the order of their first surface hit, as ray_tracer's surface loop does (the
 		# order in which they draw random numbers).
 		groups = dict((key, g) for _, key, g in sorted(made, key=lambda x: x[0]))
-		pieces = [(('group',) + place[s], None) for s in hit]
-		return groups, pieces
+		keys = N.array([id(m) for m in models], dtype=object)
+		return groups, _GroupPieces(keys[gi_of_hit])
 
 	@staticmethod
 	def _surface_order(full, weak, record, groups, pieces):
@@ -349,18 +363,55 @@ class TracerEngine():
 			for the k-th surface of a group.
 		"""
 		starts = N.concatenate(([0], N.cumsum([r.get_num_rays() for r in record])))
-		next_ray = dict((key, starts[g['record']]) for key, g in groups.items())
-		order = []
-		for where, count in pieces:
-			if isinstance(where, tuple):
-				count = groups[where[1]]['out_counts'][where[2]]
-				first = next_ray[where[1]]
-				next_ray[where[1]] = first + count
-			else:
-				first = starts[where]
-			order.append(N.arange(first, first + count))
-		order = N.concatenate(order)
+		if isinstance(pieces, _GroupPieces): # every surface in a group (_device_groups)
+			first = N.empty(len(pieces.keys), dtype=int)
+			count = N.empty(len(pieces.keys), dtype=int)
+			for key, g in groups.items():
+				sel = N.flatnonzero(pieces.keys == key) # the group's surfaces, in order
+				c = g['out_counts']
+				count[sel] = c
+				first[sel] = starts[g['record']] + N.cumsum(c) - c
+		else:
+			next_ray = dict((key, starts[g['record']]) for key, g in groups.items())
+			first, count = [], []
+			for where, n in pieces:
+				if isinstance(where, tuple):
+					n = groups[where[1]]['out_counts'][where[2]]
+					f = next_ray[where[1]]
+					next_ray[where[1]] = f + n
+				else:
+					f = starts[where]
+				first.append(f)
+				count.append(n)
+			first, count = N.asarray(first, dtype=int), N.asarray(count, dtype=int)
+		order = N.repeat(first - (N.cumsum(count) - count), count) + N.arange(int(count.sum()))
 		return full.inherit(order), weak[order]
+
+	def _surface_info(self, surfaces):
+		"""
+		Per-surface lookups of this trace (fixed during it): optics managers, accountant classes,
+		geometry managers, the surfaces; and per shared optical function (id), the accountant classes
+		of all its surfaces when they are the same.
+		"""
+		info = self._surf_info
+		if info is None:
+			opts = [s.get_optics_manager() for s in surfaces]
+			kinds = [tuple(type(a) for a in o.accountants) if isinstance(o, AccountedOptics) else () for o in opts]
+			uniform, mixed = {}, set()
+			for m, k in zip(self._group_of, kinds):
+				f = id(m)
+				if uniform.setdefault(f, k) != k:
+					mixed.add(f)
+			for f in mixed:
+				del uniform[f]
+			info = self._surf_info = {'opts': opts, 'kinds': kinds, 'uniform': uniform, 'surfaces': list(surfaces),
+				'geoms': [s.get_geometry_manager() for s in surfaces]}
+		return info
+
+	def _unframe(self, idx):
+		"""Surfaces idx were done(): their working frames to register again (see _device_groups)."""
+		if getattr(self, '_framed', None) is not None:
+			self._framed[idx] = False
 
 	def _kd_key(self, accel, kwargs):
 		"""
@@ -590,6 +641,9 @@ class TracerEngine():
 			dev = wp.get_device(compiled.device)
 			device_rays = dev.is_cuda and dev.ordinal == self._optics_gpu.id
 		self._group_index = None
+		self._surf_info = None
+		self._group_of = group_of if accel and group_optics else [None]*num_surfs
+		self._framed = N.zeros(num_surfs, dtype=bool) # surfaces with their working frame registered (_device_groups)
 		self.host_groups = 0 # group calls of this trace processed on the host with the rays on the GPU (optics)
 		self.small_groups = 0 # ... and those with too few hits (device_group_min)
 		last_full = concatenate_rays([])
@@ -651,6 +705,7 @@ class TracerEngine():
 				intersections = (front_surf if rel is None else front_surf[rel]) == surf_idx # -1 are excluded automagically here
 				if not intersections.any():
 					surfaces[surf_idx].done()
+					self._framed[surf_idx] = False
 					continue
 					
 				hits = N.flatnonzero(intersections)
@@ -678,6 +733,7 @@ class TracerEngine():
 				delete = new_outg.get_energy() <= min_energy
 				weak_ray_pos.append(delete)
 				surfaces[surf_idx].done()
+				self._framed[surf_idx] = False
 
 				if not accel:
 					# Legacy object-driven relevancy works on the culled bundle of this surface:
