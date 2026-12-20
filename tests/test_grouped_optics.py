@@ -359,5 +359,22 @@ class TestGroupedTrace(unittest.TestCase):
 			for (a, b_) in zip(*stats):
 				self.assertLess(abs(a.mean() - b_.mean()), 5.*N.hypot(a.std(), b_.std())/N.sqrt(nr) + 1e-12, name)
 
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_brdf_values(self):
+		"""BRDF values (tables through cupyx.scipy's interpolator, Cook-Torrance): the CPU values on the GPU."""
+		import cupy
+		from tracer import brdf
+		rng = N.random.default_rng(8)
+		n = 5000
+		ti, tr, ph, wl = rng.uniform(0., 1.5, n), rng.uniform(0., 1.5, n), rng.uniform(-6., 6., n), rng.uniform(400., 1000., n)
+		ct = brdf.CookTorranceBRDF(m=1.5 + 3j, alpha=.3, R_lam=.1)
+		g = (N.radians(N.arange(0., 90., 10.)), N.radians(N.linspace(0., 90., 19)), N.radians(N.linspace(0., 180., 19)))
+		grey = brdf.BRDFTable.from_model(ct, *g)
+		spec = brdf.BRDFTable.from_model(lambda a, b, c, wavelength: (1. + 1e-3*wavelength)*N.cos(b) + 0.*a, *g,
+			wavelengths=N.r_[400., 700., 1000.])
+		for f, args in ((ct.evaluate, (ti, tr, ph)), (grey.evaluate, (ti, tr, ph)), (spec.evaluate, (ti, tr, ph, wl)),
+				(grey.DHR, (ti,)), (spec.DHR, (ti, wl))):
+			N.testing.assert_allclose(cupy.asnumpy(f(*[cupy.asarray(a) for a in args])), f(*args), rtol=1e-12, atol=1e-15)
+
 if __name__ == '__main__':
 	unittest.main()

@@ -127,21 +127,24 @@ class CookTorranceBRDF(object):
 			return self.G1(cos_i, alpha)*self.G1(cos_o, alpha)
 		return 1./(1. + self.Lambda(cos_i, alpha) + self.Lambda(cos_o, alpha))
 
+	xp_generic = True # evaluate runs on NumPy or CuPy arrays (e.g. as the exact BRDF of a table on the GPU)
+
 	def evaluate(self, theta_i, theta_r, phi, wavelength=None):
 		"""BRDF value (1/sr), arguments broadcast together (see the module's angular convention)."""
-		theta_i, theta_r, phi = N.broadcast_arrays(*[N.asarray(a, dtype=float) for a in (theta_i, theta_r, phi)])
+		xp = xp_of(theta_i, theta_r, phi, wavelength)
+		theta_i, theta_r, phi = xp.broadcast_arrays(*[xp.asarray(a, dtype=float) for a in (theta_i, theta_r, phi)])
 		if wavelength is not None:
-			theta_i, theta_r, phi, wavelength = N.broadcast_arrays(theta_i, theta_r, phi, wavelength)
+			theta_i, theta_r, phi, wavelength = xp.broadcast_arrays(theta_i, theta_r, phi, xp.asarray(wavelength))
 		alpha = self.alphas(theta_i)
-		w_i = N.array([N.sin(theta_i), N.zeros(theta_i.shape), N.cos(theta_i)])
-		w_o = N.array([N.sin(theta_r)*N.cos(phi), N.sin(theta_r)*N.sin(phi), N.cos(theta_r)])
+		w_i = xp.array([xp.sin(theta_i), xp.zeros(theta_i.shape), xp.cos(theta_i)])
+		w_o = xp.array([xp.sin(theta_r)*xp.cos(phi), xp.sin(theta_r)*xp.sin(phi), xp.cos(theta_r)])
 		h = w_i + w_o
-		h = h/N.sqrt(N.sum(h**2, axis=0))
+		h = h/xp.sqrt(xp.sum(h**2, axis=0))
 		cos_i, cos_o = w_i[2], w_o[2]
 		valid = (cos_i > 0.) & (cos_o > 0.)
-		cos_i, cos_o = N.where(valid, cos_i, 1.), N.where(valid, cos_o, 1.)
-		spec = self.D(h[2], alpha)*self.fresnel(N.sum(w_i*h, axis=0), wavelength)*self.G2(cos_i, cos_o, alpha)/(4.*cos_i*cos_o)
-		return N.where(valid, spec + self.R_lam/N.pi, 0.)
+		cos_i, cos_o = xp.where(valid, cos_i, 1.), xp.where(valid, cos_o, 1.)
+		spec = self.D(h[2], alpha)*self.fresnel(xp.sum(w_i*h, axis=0), wavelength)*self.G2(cos_i, cos_o, alpha)/(4.*cos_i*cos_o)
+		return xp.where(valid, spec + self.R_lam/N.pi, 0.)
 
 	def DHR(self, theta_i, wavelength=None, n_theta=400, n_phi=400):
 		"""Directional-hemispherical reflectance by Gauss-Legendre quadrature (reference values)."""
@@ -460,33 +463,49 @@ class BRDFTable(object):
 			return tab
 		return dict((k, v if k == 'L' else device_copy(self, k, v, xp)) for k, v in tab.items())
 
+	@staticmethod
+	def _interpolator(xp):
+		"""RegularGridInterpolator of SciPy (NumPy arrays) or of cupyx.scipy (CuPy arrays)."""
+		if xp is N:
+			from scipy.interpolate import RegularGridInterpolator
+		else:
+			from cupyx.scipy.interpolate import RegularGridInterpolator
+		return RegularGridInterpolator
+
+	xp_generic = True # DHR and evaluate run on NumPy or CuPy arrays (e.g. as an exact BRDF on the GPU)
+
 	def DHR(self, theta_i, wavelength=None):
 		"""Directional-hemispherical reflectance of the interpolated table (exact)."""
-		C = self.tables['C'].reshape(len(self.thetas_i), self.tables['L'], -1)[...,-1]
-		theta_i = N.clip(theta_i, self.thetas_i[0], self.thetas_i[-1])
+		xp = xp_of(theta_i, wavelength)
+		on = lambda name, a: device_copy(self, name, a, xp)
+		C = on('C_DHR', self.tables['C'].reshape(len(self.thetas_i), self.tables['L'], -1)[...,-1].copy()) if xp is not N \
+			else self.tables['C'].reshape(len(self.thetas_i), self.tables['L'], -1)[...,-1]
+		theta_i = xp.clip(theta_i, self.thetas_i[0], self.thetas_i[-1])
 		if self.wavelengths is None:
-			return N.interp(theta_i, self.thetas_i, C[:,0])
-		from scipy.interpolate import RegularGridInterpolator
-		wavelength = N.clip(wavelength, self.wavelengths[0], self.wavelengths[-1])
-		theta_i, wavelength = N.broadcast_arrays(theta_i, wavelength)
-		return RegularGridInterpolator((self.thetas_i, self.wavelengths), C)(N.array([theta_i.ravel(), wavelength.ravel()]).T).reshape(theta_i.shape)
+			return xp.interp(theta_i, on('thetas_i', self.thetas_i), C[:,0])
+		wavelength = xp.clip(xp.asarray(wavelength), self.wavelengths[0], self.wavelengths[-1])
+		theta_i, wavelength = xp.broadcast_arrays(theta_i, wavelength)
+		grid = (on('thetas_i', self.thetas_i), on('wavelengths', self.wavelengths))
+		return self._interpolator(xp)(grid, C)(xp.array([theta_i.ravel(), wavelength.ravel()]).T).reshape(theta_i.shape)
 
 	def evaluate(self, theta_i, theta_r, phi, wavelength=None):
 		"""Interpolated BRDF value (arguments broadcast together)."""
-		from scipy.interpolate import RegularGridInterpolator
-		phi = N.mod(phi, 2.*N.pi)
+		xp = xp_of(theta_i, theta_r, phi, wavelength)
+		on = lambda name, a: device_copy(self, name, a, xp)
+		theta_i, theta_r, phi = (xp.asarray(a) for a in (theta_i, theta_r, phi))
+		phi = xp.mod(phi, 2.*N.pi)
 		if self.mirror == 2.:
-			phi = N.where(phi > N.pi, 2.*N.pi - phi, phi)
-		theta_i = N.clip(theta_i, self.thetas_i[0], self.thetas_i[-1])
-		f = N.moveaxis(self.f, 1, 3)
+			phi = xp.where(phi > N.pi, 2.*N.pi - phi, phi)
+		theta_i = xp.clip(theta_i, self.thetas_i[0], self.thetas_i[-1])
+		f = xp.moveaxis(on('f', self.f), 1, 3)
 		if self.wavelengths is None:
-			args = N.broadcast_arrays(theta_i, theta_r, phi)
-			grid = (self.thetas_i, self.thetas_r, self.phis)
+			args = xp.broadcast_arrays(theta_i, theta_r, phi)
+			grid = (on('thetas_i', self.thetas_i), on('thetas_r', self.thetas_r), on('phis', self.phis))
 			f = f[...,0]
 		else:
-			args = N.broadcast_arrays(theta_i, theta_r, phi, N.clip(wavelength, self.wavelengths[0], self.wavelengths[-1]))
-			grid = (self.thetas_i, self.thetas_r, self.phis, self.wavelengths)
-		return RegularGridInterpolator(grid, f)(N.array([a.ravel() for a in args]).T).reshape(args[0].shape)
+			args = xp.broadcast_arrays(theta_i, theta_r, phi, xp.clip(xp.asarray(wavelength), self.wavelengths[0], self.wavelengths[-1]))
+			grid = (on('thetas_i', self.thetas_i), on('thetas_r', self.thetas_r), on('phis', self.phis), on('wavelengths', self.wavelengths))
+		return self._interpolator(xp)(grid, f)(xp.array([a.ravel() for a in args]).T).reshape(args[0].shape)
 
 	# Sampling ----------------------------------------------------------------------------------
 
