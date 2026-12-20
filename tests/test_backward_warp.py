@@ -67,6 +67,36 @@ class TestBackwardWarp(unittest.TestCase):
 				reps=10, backend=backend, device=device).values
 		self.same(run)
 
+	def test_shadow_rays_through_panes(self):
+		"""
+		Next-event estimation through stacks of filter panes (pass-through surfaces, one search per
+		pane crossed): 3 and 12 panes, and beyond nee.MAX_PASSES (70: blocked) - the NumPy results
+		exactly.
+		"""
+		from tracer import reflectance as rf
+		from tracer.backward import backward_trace
+		grid = N.linspace(400e-9, 700e-9, 5)
+		for panes in (3, 12, 70):
+			lamp = Surface(RoundPlateGM(.5), oc.LambertianReceiver(1.), location=N.r_[0., 0., 3.])
+			receiver = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(1.))
+			objs = [AssembledObject(surfs=[lamp], bounds=[BoundaryBox([[-.6, -.6, 2.9], [.6, .6, 3.1]])]),
+				AssembledObject(surfs=[receiver], bounds=[BoundaryBox([[-.6, -.6, -.1], [.6, .6, .1]])])]
+			filt = oc.Filter(rf.Spectral(N.r_[400e-9, 700e-9], N.r_[.01, .05]))
+			for z in N.linspace(.5, 2.5, panes):
+				objs.append(AssembledObject(surfs=[Surface(RectPlateGM(3., 3.), filt, location=N.r_[0., 0., z])],
+					bounds=[BoundaryBox([[-1.6, -1.6, z - .01], [1.6, 1.6, z + .01]])]))
+			engine = TracerEngine(Assembly(objects=objs))
+			ems = [SurfaceEmitter(lamp, exitance=1000., side='back'), PointEmitter(N.r_[.3, .2, 2.8], 50.)]
+			def run(backend, device):
+				N.random.seed(45)
+				return backward_trace(engine, SurfaceSensor(receiver, 3000, side='front', spectral_grid=grid), ems,
+					nee=True, accel=True, reps=3, backend=backend, device=device).spectral
+			with self.subTest(panes=panes):
+				if panes == 70:
+					run_ = run
+					run = lambda b, d: (self.assertEqual(N.abs(run_(b, d)).sum(), 0.), N.zeros(1))[1] + 1.
+				self.same(run)
+
 	def test_kernel_used(self):
 		"""During a warp trace, the shadow rays go through the trace's compiled search."""
 		asm, lamp, receiver = occluders_scene()
