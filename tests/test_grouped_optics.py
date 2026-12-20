@@ -749,6 +749,20 @@ class TestRaysOnDevice(unittest.TestCase):
 				# arccos near normal incidence (angular absorptance) amplifies the rounding of cos
 				self.exact_both(asm, hrays, rtol=1e-9)
 
+	def test_bifacial(self):
+		"""BiFacial plates (accounted optics on each side) with the rays on the GPU: the same records to rounding."""
+		rng = N.random.default_rng(11)
+		objs = []
+		for k in range(40):
+			axis = rng.normal(size=3)
+			front = oc.LambertianReceiver(.4)
+			back = oc.accounted(oc.Reflector(oc.rf.Constant(.3), oc.rf.Specular()), 'Location', 'Absorber')
+			objs.append(AssembledObject(Surface(RectPlateGM(1., 1.), oc.BiFacial(front, back)),
+				bounds=BoundaryBox([[-.8]*3, [.8]*3]),
+				transform=generate_transform(axis/N.linalg.norm(axis), rng.uniform(0., N.pi), N.c_[rng.uniform(-2.5, 2.5, 3)])))
+		self.assertTrue(objs[0].get_surfaces()[0].get_optics_manager().on_device_rays())
+		self.exact_both(Assembly(objects=objs), rays, rtol=1e-12)
+
 	def test_host_groups(self):
 		"""A function shared with different accountants: processed on the host, its rays brought back."""
 		self.run_both(scene())

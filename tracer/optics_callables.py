@@ -1186,15 +1186,47 @@ class BiFacial(object):
 		self.OpticsCallable_front = OpticsCallable_front
 		self.OpticsCallable_back = OpticsCallable_back
 
-	def __call__(self, geometry, rays, selector):
+	@staticmethod
+	def _side_on_device(optics, hyperspectral):
+		"""A side's optics takes rays kept on the GPU, its accountants (if any) recording them as grouped optics do."""
+		if isinstance(optics, AccountedOptics):
+			return type(optics).__call__ is AccountedOptics.__call__ and all(a.splittable for a in optics.accountants) \
+				and getattr(optics._opt, 'on_device_rays', lambda h=False: False)(hyperspectral)
+		return getattr(optics, 'on_device_rays', lambda h=False: False)(hyperspectral)
 
-		proj = N.around(N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis=0), decimals=6)
+	def on_device_rays(self, hyperspectral=False):
+		"""
+		True if both sides' optics take rays kept on the GPU (TracerEngine.ray_tracer): the rays of each
+		side processed there, the accountants' records on the host.
+		"""
+		return all(self._side_on_device(o, hyperspectral) for o in (self.OpticsCallable_front, self.OpticsCallable_back))
+
+	@staticmethod
+	def _call_side(optics, geometry, rays, selector):
+		if xp_of(selector) is N or not isinstance(optics, AccountedOptics):
+			return optics(geometry, rays, selector)
+		# Rays on the GPU: the optical function there; each accountant counts the hits as for grouped
+		# optics (once, on the GPU arrays) and gives its record to the side's accountant (on the host).
+		outg = optics._opt(geometry, rays, selector)
+		extras = optics_extras(optics._opt, optics.accountants)
+		for acc in optics.accountants:
+			tmp = type(acc)()
+			tmp.count(geometry=geometry, rays=rays, selector=selector, new_bundle=outg,
+				**dict((v, extras[v]) for v in acc.extra if v in extras))
+			tmp.split([acc], N.r_[0, outg.get_num_rays() if acc.per == 'outgoing' else len(selector)])
+		return outg
+
+	def __call__(self, geometry, rays, selector):
+		xp = xp_of(selector) # rays kept on the GPU: processed there
+		up = xp.asarray(geometry.up())
+		d = rays.get_directions(selector)
+		proj = xp.around(xp.sum(d*(up[:,None] if up.ndim == 1 else up), axis=0), decimals=6)
 		back = proj > 0.
 		outg = []
 		for side, optics_side in ((back, self.OpticsCallable_back), (~back, self.OpticsCallable_front)):
 			if side.any():
-				idx = N.flatnonzero(side)
-				outg.append(optics_side(_GeometrySubset(geometry, idx), rays, selector[idx]))
+				idx = xp.flatnonzero(side)
+				outg.append(self._call_side(optics_side, _GeometrySubset(geometry, idx), rays, selector[idx]))
 
 		if len(outg)>1:
 			outg = ray_bundle.concatenate_rays(outg)
