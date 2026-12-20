@@ -118,14 +118,36 @@ class TestAreaSampling(unittest.TestCase):
 		trough = (N.sqrt(1. + k**2) + N.arcsinh(k)/k)*3.
 		e = N.sqrt(1. - .5**2) # prolate spheroid, semi axes .5, .5, 1
 		spheroid = 2.*N.pi*.5**2*(1. + 1./(.5*e)*N.arcsin(e))
+		from scipy.integrate import dblquad
+		from tracer.area_sampling import gauss_legendre_area
+		from tracer.boundary_shape import BoundaryPlane
+		def graph_area(element, w, h): # independent quadrature of an area element over a rectangle
+			return gauss_legendre_area(element, [(-w, w, lambda x: N.full(x.shape, -h), lambda x: N.full(x.shape, h))])
+		def quadric_area(a, b, c, d, e):
+			return graph_area(lambda x, y: N.sqrt(1. + (2*a*x + c*y + d)**2 + (2*b*y + c*x + e)**2), 1., .5)
+		def dish_element(f):
+			return lambda x, y: N.sqrt(1. + (x**2 + y**2)/(4.*f**2))
+		ap = N.sqrt(3.)/2.
+		hexagon = gauss_legendre_area(dish_element(.6), [(-ap, 0., lambda x: -(1. + x/N.sqrt(3.)), lambda x: 1. + x/N.sqrt(3.)),
+			(0., ap, lambda x: -(1. - x/N.sqrt(3.)), lambda x: 1. - x/N.sqrt(3.))])
+		band = dblquad(lambda phi, u: N.sqrt((1. - u**2)*.25*((2.*N.cos(phi))**2 + N.sin(phi)**2) + (2.*u)**2),
+			-.4, 1., 0., 2.*N.pi, epsabs=0., epsrel=1e-13)[0] # semi-axes 1, 2, .5 cut at z = -.2, .5
+		quadrics = [dict(a=.3, b=-.2, c=.4, d=.1, e=.2, f=.1), dict(a=.5, b=0., c=0., d=.2, e=.3, f=0.),
+			dict(a=1., b=-1e-12, c=1e-9, d=3., e=2., f=0.), dict(a=.3, b=.2, c=.1, d=30., e=-20., f=0.),
+			dict(a=0., b=0., c=0., d=.3, e=.4, f=1.)]
 		cases = [(TriangularFace(N.array([[1., .2], [.3, 1.5], [0, 0]])), .72, 60),
 			(ParabolicDishGM(2.*R, f), dish, 200), (HexagonalParabolicDishGM(2., 1e6), 1.5*N.sqrt(3.), 100),
-			(RectangularParabolicDishGM(1.5, 2., .7), None, 200), (ParabolicTroughGM(2., .5, 3.), trough, 200),
+			(HexagonalParabolicDishGM(2., .6), hexagon, 200),
+			(RectangularParabolicDishGM(1.5, 2., .7), graph_area(dish_element(.7), .75, 1.), 200),
+			(ParabolicTroughGM(2., .5, 3.), trough, 200),
 			(EllipsoidGM(.5, .5, 1.), spheroid, 200), (EllipsoidGM(2., 2., 2.), 16.*N.pi, 100),
-			(EllipsoidGM(1., 2., .5, zlim=[-.2, .5]), None, 200),
-			(RectFlatQuadricSurfaceGM(2., 1., a=0., b=0., c=0., d=.3, e=.4, f=1.), 2.*N.sqrt(1.25), 20),
-			(RectFlatQuadricSurfaceGM(2., 1., a=.3, b=-.2, c=.4, d=.1, e=.2, f=.1), None, 200),
-			(CutSphereGM(1., BoundarySphere(N.r_[0., 0., .8], .9)), None, None)]
+			(EllipsoidGM(1., 1., 1., zlim=[-.3, .5]), 2.*N.pi*.8, None),
+			(EllipsoidGM(1., 2., .5, zlim=[-.2, .5]), band, None), # its mesh ignores truncations
+			(EllipsoidGM(1., 2., .5, xlim=[-.5, .9], ylim=[-1., 1.5]), None, None)] + \
+			[(RectFlatQuadricSurfaceGM(2., 1., **q), quadric_area(*(q[k] for k in 'abcde')), 200) for q in quadrics] + \
+			[(CutSphereGM(1., BoundarySphere(N.r_[0., 0., .8], .9)), 2.*N.pi*(1. - (1. + .64 - .81)/1.6), None),
+			(CutSphereGM(1., BoundaryPlane(N.r_[0., 0., .3])), 2.*N.pi*.7, None),
+			(CutSphereGM(1., BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])), None, None)]
 		N.random.seed(3)
 		n = 400000
 		for g, area, res in cases:
@@ -134,6 +156,7 @@ class TestAreaSampling(unittest.TestCase):
 			p, q, a = g.sample(n)
 			if area is not None:
 				self.assertAlmostEqual(a, area, delta=area*1e-12, msg=name)
+				self.assertEqual(a, g.area())
 			self.assertTrue(g._on_surface(p).all(), name)
 			N.testing.assert_allclose(N.sum(q**2, axis=0), 1.)
 			prm = g._intersect_local(p + 1e-3*q, -q)
@@ -153,6 +176,27 @@ class TestAreaSampling(unittest.TestCase):
 			for m, mesh in ((p, m1/total), (p**2, m2/total)):
 				dev = N.abs(m.mean(axis=1) - mesh)/N.maximum(m.std(axis=1)/N.sqrt(n), 1e-12)
 				self.assertLess(dev.max(), 5., name)
+
+	def test_cut_sphere_frame(self):
+		"""
+		A cut sphere's samples follow its surface frame: a BoundaryBox clips with the global box, so
+		the kept part depends on the rotation; spherical and plane volumes move with the surface.
+		"""
+		from tracer.sphere_surface import CutSphereGM
+		from tracer.boundary_shape import BoundarySphere, BoundaryPlane
+		from tracer.spatial_geometry import general_axis_rotation
+		rot = general_axis_rotation(N.r_[1., 2., .5]/N.linalg.norm([1., 2., .5]), .7)
+		N.random.seed(4)
+		for b in (BoundarySphere(N.r_[.3, -.2, .6], .9), BoundaryPlane(N.r_[0., 0., .3], rotation=general_axis_rotation(N.r_[1., 0., 0.], .4)),
+				BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])):
+			s = Surface(CutSphereGM(1., b), oc.Reflective(0.), location=N.r_[1., 2., 3.], rotation=rot)
+			p, _, a = s.sample(100000)
+			local = N.dot(rot.T, p - N.c_[[1., 2., 3.]])
+			self.assertTrue(s._geom._on_surface(local).all()) # by the trace's own clip, in this frame
+			u = N.random.normal(size=(3, 1000000))
+			u /= N.sqrt(N.sum(u**2, axis=0))
+			frac = s._geom._on_surface(u).mean()
+			self.assertAlmostEqual(a, 4.*N.pi*frac, delta=4.*N.pi*5.*N.sqrt(frac*(1. - frac)/1e6))
 
 	def test_surface_global(self):
 		s = Surface(RectPlateGM(1., 1.), oc.Reflective(0.), location=N.r_[0., 0., 2.], rotation=rotx(N.pi/2.)[:3,:3])

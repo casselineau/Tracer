@@ -80,6 +80,79 @@ class EllipsoidGM(Ellipsoid):
 		if not self.truncated:
 			return ()
 		return tuple(Slab(axis, lim[0], lim[1]) for axis, lim in enumerate((self.xlim, self.ylim, self.zlim)) if lim is not None)
+
+	def _bands(self):
+		"""(axis, u0, u1) of each truncating limit: the kept band lim/semi-axis of [-1, 1]."""
+		out = []
+		for k, (lim, S) in enumerate(zip((self.xlim, self.ylim, self.zlim), self._semi_axes())):
+			u0, u1 = max(lim[0]/S, -1.), min(lim[1]/S, 1.)
+			if u0 > -1. or u1 < 1.:
+				out.append((k, u0, u1))
+		return out
+
+	def _band(self):
+		"""The band to sample (the narrowest), with the semi-axes (P, Q, S) of its parametrisation."""
+		bands = self._bands()
+		if not bands:
+			return None
+		k, u0, u1 = min(bands, key=lambda b: b[2] - b[1])
+		if u1 <= u0:
+			raise ValueError('EllipsoidGM: empty truncation')
+		axes = self._semi_axes()
+		i, j = [m for m in range(3) if m != k]
+		return k, i, j, axes[i], axes[j], axes[k], u0, u1
+
+	@staticmethod
+	def _band_element(xp, P, Q, S, u, phi):
+		"""
+		Area element of (P s cos(phi), Q s sin(phi), S u), s = sqrt(1 - u**2), in du dphi:
+		sqrt(s**2 S**2 (Q**2 cos**2 + P**2 sin**2) + P**2 Q**2 u**2), analytic and positive.
+		"""
+		return xp.sqrt((1. - u**2)*S**2*((Q*xp.cos(phi))**2 + (P*xp.sin(phi))**2) + (P*Q*u)**2)
+
+	def _band_area(self):
+		"""
+		Area of the band: Gauss-Legendre in u, periodic trapezoid in phi (both exponentially
+		convergent for this analytic integrand), orders doubled until two agree to rounding.
+		"""
+		_, _, _, P, Q, S, u0, u1 = self._band()
+		def integral(order):
+			t, w = N.polynomial.legendre.leggauss(order)
+			u = (u0 + u1)/2. + (u1 - u0)/2.*t
+			phi = N.arange(2*order)*N.pi/order
+			return (u1 - u0)/2.*N.pi/order*N.sum(w[:,None]*self._band_element(N, P, Q, S, u[:,None], phi[None,:]))
+		order, previous = 16, integral(16)
+		while order < 4096:
+			order *= 2
+			current = integral(order)
+			if abs(current - previous) <= 1e-14*abs(current):
+				break
+			previous = current
+		return current
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		Truncated: the (narrowest) band, u uniform on it and phi uniform, exact rejection on the area
+		element (other truncations by their clips); whole: see Ellipsoid.
+		"""
+		band = self._band() if self.truncated else None
+		if band is None:
+			return Ellipsoid._sample_parent(self, n, xp=xp)
+		k, i, j, P, Q, S, u0, u1 = band
+		u2 = [u0**2, u1**2] + ([0.] if u0 < 0. < u1 else [])
+		top = max(N.sqrt((1. - v)*S**2*max(P, Q)**2 + (P*Q)**2*v) for v in u2)
+		draw = lambda m, xp: xp.vstack((xp.random.uniform(u0, u1, m), xp.random.uniform(0., 2.*N.pi, m)))
+		u, phi = area_sampling.by_area_element(xp, n, draw, lambda p: self._band_element(xp, P, Q, S, p[0], p[1]), top)
+		s = xp.sqrt(1. - u**2)
+		points = xp.empty((3, n))
+		points[i], points[j], points[k] = P*s*xp.cos(phi), Q*s*xp.sin(phi), S*u
+		return points, self._unit_normals(points), self._band_area()
+
+	def area(self):
+		"""Exact when at most one axis truncates (the band); otherwise estimated (see GeometryManager)."""
+		if self._clipping_is(EllipsoidGM) and len(self._bands()) <= 1:
+			return self._band_area() if self._bands() else area_sampling.ellipsoid_area(*self._semi_axes())
+		return GeometryManager.area(self)
 		
 	def mesh(self, resolution=None):
 		"""

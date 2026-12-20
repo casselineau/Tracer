@@ -146,6 +146,7 @@ class Surface(HasFrame):
 		area - the area of the surface.
 		xp - array module of the samples (numpy, or cupy: drawn on the GPU).
 		"""
+		self._geom._working_frame = self._temp_frame # for clips by bounding volume (global)
 		points, normals, area = self._geom.sample(n, xp=xp)
 		R, t = xp.asarray(self._temp_frame[:3,:3]), xp.asarray(self._temp_frame[:3,3])
 		return xp.dot(R, points) + t[:,None], xp.dot(R, normals), area
