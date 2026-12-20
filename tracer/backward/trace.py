@@ -79,8 +79,9 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		some of their light spills past them, which the batch statistics do not show.
 	mode - 'exact' (default): unbiased estimators only, for measurements (radiative transfer, flux,
 		radiance); the biased, visual-only options (photons) are refused. 'render': images, where
-		appearance matters more than an exact expected value; the biased options are allowed.
-		Recorded in Batch.mode.
+		appearance matters more than an exact expected value; the biased options are allowed, and
+		with backend='warp' on a GPU the closest-hit search runs in single precision (each hit then
+		computed in double precision, see TracerEngine.ray_tracer(single=True)). Recorded in Batch.mode.
 
 	Returns a tracer.backward.tally.Batch: values (flux in W for surface sensors, radiance image
 	for cameras) per bin, spectral values for spectral sensors, and the within-batch statistics.
@@ -134,6 +135,7 @@ def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, 
 	if backend == 'warp' and accel and nee and start.vertex0 is not None:
 		# shadow rays from the sensor, before any trace (the same compiled scene as the traces, see fixed_scene)
 		engine.compiled_hit = engine.warp_closest_hit(surfaces, Kd_Tree, device)
+		engine.compiled_hit.single = mode == 'render'
 	compiled = lambda: getattr(engine, 'compiled_hit', None)
 	nee_xp = N
 	if optics_device and nee: # light directions and densities drawn on the GPU
@@ -188,6 +190,8 @@ def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, 
 		for s in surfaces:
 			s._opt = AdjointOptics(s._opt, by_surface.get(id(s)), tally, adjoint, estimator, threshold, split, id(s),
 				groups)
+		if estimator is not None and estimator.any_pass: # origin of the MIS weights through pass-through surfaces
+			start.bundle._create_property('nee_origin', start.bundle.get_vertices())
 		if estimator is not None and start.vertex0 is not None:
 			rays, points, f_cos, pdf = start.vertex0
 			estimator.connect(rays, start_xp.arange(rays.get_num_rays()), points, f_cos, pdf)
@@ -199,7 +203,7 @@ def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, 
 		start.bundle = None
 		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
 			Kd_Tree=Kd_Tree, escape=escape, keep_last=False, backend=backend, device=device,
-			group_optics=group_optics, optics_device=optics_device)
+			group_optics=group_optics, optics_device=optics_device, single=mode == 'render')
 	finally:
 		for s, o in zip(surfaces, originals):
 			s._opt = o

@@ -224,3 +224,52 @@ class TestWarpBackend(unittest.TestCase):
 
 if __name__ == '__main__':
 	unittest.main()
+
+@unittest.skipIf(wp is None, 'warp-lang not installed')
+class TestSinglePrecision(unittest.TestCase):
+	def test_generated(self):
+		"""tracer/warp_single.py is the current single-precision copy of the kernel source."""
+		import os
+		import tracer.warp_backend as wb
+		with open(os.path.join(os.path.dirname(wb.__file__), 'warp_single.py')) as f:
+			self.assertEqual(f.read(), wb.single_source(), 'regenerate tracer/warp_single.py from warp_backend.single_source()')
+
+	@unittest.skipIf(wp is None or not wp.is_cuda_available(), 'no GPU')
+	def test_hits(self):
+		"""
+		A sphere tessellated in triangles and curved surfaces: the single-precision search chooses the
+		double-precision hit (same surface, the same distance and normal) but for ties within rounding
+		and hits closer than t_off.
+		"""
+		from tracer.models.triangulated_surface import TriangulatedSurface
+		from tracer.warp_backend import WarpClosestHit
+		rng = N.random.default_rng(3)
+		th, ph = N.meshgrid(N.linspace(.05, N.pi - .05, 30), N.linspace(0., 2.*N.pi, 61)[:-1], indexing='ij')
+		V = N.c_[N.sin(th.ravel())*N.cos(ph.ravel()), N.sin(th.ravel())*N.sin(ph.ravel()), N.cos(th.ravel())]*3.
+		idx = N.arange(30*60).reshape(30, 60)
+		F = N.concatenate([N.c_[idx[:-1,:].ravel(), idx[1:,:].ravel(), N.roll(idx[1:,:], -1, 1).ravel()],
+			N.c_[idx[:-1,:].ravel(), N.roll(idx[1:,:], -1, 1).ravel(), N.roll(idx[:-1,:], -1, 1).ravel()]])
+		objs = [TriangulatedSurface(V, F, Reflective(0.), face_bounds=True)]
+		for k in range(6):
+			c = rng.uniform(-1.5, 1.5, 3)
+			objs.append(AssembledObject(surfs=[Surface(SphericalGM(.3), Reflective(0.), location=c)],
+				bounds=[BoundaryBox(N.array([c - .31, c + .31]))]))
+		engine = TracerEngine(Assembly(objects=objs))
+		kd = engine.build_kd_tree()
+		hit = WarpClosestHit(engine._asm.get_surfaces(), kd, 'cuda:0')
+		n = 200000
+		d = rng.normal(size=(3, n)); d /= N.linalg.norm(d, axis=0)
+		b = RayBundle(vertices=rng.uniform(-1., 1., (3, n)), directions=d, energy=N.ones(n))
+		s64, t64, _, n64 = hit.closest_hit(b, normals=True)
+		hit.single = True
+		s32, t32, _, n32 = hit.closest_hit(b, normals=True)
+		same = s32 == s64
+		self.assertGreater(same.mean(), .999)
+		N.testing.assert_array_equal(t32[same], t64[same])
+		N.testing.assert_array_equal(n32[:,same], n64[:,same])
+		diff = ~same
+		# the others: ties (the same distance to single-precision rounding) or a double hit closer than t_off
+		tie = N.abs(t32[diff] - t64[diff]) <= 1e-5*t64[diff]
+		near = t64[diff] < 2.*hit.t_off # (t_off, with the rounding of the offset start)
+		bad = ~(tie | near)
+		self.assertTrue(N.all(tie | near), (diff.sum(), bad.sum(), t32[diff][bad][:5], t64[diff][bad][:5], s32[diff][bad][:5], s64[diff][bad][:5]))

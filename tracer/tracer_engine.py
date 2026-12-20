@@ -424,7 +424,7 @@ class TracerEngine():
 		return self.Kd_Tree
 
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None,
-			keep_last=True, backend='numpy', device=None, group_optics=True, optics_device=None, **kwargs):
+			keep_last=True, backend='numpy', device=None, group_optics=True, optics_device=None, single=False, **kwargs):
 		"""
 		Creates a ray bundle or uses a reflected ray bundle, and intersects it
 		with all objects, uses intersect_ray(). Based on the intersections,
@@ -464,6 +464,10 @@ class TracerEngine():
 			iteration, each with its own accountants; the outgoing rays stay in surface order.
 			Results are the same as with False (one call per surface), except that stochastic
 			optics draw their random numbers in another order.
+		single - backend='warp' on a GPU: the closest-hit search in single precision, each hit then
+			computed in double precision on the surface it chose (see warp_backend.WarpClosestHit:
+			hits within single-precision rounding of each other may be told apart differently).
+			For rendering; False (default): the double-precision search, exact to the NumPy hits.
 		optics_device - None (default): optics on the CPU. 'cuda' or 'cuda:<n>': the optics of
 			grouped surfaces (group_optics) run on that GPU with CuPy, where their parts support it
 			(Reflector with Constant or Angular absorptance, Specular, Diffuse or SpecularDiffuse
@@ -526,6 +530,7 @@ class TracerEngine():
 			compiled = None
 			if backend == 'warp':
 				compiled = self.compiled_hit = self.warp_closest_hit(surfaces, self.Kd_Tree, device)
+				compiled.single = bool(single)
 				logging.log(self.loglevel, f'Warp closest hit on {compiled.device}; '
 					f'{len(compiled.unsupported)} of {num_surfs} surfaces intersected with NumPy')
 		else: # these are legacy arrays from the original code from Y. Meller. The objective is that the objects, through their own_rays and surface_for_next_iteration methods, drive the next bundle restrictions. It requires object-specific interaction managementm which is less relevant if we use a generic binary tree type acceleration.
