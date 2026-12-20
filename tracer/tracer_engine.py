@@ -10,6 +10,7 @@ from tracer.array_module import xp_of, to_numpy
 from tracer import spectral
 import time
 import logging
+import contextlib
 
 class _HitsGeometry(object):
 	"""
@@ -153,8 +154,9 @@ class TracerEngine():
 		the rays that hit it, in ray order.
 
 		Returns: earliest_surf, surf_relevancy (per surface: the rays registered, None for
-		the whole bundle), rays_mins, as _intersect_ray(); and any_inter, False if no ray
-		can hit anything (nothing was registered then).
+		the whole bundle or a surface not hit), rays_mins, as _intersect_ray(); and any_inter,
+		False if no ray can hit anything (nothing was registered then). Only the surfaces hit
+		are visited: scenes of many surfaces (meshes) cost the hits, not the surface count.
 		"""
 		search = closest.for_rays(bundle.get_num_rays()) # small bundles: on the CPU, same hits
 		if self._want_normals:
@@ -173,15 +175,15 @@ class TracerEngine():
 			rays_mins[earlier] = surf_stack[earlier]
 			earliest_surf[earlier] = s
 		order = N.argsort(earliest_surf, kind='stable') # rays of each surface in increasing order
-		starts = N.concatenate(([0], N.cumsum(N.bincount(earliest_surf + 1, minlength=nsurfs + 1))))
+		counts = N.bincount(earliest_surf + 1, minlength=nsurfs + 1)
+		starts = N.concatenate(([0], N.cumsum(counts)))
 		unsupported = set(closest.unsupported.tolist())
-		for s in range(nsurfs):
+		for s in N.flatnonzero(counts[1:]).tolist():
 			if s in unsupported:
 				continue # registered with the whole bundle
 			rel = order[starts[s+1]:starts[s+2]]
 			relevancy[s] = rel
-			if len(rel):
-				surfaces[s].register_hits(RayBundleView(bundle, rel))
+			surfaces[s].register_hits(RayBundleView(bundle, rel))
 		return earliest_surf, relevancy, rays_mins, True
 
 	def _group_outgoing(self, bundle, rays_mins, surfaces, groups, record, weak_ray_pos, min_energy):
@@ -373,6 +375,35 @@ class TracerEngine():
 		return (accel, tuple(sorted((k, repr(v)) for k, v in kwargs.items())),
 			tuple((id(o), len(o.get_surfaces()), tuple(state(b) for b in o.get_boundaries())) for o in objects))
 
+	@contextlib.contextmanager
+	def fixed_scene(self):
+		"""
+		Context in which the scene does not change (no moved surface, no changed geometry): the
+		traces in it compile the scene for the Warp closest-hit search (backend='warp') once, and
+		reuse it. Used by backward tracing over its batches, bands and shadow rays; nested
+		contexts share the outermost one.
+		"""
+		outer = getattr(self, '_compiled_scope', None)
+		if outer is None:
+			self._compiled_scope = {}
+		try:
+			yield self
+		finally:
+			if outer is None:
+				self._compiled_scope = None
+
+	def warp_closest_hit(self, surfaces, kd_tree, device):
+		"""The compiled closest-hit search of surfaces (warp_backend.WarpClosestHit), reused in a fixed_scene()."""
+		from tracer.warp_backend import WarpClosestHit
+		scope = getattr(self, '_compiled_scope', None)
+		if scope is None:
+			return WarpClosestHit(surfaces, kd_tree, device)
+		key = (id(kd_tree), len(surfaces), device)
+		hit = scope.get(key)
+		if hit is None or hit._kd_tree is not kd_tree or hit._surfaces is not surfaces and list(hit._surfaces) != list(surfaces):
+			hit = scope[key] = WarpClosestHit(surfaces, kd_tree, device)
+		return hit
+
 	def build_kd_tree(self, accel=True, force=False, **kwargs):
 		"""
 		Build the Kd tree of the assembly as ray_tracer(accel=accel, Kd_Tree=None, **kwargs) does
@@ -494,8 +525,7 @@ class TracerEngine():
 				self.Kd_Tree = Kd_Tree
 			compiled = None
 			if backend == 'warp':
-				from tracer.warp_backend import WarpClosestHit
-				compiled = self.compiled_hit = WarpClosestHit(surfaces, self.Kd_Tree, device)
+				compiled = self.compiled_hit = self.warp_closest_hit(surfaces, self.Kd_Tree, device)
 				logging.log(self.loglevel, f'Warp closest hit on {compiled.device}; '
 					f'{len(compiled.unsupported)} of {num_surfs} surfaces intersected with NumPy')
 		else: # these are legacy arrays from the original code from Y. Meller. The objective is that the objects, through their own_rays and surface_for_next_iteration methods, drive the next bundle restrictions. It requires object-specific interaction managementm which is less relevant if we use a generic binary tree type acceleration.
@@ -586,7 +616,13 @@ class TracerEngine():
 			if on_device:
 				with self._optics_gpu:
 					groups, pieces = self._device_groups(bund, front_surf, surfaces, group_of)
-			for surf_idx in (() if on_device else range(num_surfs)): # on the GPU: all in groups
+			if on_device: # on the GPU: all in groups
+				visit = ()
+			elif accel and compiled is not None: # only the surfaces hit, and those registered with every ray
+				visit = sorted(set(N.unique(front_surf[front_surf >= 0]).tolist()) | set(compiled.unsupported.tolist()))
+			else:
+				visit = range(num_surfs)
+			for surf_idx in visit:
 
 				rel = owned_rays[surf_idx]
 				intersections = (front_surf if rel is None else front_surf[rel]) == surf_idx # -1 are excluded automagically here

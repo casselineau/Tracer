@@ -86,6 +86,12 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	for cameras) per bin, spectral values for spectral sensors, and the within-batch statistics.
 	Several batches give the uncertainty, e.g. with ray_trace_utils.estimator.Estimator.
 	"""
+	with engine.fixed_scene(): # one compiled scene for the trace and its shadow rays
+		return _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, tree, guide, nee, roulette,
+			adjoint, caustics, photons, mode, backend, device, group_optics, optics_device)
+
+def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, tree, guide, nee, roulette,
+		adjoint, caustics, photons, mode, backend, device, group_optics, optics_device):
 	if mode not in MODES:
 		raise ValueError('mode: one of %s' % (MODES,))
 	if mode == 'exact':
@@ -126,8 +132,8 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 	kd_tree = (lambda: Kd_Tree) if accel else None
 	engine.compiled_hit = None # set by the traces below (backend='warp'), for the shadow rays
 	if backend == 'warp' and accel and nee and start.vertex0 is not None:
-		from tracer.warp_backend import WarpClosestHit # shadow rays from the sensor, before any trace
-		engine.compiled_hit = WarpClosestHit(surfaces, Kd_Tree, device)
+		# shadow rays from the sensor, before any trace (the same compiled scene as the traces, see fixed_scene)
+		engine.compiled_hit = engine.warp_closest_hit(surfaces, Kd_Tree, device)
 	compiled = lambda: getattr(engine, 'compiled_hit', None)
 	nee_xp = N
 	if optics_device and nee: # light directions and densities drawn on the GPU

@@ -115,7 +115,12 @@ def render(engine, camera, emitters, n_batches, band_rows=None, seed=None, progr
 	seeds = _seeds(seed, n_batches*len(bands))
 	jobs = [seeds[k*len(bands):(k + 1)*len(bands)] for k in range(n_batches)]
 	sums = {}
-	for k, batch in enumerate(_map(_camera_batch, jobs, processes, (engine, camera, emitters, trace_kw, bands))):
+	with engine.fixed_scene(): # the scene compiled once for all the batches (backend='warp')
+		_add_batches(sums, _map(_camera_batch, jobs, processes, (engine, camera, emitters, trace_kw, bands)), n_batches, progress)
+	return Render(sums, n_batches, camera.spectral_grid)
+
+def _add_batches(sums, batches, n_batches, progress):
+	for k, batch in enumerate(batches):
 		for key, x in batch.items():
 			if key not in sums:
 				sums[key] = [N.zeros(x.shape), None if key == 'spectral' else N.zeros(x.shape)]
@@ -125,7 +130,6 @@ def render(engine, camera, emitters, n_batches, band_rows=None, seed=None, progr
 		del batch
 		if progress is not None:
 			progress(k, n_batches)
-	return Render(sums, n_batches, camera.spectral_grid)
 
 def trace_batches(engine, sensor, emitters, n_batches, seed=None, processes=1, **trace_kw):
 	"""
@@ -133,4 +137,5 @@ def trace_batches(engine, sensor, emitters, n_batches, seed=None, processes=1, *
 	Returns the list of Batch objects, e.g. for Estimator.update(batch.values.ravel(), batch.n).
 	seed - as for render(): the same batches whatever the number of processes.
 	"""
-	return list(_map(_sensor_batch, _seeds(seed, n_batches), processes, (engine, sensor, emitters, trace_kw, None)))
+	with engine.fixed_scene():
+		return list(_map(_sensor_batch, _seeds(seed, n_batches), processes, (engine, sensor, emitters, trace_kw, None)))

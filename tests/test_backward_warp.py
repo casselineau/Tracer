@@ -80,6 +80,39 @@ class TestBackwardWarp(unittest.TestCase):
 		self.assertTrue(calls)
 		self.assertEqual(set(calls), {8}) # the Diagonal-clipped plates
 
+	def test_scene_compiled_once(self):
+		"""A render compiles the scene once for its batches, bands and shadow rays: the same image as compiling each trace."""
+		import contextlib
+		from tracer import warp_backend
+		from tracer.backward.render import render
+		asm, lamp, receiver = occluders_scene()
+		engine = TracerEngine(asm)
+		cam = PinholeCamera(N.r_[0., -4., 2.5], N.r_[0., 0., 1.], up=(0., 0., 1.), resolution=(12, 8), spp=4)
+		ems = [SurfaceEmitter(lamp, exitance=1000., side='back')]
+		builds = []
+		orig = warp_backend.WarpClosestHit.__init__
+		def counted(self, surfaces, kd_tree, device=None):
+			builds.append(device)
+			orig(self, surfaces, kd_tree, device)
+		def run():
+			del builds[:]
+			return render(engine, cam, ems, 3, band_rows=4, seed=5, nee=True, accel=True, reps=6, backend='warp', device=DEVICES[-1]).radiance
+		warp_backend.WarpClosestHit.__init__ = counted
+		try:
+			once = run()
+			self.assertEqual(builds.count(DEVICES[-1]), 1)
+			fixed = TracerEngine.fixed_scene
+			TracerEngine.fixed_scene = lambda self: contextlib.nullcontext(self) # compiled for each trace
+			try:
+				each = run()
+			finally:
+				TracerEngine.fixed_scene = fixed
+			self.assertEqual(builds.count(DEVICES[-1]), 6) # 3 batches of 2 bands
+		finally:
+			warp_backend.WarpClosestHit.__init__ = orig
+		self.assertGreater(once.sum(), 0.)
+		N.testing.assert_array_equal(once, each)
+
 	def test_caustics(self):
 		"""Light tracing (and its shadow rays to the camera) and the backward paths."""
 		lamp = Surface(RoundPlateGM(.9), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
