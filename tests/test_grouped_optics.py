@@ -398,5 +398,45 @@ class TestGroupedTrace(unittest.TestCase):
 		a, b = (m.radiance('s', q, d, nrm, Lambert()) for m in maps)
 		N.testing.assert_allclose(b, a, rtol=1e-12)
 
+	@unittest.skipUnless(HAVE_CUPY, 'needs CuPy and a CUDA GPU')
+	def test_gpu_emitters(self):
+		"""Emitters on CuPy arrays: the CPU densities; samples towards the emitter with their density."""
+		import cupy
+		from tracer.surface import Surface
+		from tracer.flat_surface import RoundPlateGM
+		from tracer.sphere_surface import SphericalGM
+		from tracer.backward import SurfaceEmitter
+		from tracer.backward.emitters import DirectionalEmitter
+		from tracer.backward.guiding import Guide, guided_cosine_directions
+		rng = N.random.default_rng(10)
+		n = 50000
+		points = N.vstack((rng.uniform(-2., 2., (2, n)), N.zeros(n)))
+		lamp = Surface(RoundPlateGM(1.), oc.LambertianReceiver(1.), location=N.r_[0., 0., 4.])
+		ball = Surface(SphericalGM(.5), oc.LambertianReceiver(1.), location=N.r_[1., 0., 2.])
+		ems = [SurfaceEmitter(lamp, exitance=10., side='back'), SurfaceEmitter(ball, exitance=5.),
+			DirectionalEmitter(N.r_[0., .3, -1.], 1000., half_angle=.05)]
+		def not_grazing(e, w):
+			"""Directions not grazing a surface emitter: its density goes as 1/cos, amplifying rounding."""
+			if not hasattr(e, 'surface'):
+				return slice(None)
+			g, R, t = e._geometry()
+			v, d = N.dot(R.T, points - t[:,None]), N.dot(R.T, w)
+			return N.abs(N.sum(g._outward_normals(v + g._intersect_local(v, d)*d)*d, axis=0)) > 1e-2
+		for e in ems:
+			w, p = e.sample_from(points)
+			a, b = e.pdf(points, w), cupy.asnumpy(e.pdf(cupy.asarray(points), cupy.asarray(w)))
+			ok = not_grazing(e, w)
+			N.testing.assert_allclose(b[ok], a[ok], rtol=1e-9)
+			w_gpu, p_gpu = (cupy.asnumpy(a) for a in e.sample_from(cupy.asarray(points)))
+			ok = not_grazing(e, w_gpu) # on the emitter, with its density
+			N.testing.assert_allclose(p_gpu[ok], e.pdf(points, w_gpu)[ok], rtol=1e-9)
+			N.testing.assert_allclose((w_gpu**2).sum(axis=0), 1.)
+		up = N.tile(N.c_[[0., 0., 1.]], n)
+		d, wt = guided_cosine_directions(points, up, N.pi/2., Guide(ems, .5))
+		d_gpu, wt_gpu = (cupy.asnumpy(a) for a in guided_cosine_directions(cupy.asarray(points), cupy.asarray(up), N.pi/2., Guide(ems, .5)))
+		# unbiased weights: E[weight * g(direction)] the same, for g = cos
+		a, b = wt*d[2], wt_gpu*d_gpu[2]
+		self.assertLess(abs(a.mean() - b.mean()), 5.*N.hypot(a.std(), b.std())/N.sqrt(n))
+
 if __name__ == '__main__':
 	unittest.main()

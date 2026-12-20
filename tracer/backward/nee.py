@@ -20,6 +20,7 @@ Lights the paths reach without NEE (environment) keep the weight 1.
 """
 import copy
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.ray_bundle import RayBundle
 
 class NEE(object):
@@ -33,8 +34,12 @@ class NEE(object):
 		KdTree of these surfaces (or None while it is not built).
 	compiled - None, or a function returning the engine's compiled closest-hit search of these
 		surfaces (warp_backend.WarpClosestHit; None while the trace has not built one).
+	xp - numpy, or cupy: the directions towards the lights and their densities drawn on the GPU
+		for calls of at least TracerEngine.optics_gpu_min hits (its random numbers: statistical
+		agreement with the CPU), the rest of the connection on the CPU.
 	"""
-	def __init__(self, surfaces, emitters, by_surface, tally, kd_tree=None, compiled=None):
+	def __init__(self, surfaces, emitters, by_surface, tally, kd_tree=None, compiled=None, xp=N):
+		self.xp = xp
 		self.kd_tree = kd_tree
 		self.compiled = compiled
 		self.surfaces = surfaces
@@ -49,7 +54,7 @@ class NEE(object):
 	def light_pdf(self, points, directions):
 		"""Solid-angle density of the light-sampled directions (mixture of the lights)."""
 		if not self.lights:
-			return N.zeros(directions.shape[1])
+			return xp_of(points, directions).zeros(directions.shape[1])
 		return sum(l.pdf(points, directions) for l in self.lights)/len(self.lights)
 
 	def mis_weight(self, rays, selector, emitter):
@@ -126,13 +131,7 @@ class NEE(object):
 			return
 		score = self.tally.score_emission
 		if self.lights:
-			w = N.empty((3, n))
-			pick = N.random.randint(len(self.lights), size=n)
-			for k, l in enumerate(self.lights):
-				sel = N.flatnonzero(pick == k)
-				if len(sel):
-					w[:,sel] = l.sample_from(points[:,sel])[0]
-			pl = self.light_pdf(points, w)
+			w, pl = self._light_samples(points)
 			fc = f_cos(w)
 			pb = pdf_bsdf(w)
 			ok = N.flatnonzero(_positive(fc) & (pl > 0.))
@@ -161,6 +160,23 @@ class NEE(object):
 			idx, t = self.first_hits(points[:,ok], w[:,ok])
 			visible = (idx == -1) | (t >= dist[ok]*(1. - 1e-9))
 			score(rays, selector[ok[visible]], (fc[...,ok]*irradiance[ok])[...,visible], e.spectrum)
+
+	def _light_samples(self, points):
+		"""Directions towards the lights (mixture) from the points and their densities (NumPy)."""
+		from tracer.tracer_engine import TracerEngine
+		n = points.shape[1]
+		xp = self.xp if n >= TracerEngine.optics_gpu_min else N
+		p = xp.asarray(points)
+		w = xp.empty((3, n))
+		pick = xp.random.randint(len(self.lights), size=n)
+		for k, l in enumerate(self.lights):
+			sel = xp.flatnonzero(pick == k)
+			if len(sel):
+				w[:,sel] = l.sample_from(p[:,sel])[0]
+		pl = self.light_pdf(p, w)
+		if xp is not N:
+			w, pl = w.get(), pl.get()
+		return w, pl
 
 def _positive(f_cos):
 	"""Rays with a non-zero (possibly spectral) f_cos."""

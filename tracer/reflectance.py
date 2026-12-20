@@ -367,6 +367,9 @@ def _diffuse_part(hit, normals, ang_range, guide, mask=None):
 		return _diffuse(normals, ang_range), 1.
 	from tracer.backward.guiding import guided_cosine_directions
 	points = hit.geometry.get_intersection_points_global()
+	xp = xp_of(normals)
+	if xp is not N: # guided on the device as well (emitters sampled with CuPy)
+		points = xp.asarray(points)
 	if mask is not None:
 		points = points[:,mask]
 	return guided_cosine_directions(points, normals, ang_range, guide)

@@ -180,12 +180,11 @@ class Reflector(object):
 
 	def on_device(self, hit):
 		"""
-		True if this hit can be evaluated on a GPU: all parts support it, the diffuse reflections are
-		not guided, and for hyperspectral rays the distribution does not depend on wavelength (the
-		absorptance's spectral factor is computed on the GPU).
+		True if this hit can be evaluated on a GPU: all parts support it (guided diffuse reflections
+		included: the emitters are sampled on the GPU), and for hyperspectral rays the distribution does
+		not depend on wavelength (the absorptance's spectral factor is computed on the GPU).
 		"""
 		return ((not hit.hyperspectral or not getattr(self.distribution, 'spectral', False))
-			and getattr(self.distribution, 'guide', None) is None
 			and all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals)))
 
 	def __call__(self, geometry, rays, selector):

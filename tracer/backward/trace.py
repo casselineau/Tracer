@@ -120,7 +120,10 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		from tracer.warp_backend import WarpClosestHit # shadow rays from the sensor, before any trace
 		engine.compiled_hit = WarpClosestHit(surfaces, Kd_Tree, device)
 	compiled = lambda: getattr(engine, 'compiled_hit', None)
-	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree, compiled) if nee else None
+	nee_xp = N
+	if optics_device and nee: # light directions and densities drawn on the GPU
+		import cupy as nee_xp
+	estimator = NEE(surfaces, emitters, by_surface, tally, kd_tree, compiled, nee_xp) if nee else None
 
 	def escape(rays):
 		selector = N.arange(rays.get_num_rays())

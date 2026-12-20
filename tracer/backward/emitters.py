@@ -21,6 +21,7 @@ leaving the scene (the engine's escape hook); the others are surfaces of the sce
 when backward rays hit them (see tracer.backward.wrappers.AdjointOptics), or points.
 """
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.ray_bundle import RayBundle
 from tracer import spectral
 from tracer.backward._vectors import from_local, CosineTable
@@ -99,33 +100,36 @@ class SurfaceSampler(object):
 		Solid-angle density of sample_from() directions: the area samples seen along each
 		direction, d**2/(A*cos) summed over all the intersections of the line with the surface.
 		"""
+		xp = xp_of(points, directions)
 		g, R, t = self._geometry()
 		area = g.area()
-		v = N.dot(R.T, points - t[:,None])
-		d = N.dot(R.T, directions)
-		pdf = N.zeros(points.shape[1])
-		dist = N.zeros(points.shape[1])
-		active = N.arange(points.shape[1])
+		R, t = xp.asarray(R), xp.asarray(t)
+		v = xp.dot(R.T, points - t[:,None])
+		d = xp.dot(R.T, directions)
+		pdf = xp.zeros(points.shape[1])
+		dist = xp.zeros(points.shape[1])
+		active = xp.arange(points.shape[1])
 		for _ in range(max_hits):
 			if not len(active):
 				break
 			# _intersect_local is free of trace state: safe while the engine is tracing.
 			prm = g._intersect_local(v[:,active], d[:,active])
-			hit = N.isfinite(prm)
+			hit = xp.isfinite(prm)
 			active, prm = active[hit], prm[hit]
 			if not len(active):
 				break
 			v[:,active] = v[:,active] + prm*d[:,active]
 			dist[active] += prm
-			cos = N.abs(N.sum(g._outward_normals(v[:,active])*d[:,active], axis=0))
-			pdf[active] += dist[active]**2/(area*N.maximum(cos, 1e-12))
+			cos = xp.abs(xp.sum(g._outward_normals(v[:,active])*d[:,active], axis=0))
+			pdf[active] += dist[active]**2/(area*xp.maximum(cos, 1e-12))
 		return pdf
 
 	def sample_from(self, points):
+		xp = xp_of(points)
 		n = points.shape[1]
-		targets, _, _ = self.surface.sample(n)
+		targets, _, _ = self.surface.sample(n, xp=xp)
 		dirs = targets - points
-		dirs /= N.sqrt(N.sum(dirs**2, axis=0))
+		dirs /= xp.sqrt(xp.sum(dirs**2, axis=0))
 		return dirs, self.pdf(points, dirs)
 
 class Target(SurfaceSampler):
@@ -243,15 +247,17 @@ class DirectionalEmitter(Emitter):
 		return L
 
 	def pdf(self, points, directions):
+		xp = xp_of(points, directions)
 		if self.delta:
-			return N.zeros(directions.shape[1])
-		return self._radiance_table.pdf(-N.dot(self.direction, directions))/(2.*N.pi)
+			return xp.zeros(directions.shape[1])
+		return self._radiance_table.pdf(-xp.dot(xp.asarray(self.direction), directions))/(2.*N.pi)
 
 	def sample_from(self, points):
+		xp = xp_of(points)
 		n = points.shape[1]
-		u = self._radiance_table.sample(n)
-		normals = N.tile(-self.direction[:,None], (1, n)) # towards the emitter
-		dirs = from_local(u, N.random.uniform(0., 2.*N.pi, n), normals)
+		u = self._radiance_table.sample(n, xp=xp)
+		normals = xp.tile(xp.asarray(-self.direction)[:,None], (1, n)) # towards the emitter
+		dirs = from_local(u, xp.random.uniform(0., 2.*N.pi, n), normals)
 		return dirs, self.pdf(points, dirs)
 
 	def connect(self, points):
@@ -337,10 +343,12 @@ class EnvironmentEmitter(Emitter):
 		return N.full(directions.shape[1], float(self._L))
 
 	def pdf(self, points, directions):
-		return N.full(directions.shape[1], 1./(4.*N.pi))
+		xp = xp_of(points, directions)
+		return xp.full(directions.shape[1], 1./(4.*N.pi))
 
 	def sample_from(self, points):
+		xp = xp_of(points)
 		n = points.shape[1]
-		u = N.random.uniform(-1., 1., n)
-		dirs = from_local(u, N.random.uniform(0., 2.*N.pi, n), N.tile(N.c_[[0., 0., 1.]], (1, n)))
+		u = xp.random.uniform(-1., 1., n)
+		dirs = from_local(u, xp.random.uniform(0., 2.*N.pi, n), xp.tile(xp.c_[[0., 0., 1.]], (1, n)))
 		return dirs, self.pdf(points, dirs)
