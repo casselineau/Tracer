@@ -20,7 +20,7 @@ Lights the paths reach without NEE (environment) keep the weight 1.
 """
 import copy
 import numpy as N
-from tracer.array_module import xp_of
+from tracer.array_module import xp_of, to_numpy
 from tracer.ray_bundle import RayBundle
 
 class NEE(object):
@@ -47,6 +47,9 @@ class NEE(object):
 		self.delta_lights = [e for e in emitters if e.delta]
 		self.by_surface = by_surface
 		self.tally = tally
+		# Surfaces with an emitter sampled by NEE (index, emitter): their shadow rays are scored.
+		self.light_surfaces = [(k, by_surface[id(s)]) for k, s in enumerate(surfaces)
+			if by_surface.get(id(s)) is not None and self.is_light(by_surface[id(s)])]
 
 	def is_light(self, emitter):
 		return any(emitter is l for l in self.lights)
@@ -63,8 +66,9 @@ class NEE(object):
 			return 1.
 		pb = rays.get_bsdf_pdf(selector)
 		pl = self.light_pdf(rays.get_vertices(selector), rays.get_directions(selector))
-		finite = N.isfinite(pb)
-		w = N.ones(len(selector))
+		xp = xp_of(pb)
+		finite = xp.isfinite(pb)
+		w = xp.ones(len(selector))
 		denom = pb[finite] + pl[finite]
 		w[finite] = N.where(denom > 0., pb[finite]/N.where(denom > 0., denom, 1.), 1.)
 		return w
@@ -104,9 +108,17 @@ class NEE(object):
 
 	def _compiled_first_hits(self, closest, bundle):
 		"""first_hits() with the compiled search; the surfaces it does not support with NumPy."""
-		idx, best, any_inter = closest.for_rays(bundle.get_num_rays()).closest_hit(bundle)
+		search = closest.for_rays(bundle.get_num_rays())
+		xp = xp_of(bundle.get_vertices())
+		if xp is not N and search.device == 'cpu': # few rays on the GPU: searched on the host
+			idx, best, any_inter = search.closest_hit(bundle.on(N))
+			idx, best = xp.asarray(idx), xp.asarray(best)
+		else:
+			idx, best, any_inter = search.closest_hit(bundle)
 		if not any_inter:
 			return idx, best
+		if len(closest.unsupported) and xp is not N:
+			raise ValueError('Rays on the GPU with surfaces outside the compiled search')
 		for k in closest.unsupported:
 			s = self.surfaces[k]
 			prm = copy.copy(s.get_geometry_manager()).find_intersections(s._temp_frame, bundle)
@@ -139,10 +151,9 @@ class NEE(object):
 				base = fc[...,ok]/(pl[ok] + pb[ok])
 				w, p = w[:,ok], points[:,ok]
 				idx, t = self.first_hits(p, w)
-				for k, s in enumerate(self.surfaces):
-					e = self.by_surface.get(id(s))
+				for k, e in self.light_surfaces:
 					m = idx == k
-					if e is None or not m.any() or not self.is_light(e):
+					if not m.any():
 						continue
 					L = e.radiance(p[:,m] + t[m]*w[:,m], w[:,m])
 					score(rays, selector[ok[m]], base[...,m]*L, e.spectrum)
@@ -165,7 +176,8 @@ class NEE(object):
 		"""Directions towards the lights (mixture) from the points and their densities (NumPy)."""
 		from tracer.tracer_engine import TracerEngine
 		n = points.shape[1]
-		xp = self.xp if n >= TracerEngine.optics_gpu_min else N
+		on_device = xp_of(points) is not N # rays kept on the GPU: everything there
+		xp = xp_of(points) if on_device else (self.xp if n >= TracerEngine.optics_gpu_min else N)
 		p = xp.asarray(points)
 		w = xp.empty((3, n))
 		failed = xp.zeros(n, dtype=bool)
@@ -176,7 +188,7 @@ class NEE(object):
 				w[:,sel], pdf = l.sample_from(p[:,sel])
 				failed[sel] = pdf == 0. # a sample off the light (weighted area sampling): not scored
 		pl = xp.where(failed, 0., self.light_pdf(p, w))
-		if xp is not N:
+		if xp is not N and not on_device:
 			w, pl = w.get(), pl.get()
 		return w, pl
 

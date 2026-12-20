@@ -104,6 +104,10 @@ class Transparent(object):
 	"""
 	def __init__(self):
 		pass
+
+	def on_device_rays(self):
+		"""Rays kept on the GPU (TracerEngine.ray_tracer) pass through there."""
+		return True
 	
 	def __call__(self, geometry, rays, selector):
 		outg = rays.inherit(selector,
@@ -190,10 +194,9 @@ class Reflector(object):
 	def on_device_rays(self):
 		"""
 		True if this optics can take rays kept on the GPU (TracerEngine.ray_tracer) and give its
-		outgoing rays there: no medium, and all parts run on the GPU (rays without spectra).
+		outgoing rays there: all parts run on the GPU (rays without spectra).
 		"""
-		return getattr(self, 'medium', None) is None and \
-			all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals))
+		return all(type(p) in self.device_parts for p in (self.absorptance, self.distribution, self.normals))
 
 	def __call__(self, geometry, rays, selector):
 		m = getattr(self, 'medium', None)
@@ -209,25 +212,26 @@ class Reflector(object):
 		n = len(selector)
 		if n == 0:
 			return RayBundle().empty_bund()
+		rx = xp_of(selector) # CuPy for rays kept on the GPU: everything there
 		side = media.resolve((m,), rays, selector)
 		inters = geometry.get_intersection_points_global()
-		scat, points, dirs, _ = media.scatter((m,), side, rays, selector, inters)
+		scat, points, dirs, _ = media.scatter((m,), side, rays, selector, inters, xp=getattr(geometry, 'xp', N))
 		ends = inters.copy()
 		if scat.any():
 			ends[:,scat] = points
 		# The incident rays at the end of their path in the medium, attenuated (one per hit).
 		arriving = rays.inherit(selector, vertices=ends, parents=selector)
-		self.attenuations, self.spectral_attenuations = media.attenuate((m,), N.zeros(n, dtype=int), rays, arriving,
+		self.attenuations, self.spectral_attenuations = media.attenuate((m,), rx.zeros(n, dtype=int), rays, arriving,
 			xp=getattr(geometry, 'xp', N))
-		reach = N.flatnonzero(~scat)
+		reach = rx.flatnonzero(~scat)
 		if not scat.any():
-			outg = self._surface(geometry, arriving, N.arange(n))
+			outg = self._surface(geometry, arriving, rx.arange(n))
 		else:
-			parts = [arriving.inherit(N.flatnonzero(scat), direction=dirs, parents=N.flatnonzero(scat))]
+			parts = [arriving.inherit(rx.flatnonzero(scat), direction=dirs, parents=rx.flatnonzero(scat))]
 			if len(reach):
 				parts.append(self._surface(_GeometrySubset(geometry, reach), arriving, reach))
 			outg = concatenate_rays(parts) if len(parts) > 1 else parts[0]
-			outg = outg.inherit(N.argsort(outg.get_parents(), kind='stable'))
+			outg = outg.inherit(rx.argsort(outg.get_parents(), kind='stable'))
 		outg.set_parents(selector[outg.get_parents()]) # positions in the hits -> rays
 		media.tag(outg, m)
 		return outg
@@ -1156,7 +1160,7 @@ class _GeometrySubset(object):
 
 	def up(self):
 		up = self._geometry.up()
-		return up[:,self._idx] if N.ndim(up) == 2 else up # per hit for the hits of several surfaces
+		return up[:,to_numpy(self._idx)] if N.ndim(up) == 2 else up # per hit for the hits of several surfaces
 
 	def __getattr__(self, name):
 		return getattr(self._geometry, name)

@@ -96,7 +96,16 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		raise ValueError('Use either nee or guide')
 	if not nee and any(e.delta for e in emitters):
 		warnings.warn('Delta emitters (points, collimated beams) are only reached with nee=True')
-	start = sensor.generate(nee=nee)
+	from tracer.tracer_engine import TracerEngine
+	if backend == 'warp' and optics_device and TracerEngine.keep_rays_on_device and \
+			getattr(sensor, 'on_device', lambda: False)():
+		import cupy # the rays drawn on the GPU, where the trace keeps them (else moved to the host)
+		with cupy.cuda.Device(int(optics_device.split(':')[1]) if ':' in optics_device else 0):
+			start = sensor.generate(nee=nee, xp=cupy)
+	else:
+		start = sensor.generate(nee=nee)
+	from tracer.array_module import xp_of
+	start_xp = xp_of(start.bundle.get_vertices())
 	tally = start.tally
 	surfaces = engine._asm.get_surfaces()
 	scattering, materials = scene_media(surfaces)
@@ -104,7 +113,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		tally.media = dispersion.Media(materials)
 	if scattering and not start.bundle.has_property('scat_coeff'):
 		# scattering media tell their sides apart by the rays' scattering coefficient
-		start.bundle._create_property('scat_coeff', N.zeros(start.bundle.get_num_rays()))
+		start.bundle._create_property('scat_coeff', start_xp.zeros(start.bundle.get_num_rays()))
 	by_surface = {}
 	for e in emitters:
 		if isinstance(e, SurfaceEmitter):
@@ -160,12 +169,12 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		CausticTracer(engine, sensor, emitters, tally, caustics, reps, min_energy, accel, Kd_Tree, pmap,
 			scattering, backend, device).run()
 		split = Split(pmap)
-		start.bundle._create_property('caustic_state', N.zeros(start.bundle.get_num_rays(), dtype=int))
+		start.bundle._create_property('caustic_state', start_xp.zeros(start.bundle.get_num_rays(), dtype=int))
 	elif photons:
 		raise ValueError('photons needs caustics')
 	threshold = None
 	if roulette is not None:
-		threshold = roulette*N.amax(start.bundle.get_energy())
+		threshold = roulette*float(start.bundle.get_energy().max())
 
 	originals = [s._opt for s in surfaces]
 	try:
@@ -175,7 +184,7 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 				groups)
 		if estimator is not None and start.vertex0 is not None:
 			rays, points, f_cos, pdf = start.vertex0
-			estimator.connect(rays, N.arange(rays.get_num_rays()), points, f_cos, pdf)
+			estimator.connect(rays, start_xp.arange(rays.get_num_rays()), points, f_cos, pdf)
 			rays = start.vertex0 = None
 		# Memory: the sensor's bundle is handed over with no reference kept here, so that it is
 		# released once the engine has moved on to the next bundle; keep_last=False likewise

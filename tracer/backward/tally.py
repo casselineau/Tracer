@@ -1,6 +1,7 @@
 """Scoring of the contributions of backward paths."""
 import numpy as N
 from tracer import spectral
+from tracer.array_module import xp_of, to_numpy
 
 class Batch(object):
 	"""
@@ -114,8 +115,21 @@ class Tally(object):
 
 	def score(self, sample_ids, contributions):
 		"""Add contributions (W) to the paths sample_ids."""
-		if len(sample_ids):
+		if not len(sample_ids):
+			return
+		xp = xp_of(sample_ids)
+		if xp is N:
 			self.totals += N.bincount(sample_ids, weights=contributions, minlength=len(self.totals))
+			return
+		# rays kept on the GPU: summed there, added to totals when the batch is read (_gather)
+		add = xp.bincount(sample_ids, weights=contributions, minlength=len(self.totals))
+		self._device_totals = add if getattr(self, '_device_totals', None) is None else self._device_totals + add
+
+	def _gather(self):
+		"""Scores kept on the GPU added to totals."""
+		if getattr(self, '_device_totals', None) is not None:
+			self.totals += to_numpy(self._device_totals)
+			self._device_totals = None
 
 	def score_emission(self, rays, selector, factor, spectrum=None):
 		"""
@@ -127,10 +141,11 @@ class Tally(object):
 		if not len(selector):
 			return
 		ids = rays.get_sample_id(selector)
-		factor = N.asarray(factor, dtype=float)
+		xp = xp_of(ids, selector) # rays kept on the GPU: scored there
+		factor = xp.asarray(factor, dtype=float)
 		spectral_factor = factor.ndim == 2 # per node of the rays' grid and ray
 		if not spectral_factor:
-			factor = factor*N.ones(len(selector))
+			factor = factor*xp.ones(len(selector))
 		g = self.index_factor(rays, selector)
 		if g is not None:
 			if N.ndim(g) == 2 and not spectral_factor:
@@ -145,7 +160,7 @@ class Tally(object):
 					raise ValueError('A monochromatic sensor (wavelength=) measures spectral densities: '
 						'every emitter needs a spectrum')
 				wl, s = spectrum
-				factor = factor*N.interp(rays.get_wavelengths(selector), wl, s, left=0., right=0.)
+				factor = factor*xp.interp(rays.get_wavelengths(selector), xp.asarray(wl), xp.asarray(s), left=0., right=0.)
 			self.score(ids, rays.get_energy(selector)*factor)
 			return
 		grid = rays.spectral_grid
@@ -201,8 +216,9 @@ class Tally(object):
 		return (ns/n)**2
 
 	def _sensor_index(self, wavelengths):
-		w = N.atleast_1d(N.asarray(wavelengths, dtype=float))
-		return N.real(N.asarray(self.medium.m(w))*N.ones(len(w))).astype(float)
+		xp = xp_of(wavelengths)
+		w = N.atleast_1d(N.asarray(to_numpy(wavelengths), dtype=float))
+		return xp.asarray(N.real(N.asarray(self.medium.m(w))*N.ones(len(w))).astype(float))
 
 	def score_bins(self, bins, energy, spectra=None, grid=None):
 		"""
@@ -231,6 +247,7 @@ class Tally(object):
 		value Y_sb = N*X_s if s is in b (0 otherwise), X_s being its path total: their mean over
 		the N samples is the bin value sum(X_s, s in b) and M2 = N**2*sum(X_s**2) - N*value**2.
 		"""
+		self._gather()
 		n = len(self.totals)
 		values = N.bincount(self.bin_of_sample, weights=self.totals, minlength=self.n_bins)
 		sq = N.bincount(self.bin_of_sample, weights=self.totals**2, minlength=self.n_bins)

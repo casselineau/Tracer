@@ -8,6 +8,7 @@ optics draws is the physical incident one. AdjointOptics corrects the weight (se
 tracer.backward.bsdf), and adds emission scoring, next-event estimation and Russian roulette.
 """
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.optics_callables import OpticsCallable, BiFacial, scale_spectra, shared_optics
 from tracer.backward.bsdf import adapter_for
 from tracer.backward import caustics
@@ -25,12 +26,13 @@ def roulette(outg, threshold):
 	(and are culled by the engine). Unbiased.
 	"""
 	e = outg.get_energy()
-	low = N.flatnonzero((e < threshold) & (e > 0.))
+	xp = xp_of(e) # rays kept on the GPU: drawn there
+	low = xp.flatnonzero((e < threshold) & (e > 0.))
 	if not len(low):
 		return
-	factor = N.ones(len(e))
+	factor = xp.ones(len(e))
 	p = e[low]/threshold
-	factor[low] = N.where(N.random.uniform(size=len(low)) < p, 1./p, 0.)
+	factor[low] = xp.where(xp.random.uniform(size=len(low)) < p, 1./p, 0.)
 	outg.set_energy(e*factor)
 	scale_spectra(outg, factor)
 
@@ -92,6 +94,14 @@ class AdjointOptics(object):
 		"""The AdjointGroup of this surface (see groups), or None: for the engine's grouping."""
 		return self.group
 
+	def on_device_rays(self):
+		"""
+		True if the rays kept on the GPU by the engine (TracerEngine.ray_tracer) are processed there:
+		optics and adapter that support it (see bsdf.DeltaAdapter.on_device), no caustics.
+		"""
+		return self.caustics is None and self.adapter is not None and self.adapter.on_device() and \
+			getattr(self._opt, 'on_device_rays', lambda: False)()
+
 	def __call__(self, geometry, rays, selector):
 		if self.emitter is not None and len(selector):
 			self._score_emission(self.emitter, geometry.get_intersection_points_global(), rays, selector)
@@ -129,13 +139,14 @@ class AdjointOptics(object):
 					outg.set_energy(outg.get_energy()*ratio)
 					scale_spectra(outg, ratio)
 				if self.nee is not None:
-					pb = a.pdf(d, w_out, normals) if a.nee else N.full(n, N.inf)
-					outg.set_bsdf_pdf(N.where(a.sampled_delta(d, w_out, normals), N.inf, pb))
+					xp = xp_of(d)
+					pb = a.pdf(d, w_out, normals) if a.nee else xp.full(n, N.inf)
+					outg.set_bsdf_pdf(xp.where(a.sampled_delta(d, w_out, normals), N.inf, pb))
 			elif n_out:
 				if getattr(a, '_angular', False):
 					raise ValueError('%s: expected one outgoing ray per hit' % type(self._opt).__name__)
 				if self.nee is not None:
-					outg.set_bsdf_pdf(N.full(n_out, N.inf))
+					outg.set_bsdf_pdf(xp_of(outg.get_energy()).full(n_out, N.inf))
 		if self.caustics is not None and a is not None and outg.get_num_rays():
 			n_out = outg.get_num_rays()
 			if n_out == n:

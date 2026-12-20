@@ -24,7 +24,7 @@ crossing a dispersive interface are collapsed to one wavelength (smooth) or samp
 wavelength mixture (rough), see tracer.dispersion.
 """
 import numpy as N
-from tracer.array_module import to_numpy
+from tracer.array_module import to_numpy, xp_of
 from tracer import optics, spectral, dispersion, brdf
 from tracer import reflectance as rf
 from tracer.ray_bundle import RayBundle
@@ -73,7 +73,7 @@ class _Out(object):
 
 	def add(self, loc, key, vertices, directions, energy, side, spectra=None):
 		if len(loc):
-			self.parts.append((N.asarray(loc), key, vertices, directions, energy, side, spectra))
+			self.parts.append((loc, key, vertices, directions, energy, side, spectra))
 
 class Refractor(object):
 	"""
@@ -116,6 +116,14 @@ class Refractor(object):
 		"""
 		return self.single_ray
 
+	def on_device_rays(self):
+		"""
+		True if this optics can take rays kept on the GPU (TracerEngine.ray_tracer) and give its
+		outgoing rays there: one ray per hit (rays without spectra; indices of dispersive media
+		evaluated on the host).
+		"""
+		return self.single_ray
+
 	# Indices ------------------------------------------------------------------------------------
 
 	def indices(self, rays, selector, side=None):
@@ -130,12 +138,13 @@ class Refractor(object):
 			grid = rays.spectral_grid
 			m = N.array([N.real(a.m(grid)), N.real(b.m(grid))]) # (2, n_wl)
 			return m[side].T, m[1 - side].T, side
+		xp = xp_of(side) # rays kept on the GPU: there
 		if self.dispersive:
-			wl = rays.get_wavelengths(selector)
-			ma, mb = N.real(a.m(wl)), N.real(b.m(wl))
+			wl = to_numpy(rays.get_wavelengths(selector))
+			ma, mb = xp.asarray(N.real(a.m(wl))), xp.asarray(N.real(b.m(wl)))
 		else:
-			ma, mb = N.full(len(selector), N.real(complex(a.index))), N.full(len(selector), N.real(complex(b.index)))
-		return N.where(side == 0, ma, mb), N.where(side == 0, mb, ma), side
+			ma, mb = xp.full(len(selector), N.real(complex(a.index))), xp.full(len(selector), N.real(complex(b.index)))
+		return xp.where(side == 0, ma, mb), xp.where(side == 0, mb, ma), side
 
 	def mixture_pdf(self, theta_i, o, eta_i, eta_o, c):
 		"""Rough, hyperspectral: density of the sampled directions o, sum over the nodes of c_k pdf_k."""
@@ -154,12 +163,13 @@ class Refractor(object):
 	def _complex_indices(self, rays, selector, side):
 		"""Complex indices of the incident and the other media at the rays' wavelengths (one per ray)."""
 		a, b = self.media
+		xp = xp_of(side) # rays kept on the GPU: there
 		if self.dispersive:
-			wl = rays.get_wavelengths(selector)
-			ma, mb = a.m(wl), b.m(wl)
+			wl = to_numpy(rays.get_wavelengths(selector))
+			ma, mb = xp.asarray(a.m(wl)), xp.asarray(b.m(wl))
 		else:
-			ma, mb = N.full(len(selector), a.index), N.full(len(selector), b.index)
-		return N.where(side == 0, ma, mb), N.where(side == 0, mb, ma)
+			ma, mb = xp.full(len(selector), a.index), xp.full(len(selector), b.index)
+		return xp.where(side == 0, ma, mb), xp.where(side == 0, mb, ma)
 
 	# Call ---------------------------------------------------------------------------------------
 
@@ -178,10 +188,11 @@ class Refractor(object):
 			xp = N
 		self._xp = xp
 		scat, points, dirs, _ = scatter(media, side, rays, selector, inters, xp=xp)
+		rx = xp_of(side) # the rays' module (CuPy for rays kept on the GPU)
 		if scat.any():
-			loc = N.flatnonzero(scat)
+			loc = rx.flatnonzero(scat)
 			out.add(loc, 0, points, dirs, rays.get_energy(selector[loc]), side[loc])
-		reach = N.flatnonzero(~scat)
+		reach = rx.flatnonzero(~scat)
 		if len(reach):
 			sub = selector[reach]
 			args = (out, reach, rays, sub, directions[:,reach], normals[:,reach], inters[:,reach], side[reach])
@@ -200,12 +211,13 @@ class Refractor(object):
 	def _bundle(self, out, rays, selector):
 		"""The outgoing bundle in hit order (reflected before refracted for the same hit)."""
 		parts = out.parts
-		loc = N.concatenate([p[0] for p in parts])
-		key = N.concatenate([N.full(len(p[0]), p[1]) for p in parts])
-		order = N.lexsort((key, loc))
+		xp = xp_of(*[p[0] for p in parts]) # rays kept on the GPU: there
+		loc = xp.concatenate([p[0] for p in parts])
+		key = xp.concatenate([xp.full(len(p[0]), p[1]) for p in parts])
+		order = xp.lexsort(xp.stack((key, loc)))
 		loc = loc[order]
 		self._loc = loc
-		cat = lambda i: N.concatenate([p[i] for p in parts], axis=-1)[..., order]
+		cat = lambda i: xp.concatenate([p[i] for p in parts], axis=-1)[..., order]
 		vertices, dirs, energy, side = cat(2), cat(3), cat(4), cat(5)
 		props = {}
 		if spectral.is_hyperspectral(rays):
@@ -216,28 +228,29 @@ class Refractor(object):
 			props['spectra'] = rays.get_spectra(selector[loc])*N.where(rays.get_energy(selector[loc]) != 0.,
 				energy/N.where(rays.get_energy(selector[loc]) != 0., rays.get_energy(selector[loc]), 1.), 0.)
 		sel = selector[loc]
-		ref = N.empty(len(loc), dtype=complex if any(N.iscomplexobj(N.asarray(m.index)) or m.dispersive for m in self.media)
+		ref = xp.empty(len(loc), dtype=complex if any(N.iscomplexobj(N.asarray(m.index)) or m.dispersive for m in self.media)
 			else float)
-		tags = N.empty(len(loc), dtype=int)
+		tags = xp.empty(len(loc), dtype=int)
 		for k, m in enumerate(self.media):
-			these = N.flatnonzero(side == k)
+			these = xp.flatnonzero(side == k)
 			if len(these):
 				ref[these] = self._entering(m, rays, sel[these], props.get('spectra', None), these)
 				tags[these] = m.tag
 		props['ref_index'] = ref
 		props['medium_tag'] = tags
 		if any(m.scattering is not None for m in self.media): # else the rays keep theirs, as before
-			props['scat_coeff'] = N.array([m.scat_coeff for m in self.media])[side]
+			props['scat_coeff'] = xp.asarray(N.array([m.scat_coeff for m in self.media]))[side]
 		return rays.inherit(sel, vertices=vertices, direction=dirs, energy=energy, parents=sel, **props)
 
 	@staticmethod
 	def _entering(medium, rays, sel, spectra, these):
 		"""ref_index of outgoing rays in medium (sel: their parents), per the convention of tracer.dispersion."""
+		xp = xp_of(sel)
 		if not medium.dispersive:
-			return N.full(len(sel), medium.index)
+			return xp.full(len(sel), medium.index)
 		if spectra is not None and spectral.is_hyperspectral(rays):
 			return medium.m(dispersion.tag_wavelengths(spectra[:, these], rays.spectral_grid))
-		return medium.m(rays.get_wavelengths(sel))
+		return xp.asarray(medium.m(to_numpy(rays.get_wavelengths(sel)))) # materials on the host
 
 	# Smooth -------------------------------------------------------------------------------------
 
@@ -282,7 +295,8 @@ class Refractor(object):
 		dirs = xp.zeros((3, len(sel)))
 		dirs[:,refr] = out_dirs
 		dirs = xp.where(refl[None,:], optics.reflections(d, nn), dirs)
-		refl, dirs = to_numpy(refl), to_numpy(dirs)
+		if xp_of(side) is N: # rays on the host: results there
+			refl, dirs = to_numpy(refl), to_numpy(dirs)
 		energy = rays.get_energy(sel)
 		t = ~refl
 		out.add(loc[refl], 0, inters[:,refl], dirs[:,refl], energy[refl], side[refl])
@@ -371,9 +385,10 @@ class Refractor(object):
 		poly = spectral.is_hyperspectral(rays)
 		if not (poly and self.dispersive):
 			w_o, weight, trans = self.model.sample_local(w_i, eta_i, eta_o)
-			dirs, weight, trans = (to_numpy(a) for a in (rf.to_global(t, b, nn, w_o), weight, trans))
+			back = to_numpy if xp_of(side) is N else (lambda a: a) # results on the rays' module
+			dirs, weight, trans = (back(a) for a in (rf.to_global(t, b, nn, w_o), weight, trans))
 			S = rays.get_spectra(sel)*weight if poly else None
-			out.add(loc, 0, inters, dirs, energy*weight, N.where(trans, 1 - side, side), S)
+			out.add(loc, 0, inters, dirs, energy*weight, xp_of(side).where(trans, 1 - side, side), S)
 			return
 		grid = rays.spectral_grid
 		S = rays.get_spectra(sel)

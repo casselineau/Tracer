@@ -97,18 +97,25 @@ def trace(asm, **kw):
 		for s in asm.get_surfaces()]
 	return e.tree, records
 
-def assert_same(test, a, b):
+def assert_same(test, a, b, rtol=0.):
+	"""Same trees and records: identical, or within rtol (e.g. arithmetic on the GPU instead of the CPU)."""
+	same = N.testing.assert_array_equal if rtol == 0. else \
+		(lambda x, y, err_msg: N.testing.assert_allclose(x, y, rtol=rtol, atol=1e-15, err_msg=err_msg))
 	tree_a, rec_a = a
 	tree_b, rec_b = b
 	test.assertEqual(tree_a.num_bunds(), tree_b.num_bunds())
 	for level in range(tree_a.num_bunds()):
 		for get in ('get_vertices', 'get_directions', 'get_energy') + (('get_parents',) if level else ()):
-			N.testing.assert_array_equal(getattr(tree_b[level], get)(), getattr(tree_a[level], get)(), err_msg='level %i %s' % (level, get))
+			x, y = getattr(tree_b[level], get)(), getattr(tree_a[level], get)()
+			if get == 'get_parents':
+				N.testing.assert_array_equal(x, y, err_msg='level %i %s' % (level, get))
+			else:
+				same(x, y, err_msg='level %i %s' % (level, get))
 	for s, (ra, rb) in enumerate(zip(rec_a, rec_b)):
 		if ra is None:
 			continue
 		for da, db in zip(ra, rb):
-			N.testing.assert_array_equal(db, da, err_msg='record of surface %i' % s)
+			same(db, da, err_msg='record of surface %i' % s)
 
 class TestSharedOptics(unittest.TestCase):
 	def test_object_based_receiver(self):
@@ -445,7 +452,7 @@ def FOG():
 	from tracer.media import Medium, HenyeyGreenstein
 	return Medium(1., attenuation=.05, scattering=HenyeyGreenstein(.04, .5))
 
-def media_scene():
+def media_scene(fog=True):
 	"""
 	In a scattering medium (FOG): glass spheres sharing a refractive optics, plates sharing a diffuse
 	reflector seen through the medium, and a floor sharing a Lambertian receiver: the first two need
@@ -453,10 +460,11 @@ def media_scene():
 	"""
 	from tracer.media import Medium, HenyeyGreenstein
 	from tracer.refraction import Refractor
-	glass, fog = Medium(1.5), FOG()
-	lens = oc.accounted(Refractor((fog, glass)), 'Location')
-	foggy = oc.accounted(oc.Reflector(oc.rf.Constant(.3), oc.rf.Diffuse(), medium=fog), 'Location')
-	floor = oc.accounted(oc.Reflector(oc.rf.Constant(.4), oc.rf.Diffuse(), medium=fog), 'Absorber')
+	glass, around = Medium(1.5), FOG() if fog else Medium(1.)
+	medium = around if fog else None # without fog: rays untagged (legacy, ref_index only)
+	lens = oc.accounted(Refractor((around, glass)), *(('Location', 'Attenuator') if fog else ('Location',)))
+	foggy = oc.accounted(oc.Reflector(oc.rf.Constant(.3), oc.rf.Diffuse(), medium=medium), 'Location')
+	floor = oc.accounted(oc.Reflector(oc.rf.Constant(.4), oc.rf.Diffuse(), medium=medium), 'Absorber')
 	rng = N.random.default_rng(8)
 	objs = [AssembledObject(Surface(RectPlateGM(10., 10.), floor), bounds=BoundaryBox([[-5., -5., -.1], [5., 5., .1]]),
 		transform=generate_transform(N.r_[1., 0., 0.], 0., N.c_[[0., 0., -3.5]]))]
@@ -477,7 +485,7 @@ class TestRaysOnDevice(unittest.TestCase):
 	optics and random numbers on the GPU. Groups whose optics or accountants need the host (different
 	accountants on one function, refraction, media) are processed there and their rays brought back.
 	"""
-	def run_both(self, asm, media=False, small=0):
+	def run_both(self, asm, media=None, small=0, host_groups=None, rtol=0.):
 		import cupy
 		from tracer.warp_backend import WarpClosestHit
 		from tracer.media import Medium
@@ -503,8 +511,10 @@ class TestRaysOnDevice(unittest.TestCase):
 				cupy.random.seed(2)
 				N.random.seed(5)
 				b = rays()
-				if media:
+				if media == 'fog':
 					b.set_medium(FOG())
+				elif media == 'legacy':
+					b.set_ref_index(N.ones(b.get_num_rays()))
 				e = TracerEngine(asm, loglevel=logging.NOTSET)
 				with gpu_for_all_calls():
 					e.ray_tracer(b, reps=20, min_energy=1e-9, tree=True, accel=True, escape=escape,
@@ -512,6 +522,8 @@ class TestRaysOnDevice(unittest.TestCase):
 				records = [s.get_optics_manager().get_all_hits() if hasattr(s.get_optics_manager(), 'get_all_hits') else None
 					for s in asm.get_surfaces()]
 				out.append(((e.tree, records), escaped, len(calls)))
+				if keep and host_groups is not None:
+					self.assertEqual(e.host_groups, host_groups)
 				calls.clear()
 		finally:
 			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device = saved
@@ -521,8 +533,8 @@ class TestRaysOnDevice(unittest.TestCase):
 		self.assertGreater(n_dev, 0) # the bounces ran with the rays on the GPU
 		for level in range(dev[0].num_bunds()):
 			self.assertIs(type(dev[0][level].get_vertices()), N.ndarray) # the tree is on the host
-		assert_same(self, host, dev)
-		N.testing.assert_array_equal(esc_dev, esc_host)
+		assert_same(self, host, dev, rtol)
+		N.testing.assert_allclose(esc_dev, esc_host, rtol=rtol, atol=0.)
 		self.assertTrue(len(esc_dev))
 
 	def test_shared_and_own_optics(self):
@@ -535,6 +547,108 @@ class TestRaysOnDevice(unittest.TestCase):
 		"""Bundles falling below WarpClosestHit.SMALL rays continue on the host."""
 		self.run_both(scene(True), small=15000)
 
+	def test_media(self):
+		"""Refraction, scattering media, attenuation: processed with the rays on the GPU."""
+		# attenuations now computed on the GPU (other rounding): within 1e-12
+		self.run_both(media_scene(), media='fog', host_groups=0, rtol=1e-12)
+
+	def test_untagged_rays(self):
+		"""Untagged rays (ref_index only): their sides found from their values on the host."""
+		self.run_both(media_scene(fog=False), media='legacy', host_groups=0, rtol=1e-12)
+
+	def test_periodic(self):
+		"""Periodic boundaries in a scattering medium, keeping the path left to the next scattering."""
+		from tracer.periodic import Periodic
+		fog = FOG()
+		walls = oc.accounted(Periodic(4., fog), 'Location')
+		floor = oc.accounted(oc.Reflector(oc.rf.Constant(.4), oc.rf.Diffuse(), medium=fog), 'Absorber')
+		objs = [AssembledObject(Surface(RectPlateGM(4., 4.), floor), bounds=BoundaryBox([[-2., -2., -.1], [2., 2., .1]]),
+			transform=generate_transform(N.r_[1., 0., 0.], 0., N.c_[[0., 0., -3.5]]))]
+		for k, (axis, pos) in enumerate(((N.r_[0., 1., 0.], [2., 0., -1.5]), (N.r_[0., 1., 0.], [-2., 0., -1.5]),
+				(N.r_[1., 0., 0.], [0., 2., -1.5]), (N.r_[1., 0., 0.], [0., -2., -1.5]))):
+			sign = 1. if k % 2 == 0 else -1.
+			objs.append(AssembledObject(Surface(RectPlateGM(4., 4.), oc.copy_optical_manager(walls)),
+				bounds=BoundaryBox([[-2.1]*3, [2.1]*3]), transform=generate_transform(axis, sign*N.pi/2., N.c_[pos])))
+		# Scattering at periodic boundaries is drawn on the CPU for host rays, on the GPU for rays kept
+		# there: the same absorbed energy within the noise.
+		import cupy
+		from tracer.warp_backend import WarpClosestHit
+		from tracer.media import Medium
+		asm = Assembly(objects=objs)
+		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device
+		WarpClosestHit.SMALL = 0
+		stats = []
+		try:
+			for keep in (False, True):
+				TracerEngine.keep_rays_on_device = keep
+				tot = []
+				for seed in range(8):
+					for s in asm.get_surfaces():
+						s.get_optics_manager().reset()
+					N.random.seed(seed); cupy.random.seed(seed)
+					b = rays()
+					b.set_medium(FOG())
+					e = TracerEngine(asm, loglevel=logging.NOTSET)
+					with gpu_for_all_calls():
+						e.ray_tracer(b, reps=40, min_energy=1e-9, tree=False, accel=True, backend='warp', device='cuda:0',
+							optics_device='cuda')
+					tot.append(asm.get_surfaces()[0].get_optics_manager().get_all_hits()[0].sum())
+				if keep:
+					self.assertEqual(e.host_groups, 0)
+				stats.append((N.mean(tot), N.std(tot)/N.sqrt(len(tot))))
+		finally:
+			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device = saved
+		(a, sa), (b, sb) = stats
+		self.assertGreater(a, 0.)
+		self.assertLess(abs(a - b), 5.*N.hypot(sa, sb) + 1e-9*a)
+
 	def test_host_groups(self):
-		"""Refractive and media optics: processed on the host within a trace on the GPU."""
-		self.run_both(media_scene(), media=True)
+		"""A function shared with different accountants: processed on the host, its rays brought back."""
+		self.run_both(scene())
+
+@unittest.skipUnless(HAVE_CUPY and warp is not None, 'needs CuPy, Warp and a CUDA GPU')
+class TestBackwardRaysOnDevice(unittest.TestCase):
+	"""
+	Backward tracing with the rays on the GPU (sensor rays drawn there, adjoint optics, next-event
+	estimation, roulette and scores there): the flux of rays copied to the host at each bounce, within
+	the noise, with no group processed on the host.
+	"""
+	def test_flux(self):
+		import cupy
+		from tracer.backward import SurfaceSensor, SurfaceEmitter, backward_trace
+		from tracer.backward.emitters import PointEmitter
+		from tracer.warp_backend import WarpClosestHit
+		lamp = Surface(RoundPlateGM(1.), oc.LambertianReceiver(1.), location=N.r_[0., 0., 4.])
+		floor = Surface(RectPlateGM(20., 20.), oc.Lambertian(.4))
+		receiver = Surface(RectPlateGM(6., 6.), oc.LambertianReceiver(1.), location=N.r_[0., 0., .01])
+		objs = [AssembledObject(surfs=[lamp], bounds=[BoundaryBox([[-1.1, -1.1, 3.9], [1.1, 1.1, 4.1]])]),
+			AssembledObject(surfs=[floor], bounds=[BoundaryBox([[-10., -10., -.1], [10., 10., .1]])]),
+			AssembledObject(surfs=[receiver], bounds=[BoundaryBox([[-3., -3., 0.], [3., 3., .02]])])]
+		rng = N.random.default_rng(0)
+		shared = oc.Lambertian(.5)
+		for k in range(30):
+			x, y, z = rng.uniform(-4., 4.), rng.uniform(-4., 4.), rng.uniform(.5, 3.)
+			objs.append(AssembledObject(surfs=[Surface(SphericalGM(.3), shared, location=N.r_[x, y, z])],
+				bounds=[BoundaryBox([[x - .31, y - .31, z - .31], [x + .31, y + .31, z + .31]])]))
+		engine = TracerEngine(Assembly(objects=objs), loglevel=logging.NOTSET)
+		emitters = [SurfaceEmitter(lamp, exitance=1000., side='back'), PointEmitter(N.r_[2., 2., 3.5], 500.)]
+		saved = WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device
+		WarpClosestHit.SMALL = 0
+		stats = []
+		try:
+			for keep in (False, True):
+				TracerEngine.keep_rays_on_device = keep
+				vals = []
+				for seed in range(12):
+					N.random.seed(seed); cupy.random.seed(seed)
+					with gpu_for_all_calls():
+						b = backward_trace(engine, SurfaceSensor(receiver, 20000, side='front'), emitters, nee=True,
+							accel=True, reps=20, roulette=.05, backend='warp', device='cuda:0', optics_device='cuda')
+					vals.append(b.values.sum())
+				if keep:
+					self.assertEqual(engine.host_groups, 0)
+				stats.append((N.mean(vals), N.std(vals)/N.sqrt(len(vals))))
+		finally:
+			WarpClosestHit.SMALL, TracerEngine.keep_rays_on_device = saved
+		(a, sa), (b, sb) = stats
+		self.assertLess(abs(a - b), 5.*N.hypot(sa, sb))

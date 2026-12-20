@@ -30,6 +30,7 @@ may change the optics' behaviour).
 """
 import warnings
 import numpy as N
+from tracer.array_module import xp_of
 from tracer import optics_callables as oc
 from tracer import reflectance as rf
 from tracer import spectral
@@ -86,7 +87,8 @@ def _needs_wavelengths(dist):
 def _local(d, w, n):
 	"""Incidence angles of the directions d (as travelled) and the local coordinates of w."""
 	t, b, nn, cos_i = rf.local_frames(d, n)
-	return N.arccos(cos_i), N.array([N.sum(w*t, axis=0), N.sum(w*b, axis=0), N.sum(w*nn, axis=0)])
+	xp = xp_of(d, w, n)
+	return xp.arccos(cos_i), xp.stack([xp.sum(w*t, axis=0), xp.sum(w*b, axis=0), xp.sum(w*nn, axis=0)])
 
 class DeltaAdapter(object):
 	"""Optics with delta parts only, or unknown: no next-event estimation, weights unchanged."""
@@ -97,6 +99,10 @@ class DeltaAdapter(object):
 		self.optics = optics
 		self.adjoint = adjoint
 
+	def on_device(self):
+		"""True if the calls of this adapter take arrays on the GPU (rays kept there)."""
+		return type(self) is DeltaAdapter
+
 	def prepare(self, rays, selector, geometry=None):
 		"""Incoming rays and hit geometry of the next calls (wavelength-dependent, one-sided optics)."""
 		pass
@@ -105,7 +111,7 @@ class DeltaAdapter(object):
 		return 1.
 
 	def sampled_delta(self, d, w, n):
-		return N.ones(d.shape[1], dtype=bool)
+		return xp_of(d).ones(d.shape[1], dtype=bool)
 
 class ReflectorAdapter(DeltaAdapter):
 	"""
@@ -158,6 +164,10 @@ class ReflectorAdapter(DeltaAdapter):
 		self._wl = None
 		self._front = 1.
 
+	def on_device(self):
+		"""Grey or angular absorptances and the diffuse-family distributions run on the GPU."""
+		return not (self._brdf or self._spectral) and isinstance(self.absorptance, (rf.Constant, rf.Angular))
+
 	# Reflectance ------------------------------------------------------------------------------
 
 	def prepare(self, rays, selector, geometry=None):
@@ -165,7 +175,9 @@ class ReflectorAdapter(DeltaAdapter):
 		self._front = 1.
 		if getattr(self.optics, 'one_sided', False) and geometry is not None:
 			up = geometry.up() # one direction, or one per hit (surfaces processed together)
-			self._front = N.sum(rays.get_directions(selector)*(up[:,None] if up.ndim == 1 else up), axis=0) <= 0.
+			d = rays.get_directions(selector)
+			up = xp_of(d).asarray(up)
+			self._front = (d*(up[:,None] if up.ndim == 1 else up)).sum(axis=0) <= 0.
 		if not self._spectral:
 			return
 		if spectral.is_hyperspectral(rays):
@@ -307,15 +319,16 @@ class ReflectorAdapter(DeltaAdapter):
 
 	def sampled_delta(self, d, w, n):
 		dist = self.distribution
+		xp = xp_of(d)
 		if not self.nee:
-			return N.ones(d.shape[1], dtype=bool)
+			return xp.ones(d.shape[1], dtype=bool)
 		if self._brdf:
-			return N.zeros(d.shape[1], dtype=bool)
+			return xp.zeros(d.shape[1], dtype=bool)
 		if type(dist) is rf.SpecularDiffuse or self._adjoint_dist is not None:
 			return N.sum((w - _reflection(d, n))**2, axis=0) < 1e-18
 		if type(dist) is rf.SemiDiffuse:
 			return ~self._diffuse(d, n)
-		return N.zeros(d.shape[1], dtype=bool)
+		return xp.zeros(d.shape[1], dtype=bool)
 
 class RoughRefractiveAdapter(DeltaAdapter):
 	"""

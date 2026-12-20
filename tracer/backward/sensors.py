@@ -13,6 +13,7 @@ estimation at the sensor's own points (surface sensors), vertex0.
 """
 import numpy as N
 from tracer.ray_bundle import RayBundle
+from tracer.array_module import xp_of, to_numpy
 from tracer.flat_surface import RectPlateGM, RoundPlateGM
 from tracer.cylinder import FiniteCylinder
 from tracer.backward._vectors import cosine_hemisphere
@@ -101,15 +102,16 @@ def _medium_options(sensor, medium, ref_index, scat_coeff):
 def _finish(bundle, n, ref_index, spectral_grid, nee, bsdf_pdf, wavelength=None, spectra_dtype=float, scat_coeff=None,
 		medium=None):
 	"""Common properties of sensor bundles."""
+	xp = xp_of(bundle.get_vertices()) # CuPy for rays generated on the GPU
 	if wavelength is not None:
-		bundle._create_property('wavelengths', N.full(n, wavelength))
+		bundle._create_property('wavelengths', xp.full(n, wavelength))
 	if ref_index is not None:
 		if dispersion.is_material(ref_index): # dispersive medium: the index per the convention
-			bundle.set_ref_index(N.full(n, dispersion.start_tag(ref_index, spectral_grid, wavelength)))
+			bundle.set_ref_index(xp.full(n, dispersion.start_tag(ref_index, spectral_grid, wavelength)))
 		else:
-			bundle.set_ref_index(N.full(n, float(ref_index)))
+			bundle.set_ref_index(xp.full(n, float(ref_index)))
 	if scat_coeff is not None:
-		bundle._create_property('scat_coeff', N.full(n, float(scat_coeff)))
+		bundle._create_property('scat_coeff', xp.full(n, float(scat_coeff)))
 	if nee:
 		bundle._create_property('bsdf_pdf', bsdf_pdf)
 	if spectral_grid is not None:
@@ -178,12 +180,20 @@ class SurfaceSensor(object):
 			raise ValueError('absorbed=True needs optics with a reflected_fraction(directions, normals) method')
 		return 1. - opt.reflected_fraction(-dirs, normals)
 
-	def generate(self, nee=False):
+	def on_device(self):
+		"""True if generate() can make its rays on the GPU (generate(xp=cupy)): no spectra, no medium."""
+		return self.spectral_grid is None and self.medium is None
+
+	def generate(self, nee=False, xp=N):
+		"""
+		The sensor's rays, tally and NEE start. xp - cupy: the rays drawn on the GPU (see on_device()),
+		for traces keeping their rays there; the tally stays on the host.
+		"""
 		n = self.n_rays
 		g = self.surface.get_geometry_manager()
 		frame = self.surface._temp_frame
 		g._working_frame = frame # for clips by bounding volume (global)
-		local, normals_local, weights = g.sample_weighted(n)
+		local, normals_local, weights = g.sample_weighted(n, xp=xp)
 		keep = weights > 0. # weighted samples: the area per sample, 0 off the surface
 		local, normals_local, weights = local[:,keep], normals_local[:,keep], weights[keep]
 		drawn, n = n, int(keep.sum())
@@ -191,30 +201,32 @@ class SurfaceSensor(object):
 			index, areas, shape = (lambda p: N.zeros(p.shape[1], dtype=int)), N.array([g.area()]), (1,)
 		elif callable(self.bins):
 			index = lambda p: self.bins(p)[0]
-			_, areas, shape = self.bins(local)
+			_, areas, shape = self.bins(to_numpy(local))
 		else:
 			index, areas, shape = _bins(g, self.bins)
-		bin_of_sample = index(local)
+		bin_of_sample = N.asarray(index(to_numpy(local))) # bins on the host (functions of the user's)
 		# Sort samples by bin, so sample ids follow the bins.
 		order = N.argsort(bin_of_sample, kind='stable')
-		local, normals_local, bin_of_sample = local[:,order], normals_local[:,order], bin_of_sample[order]
+		bin_of_sample = bin_of_sample[order]
+		order = xp.asarray(order)
+		local, normals_local = local[:,order], normals_local[:,order]
 		weights = weights[order]
 
-		R, t = frame[:3,:3], frame[:3,3]
-		points = N.dot(R, local) + t[:,None]
-		normals = N.dot(R, normals_local)
+		R, t = xp.asarray(frame[:3,:3]), xp.asarray(frame[:3,3])
+		points = xp.dot(R, local) + t[:,None]
+		normals = xp.dot(R, normals_local)
 		if self.side == 'back':
 			normals = -normals
 		dirs = cosine_hemisphere(normals)
 		energy = weights*N.pi/drawn*self._absorptance(dirs, normals)
-		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=N.arange(n))
-		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.sum(dirs*normals, axis=0)/N.pi, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
+		bundle = RayBundle(vertices=points, directions=dirs, energy=energy, sample_id=xp.arange(n))
+		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, (dirs*normals).sum(axis=0)/N.pi, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 		tally = Tally(bin_of_sample, N.size(areas), self.spectral_grid, self.ref_index, self.wavelength is not None,
 			self.color_only)
 		vertex0 = None
 		if nee:
 			# Importance of a direction w: (A/N)*cos*absorptance, sampled with the density cos/pi.
-			unit = RayBundle(vertices=points, directions=dirs, energy=weights/drawn, sample_id=N.arange(n))
+			unit = RayBundle(vertices=points, directions=dirs, energy=weights/drawn, sample_id=xp.arange(n))
 			_finish(unit, n, self.ref_index, self.spectral_grid, False, None, self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 			def f_cos(w):
 				c = N.sum(w*normals, axis=0)

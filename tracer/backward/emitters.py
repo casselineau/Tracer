@@ -21,7 +21,7 @@ leaving the scene (the engine's escape hook); the others are surfaces of the sce
 when backward rays hit them (see tracer.backward.wrappers.AdjointOptics), or points.
 """
 import numpy as N
-from tracer.array_module import xp_of
+from tracer.array_module import xp_of, to_numpy
 from tracer.ray_bundle import RayBundle
 from tracer import spectral
 from tracer.backward._vectors import from_local, CosineTable
@@ -29,8 +29,15 @@ from tracer.backward._vectors import from_local, CosineTable
 def _profile(f):
 	"""Relative radiance profile as a function of u = cos(theta): None for a uniform one."""
 	if f is None:
-		return lambda u: N.ones(N.shape(u))
-	return f
+		return lambda u: xp_of(u).ones(N.shape(u))
+	return lambda u: _on_host(f, u)
+
+def _on_host(f, x):
+	"""A user function f(x) of NumPy arrays, for x on the GPU too (evaluated on a host copy)."""
+	xp = xp_of(x)
+	if xp is N:
+		return f(x)
+	return xp.asarray(N.asarray(f(to_numpy(x)), dtype=float))
 
 def _spectrum(spectrum):
 	"""(wavelengths, values normalised to a unit integral) or None."""
@@ -176,19 +183,21 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 
 	def _emission_cos(self, points, directions):
 		"""Cosine between the emission direction (-directions) and the emitting side's normal."""
+		xp = xp_of(points, directions)
 		g, R, t = self._geometry()
-		local = N.dot(R.T, points - t[:,None])
-		normals = N.dot(R, g._outward_normals(local))
-		cos = -N.sum(directions*normals, axis=0)
+		R, t = xp.asarray(R), xp.asarray(t)
+		local = xp.dot(R.T, points - t[:,None])
+		normals = xp.dot(R, g._outward_normals(local))
+		cos = -xp.sum(directions*normals, axis=0)
 		if self.side == 'back':
 			return -cos
 		if self.side == 'both':
-			return N.abs(cos)
+			return xp.abs(cos)
 		return cos
 
 	def radiance(self, points, directions):
 		cos = self._emission_cos(points, directions)
-		L = N.zeros(len(cos))
+		L = xp_of(cos).zeros(len(cos))
 		emitting = cos > 0.
 		L[emitting] = self.L0*self._f(cos[emitting])
 		return L
@@ -246,10 +255,11 @@ class DirectionalEmitter(Emitter):
 		self.L0 = self.irradiance/(2.*N.pi*self._flux_table.total)
 
 	def radiance(self, points, directions):
+		xp = xp_of(directions)
 		if self.delta:
-			return N.zeros(directions.shape[1])
-		u = -N.dot(self.direction, directions)
-		L = N.zeros(len(u))
+			return xp.zeros(directions.shape[1])
+		u = -xp.dot(xp.asarray(self.direction), directions)
+		L = xp.zeros(len(u))
 		inside = u >= self._radiance_table.u_min
 		L[inside] = self.L0*self._f(u[inside])
 		return L
@@ -271,7 +281,8 @@ class DirectionalEmitter(Emitter):
 	def connect(self, points):
 		"""Collimated beam: directions towards it, distances (inf) and irradiance factors."""
 		n = points.shape[1]
-		return N.tile(-self.direction[:,None], (1, n)), N.full(n, N.inf), N.full(n, self.irradiance)
+		xp = xp_of(points)
+		return xp.tile(xp.asarray(-self.direction)[:,None], (1, n)), xp.full(n, N.inf), xp.full(n, self.irradiance)
 
 	def forward_bundle(self, num_rays, aperture, spectral_grid=None):
 		"""
@@ -317,12 +328,13 @@ class PointEmitter(Emitter):
 		self.spectrum = _spectrum(spectrum)
 
 	def radiance(self, points, directions):
-		return N.zeros(directions.shape[1])
+		return xp_of(directions).zeros(directions.shape[1])
 
 	def connect(self, points):
 		"""Directions towards the point, distances and irradiance factors I/r**2."""
-		v = self.position[:,None] - points
-		dist = N.sqrt(N.sum(v**2, axis=0))
+		xp = xp_of(points)
+		v = xp.asarray(self.position)[:,None] - points
+		dist = xp.sqrt(xp.sum(v**2, axis=0))
 		return v/dist, dist, self.intensity/dist**2
 
 	def forward_bundle(self, num_rays, spectral_grid=None):
@@ -350,8 +362,8 @@ class EnvironmentEmitter(Emitter):
 
 	def radiance(self, points, directions):
 		if callable(self._L):
-			return N.asarray(self._L(directions), dtype=float)
-		return N.full(directions.shape[1], float(self._L))
+			return _on_host(self._L, directions)
+		return xp_of(directions).full(directions.shape[1], float(self._L))
 
 	def pdf(self, points, directions):
 		xp = xp_of(points, directions)

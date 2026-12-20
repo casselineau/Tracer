@@ -29,10 +29,16 @@ class Periodic(object):
 		self.medium = medium
 		self.attenuations = self.spectral_attenuations = None
 
+	def on_device_rays(self):
+		"""Rays kept on the GPU (TracerEngine.ray_tracer) are processed there."""
+		return True
+
 	def __call__(self, geometry, rays, selector):
 		n = len(selector)
 		if n == 0:
 			return RayBundle().empty_bund()
+		from tracer.array_module import xp_of
+		xp = xp_of(selector) # CuPy for rays kept on the GPU: everything there
 		m = self.medium
 		inters = geometry.get_intersection_points_global()
 		directions = rays.get_directions(selector)
@@ -40,39 +46,41 @@ class Periodic(object):
 		s_c = prop(rays, 'scat_coeff', selector)
 		keep = m is not None and m.scattering is not None
 		if m is None:
-			if s_c is not None and N.any(N.real(s_c) != 0.):
+			if s_c is not None and bool(xp.any(s_c.real != 0.)):
 				raise ValueError('Rays in a scattering medium reach a periodic boundary without a medium: '
 					'give it the medium (Periodic(period, medium))')
-			scat, to_scatter = N.zeros(n, dtype=bool), None
+			scat, to_scatter = xp.zeros(n, dtype=bool), None
 		else:
 			side = resolve((m,), rays, selector)
+			# on the GPU for rays kept there (scatter follows them), on the CPU otherwise
 			scat, points, dirs, to_scatter = scatter((m,), side, rays, selector, inters, keep_path_lengths=keep)
-		hs = N.flatnonzero(scat)
-		ns = N.flatnonzero(~scat)
+		hs = xp.flatnonzero(scat)
+		ns = xp.flatnonzero(~scat)
 		# parts: scattered (key 0), stopped (1) and translated (2) copies
-		loc = N.concatenate((hs, ns, ns))
-		keys = N.concatenate((N.zeros(len(hs), dtype=int), N.ones(len(ns), dtype=int), N.full(len(ns), 2)))
-		order = N.lexsort((keys, loc))
+		loc = xp.concatenate((hs, ns, ns))
+		keys = xp.concatenate((xp.zeros(len(hs), dtype=int), xp.ones(len(ns), dtype=int), xp.full(len(ns), 2)))
+		order = xp.lexsort(xp.stack((keys, loc)))
 		loc = loc[order]
-		cat = lambda a, b, c: N.concatenate((a, b, c), axis=-1)[..., order]
-		vertices = cat(points if len(hs) else N.zeros((3, 0)), inters[:,ns], inters[:,ns] + self.period*geometry.get_normals()[:,ns])
-		ends = cat(points if len(hs) else N.zeros((3, 0)), inters[:,ns], inters[:,ns]) # of the paths in the medium
-		props = dict(vertices=vertices, direction=cat(dirs if len(hs) else N.zeros((3, 0)), directions[:,ns], directions[:,ns]),
-			energy=cat(energy[hs], N.zeros(len(ns)), energy[ns]), parents=selector[loc])
+		cat = lambda a, b, c: xp.concatenate((a, b, c), axis=-1)[..., order]
+		none = xp.zeros((3, 0))
+		vertices = cat(points if len(hs) else none, inters[:,ns], inters[:,ns] + self.period*geometry.get_normals()[:,ns])
+		ends = cat(points if len(hs) else none, inters[:,ns], inters[:,ns]) # of the paths in the medium
+		props = dict(vertices=vertices, direction=cat(dirs if len(hs) else none, directions[:,ns], directions[:,ns]),
+			energy=cat(energy[hs], xp.zeros(len(ns)), energy[ns]), parents=selector[loc])
 		S = prop(rays, 'spectra', selector)
 		if S is not None:
 			props['spectra'] = cat(S[:,hs], N.zeros((S.shape[0], len(ns))), S[:,ns])
 		if keep:
-			left = N.real(s_c[ns]) + 1j*to_scatter[~scat] if s_c is not None else N.real(m.scat_coeff) + 1j*to_scatter[~scat]
-			real = N.real(s_c[hs]) if s_c is not None else N.full(len(hs), m.scat_coeff)
+			left = s_c[ns].real + 1j*to_scatter[~scat] if s_c is not None else N.real(m.scat_coeff) + 1j*to_scatter[~scat]
+			real = s_c[hs].real if s_c is not None else xp.full(len(hs), m.scat_coeff)
 			props['scat_coeff'] = cat(real.astype(complex), left, left)
 		outg = rays.inherit(selector[loc], **props)
 		if m is not None:
 			if m.attenuates:
-				self.attenuations, self.spectral_attenuations = attenuate((m,), N.zeros(len(loc), dtype=int), rays, outg,
+				self.attenuations, self.spectral_attenuations = attenuate((m,), xp.zeros(len(loc), dtype=int), rays, outg,
 					path_ends=ends, xp=getattr(geometry, 'xp', N))
 			else:
-				self.attenuations = N.zeros(len(loc))
+				self.attenuations = xp.zeros(len(loc))
 				self.spectral_attenuations = N.zeros(props['spectra'].shape) \
 					if S is not None and spectral.is_hyperspectral(rays) else None
 			tag(outg, m)

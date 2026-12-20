@@ -21,7 +21,7 @@ Tags are indices in this process's registry of media: rays pickled to another pr
 their tags only if that process created the same media in the same order (fork does).
 """
 import numpy as N
-from tracer.array_module import to_numpy
+from tracer.array_module import to_numpy, xp_of
 from ray_trace_utils.sampling import Henyey_Greenstein
 from tracer import spectral, dispersion, optics
 
@@ -168,11 +168,12 @@ class Medium(object):
 		"""
 		n = len(selector)
 		if not self.dispersive:
-			return N.full(n, self.index)
+			return xp_of(selector).full(n, self.index)
 		if spectral.is_hyperspectral(rays):
 			lam = dispersion.tag_wavelengths(rays.get_spectra(selector), rays.spectral_grid)
 			return self.m(lam)
-		return self.m(rays.get_wavelengths(selector))
+		xp = xp_of(selector)
+		return xp.asarray(self.m(to_numpy(rays.get_wavelengths(selector))))
 
 class RaysMedium(object):
 	"""
@@ -211,7 +212,7 @@ def prop(rays, name, selector=None):
 def tags_of(rays, selector):
 	"""Medium tags of the rays (UNTAGGED where none)."""
 	t = prop(rays, 'medium_tag', selector)
-	return N.full(len(selector), UNTAGGED) if t is None else N.asarray(t)
+	return xp_of(selector).full(len(selector), UNTAGGED) if t is None else t
 
 def _legacy_side(media, rays, selector):
 	"""
@@ -261,24 +262,43 @@ def resolve(media, rays, selector):
 	single medium, that medium.
 	"""
 	n = len(selector)
+	xp = xp_of(selector) # rays kept on the GPU: their sides there
 	if len(media) == 1 and isinstance(media[0], RaysMedium):
-		return N.zeros(n, dtype=int)
+		return xp.zeros(n, dtype=int)
 	tags = tags_of(rays, selector)
-	side = N.full(n, -1)
+	side = xp.full(n, -1)
 	for k, m in enumerate(media):
 		side[tags == m.tag] = k
 	stray = (tags != UNTAGGED) & (side == -1)
 	if stray.any():
 		raise ValueError('Rays in %s reach a surface bordering %s only: the scene is inconsistent (see tracer.media)'
-			% (', '.join(repr(Medium.of(t)) for t in N.unique(tags[stray])), ', '.join(repr(m) for m in media)))
-	untagged = N.flatnonzero(side == -1)
+			% (', '.join(repr(Medium.of(t)) for t in N.unique(to_numpy(tags[stray]))), ', '.join(repr(m) for m in media)))
+	untagged = xp.flatnonzero(side == -1)
 	if len(untagged):
 		if len(media) == 1:
 			side[untagged] = 0
+		elif xp is not N: # rays on the GPU: their values read on the host
+			sel = to_numpy(selector[untagged])
+			side[untagged] = xp.asarray(_legacy_side(media, HostRays(rays), sel))
 		else:
 			side[untagged] = _legacy_side(media, rays, selector[untagged]) if len(untagged) < n else \
 				_legacy_side(media, rays, selector)
 	return side
+
+class HostRays(object):
+	"""The properties of rays kept on the GPU read as host arrays (get_<property>(selector))."""
+	def __init__(self, rays):
+		self._rays = rays
+		self.spectral_grid = getattr(rays, 'spectral_grid', None)
+
+	def has_property(self, name):
+		return self._rays.has_property(name)
+
+	def __getattr__(self, name):
+		if not name.startswith('get_'):
+			raise AttributeError(name)
+		get = getattr(self._rays, name)
+		return lambda selector=None: to_numpy(get(selector))
 
 def scatter(media, side, rays, selector, inters, keep_path_lengths=False, xp=N):
 	"""
@@ -290,31 +310,32 @@ def scatter(media, side, rays, selector, inters, keep_path_lengths=False, xp=N):
 	(physical units; see optics.scattering), or None if no medium scatters. xp - array module of the
 	draws and arithmetic (CuPy: on the GPU); the results are NumPy arrays.
 	"""
+	sx = xp_of(side) # rays kept on the GPU: computed and returned there
+	if sx is not N:
+		xp = sx
+	back = to_numpy if sx is N else (lambda a: a) # results on the rays' module
 	coeffs = N.array([m.scat_coeff for m in media])
-	if not N.any(coeffs[side] > 0.) and not keep_path_lengths:
-		return N.zeros(len(selector), dtype=bool), None, None, None
-	from tracer.array_module import to_numpy
+	if not bool(sx.any(sx.asarray(coeffs)[side] > 0.)) and not keep_path_lengths:
+		return sx.zeros(len(selector), dtype=bool), None, None, None
 	on = (lambda a: a) if xp is N else xp.asarray
-	scaling = on(N.array([m.scaling for m in media])[side])
+	scaling = on(sx.asarray(N.array([m.scaling for m in media]))[side])
 	prev = on(rays.get_vertices(selector))
 	lengths = xp.sqrt(xp.sum((on(inters) - prev)**2, axis=0))*scaling
-	sigma = on(coeffs[side])
+	sigma = on(sx.asarray(coeffs)[side])
 	s_c = prop(rays, 'scat_coeff', selector)
 	if s_c is not None:
-		if not N.isrealobj(s_c): # path left to the next scattering, from a periodic boundary
-			sigma = sigma + 1j*on(N.imag(s_c))
+		if xp_of(s_c).iscomplexobj(s_c): # path left to the next scattering, from a periodic boundary
+			sigma = sigma + 1j*on(s_c.imag)
 	out = optics.scattering(sigma, lengths, keep_path_lengths)
 	scat, paths = out[0], out[1]
-	to_scatter = to_numpy(out[2]) if keep_path_lengths else None
+	to_scatter = back(out[2]) if keep_path_lengths else None
 	paths = paths/scaling
 	if not scat.any():
-		return to_numpy(scat), None, None, to_scatter
+		return back(scat), None, None, to_scatter
 	d = on(rays.get_directions(selector))
 	points = prev[:,scat] + paths[scat]*d[:,scat]
-	s_side = side[to_numpy(scat)]
-	ths, phis = N.zeros(len(s_side)), N.zeros(len(s_side))
-	if xp is not N:
-		ths, phis = xp.asarray(ths), xp.asarray(phis)
+	s_side = side[scat] if sx is not N else side[to_numpy(scat)]
+	ths, phis = xp.zeros(len(s_side)), xp.zeros(len(s_side))
 	for k, m in enumerate(media): # draws medium by medium, in the surface's order
 		these = s_side == k
 		if these.any():
@@ -324,7 +345,7 @@ def scatter(media, side, rays, selector, inters, keep_path_lengths=False, xp=N):
 	dirs = xp.stack([xp.sin(ths)*xp.cos(phis), xp.sin(ths)*xp.sin(phis), xp.cos(ths)]) if xp is not N else \
 		N.array([N.sin(ths)*N.cos(phis), N.sin(ths)*N.sin(phis), N.cos(ths)])
 	dirs = rotate_z_to_normal(dirs, d[:,scat]) # about the incident directions
-	return to_numpy(scat), to_numpy(points), to_numpy(dirs), to_scatter
+	return back(scat), back(points), back(dirs), to_scatter
 
 def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, xp=N):
 	"""
@@ -335,25 +356,27 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 	each node (e.g. cupy: computed on the GPU, applied on the host).
 	"""
 	parents = new_bundle.get_parents()
+	ax = xp_of(parents) # rays kept on the GPU: computed there
+	parent_side = ax.asarray(parent_side)
 	prev = previous_bundle.get_vertices(parents)
 	ends = new_bundle.get_vertices() if path_ends is None else path_ends
-	lengths = N.sqrt(N.sum((ends - prev)**2, axis=0))
-	scaling = N.array([m.scaling for m in media])[parent_side]
-	if N.any(scaling != 1.):
+	lengths = ax.sqrt(ax.sum((ends - prev)**2, axis=0))
+	scaling = ax.asarray(N.array([m.scaling for m in media]))[parent_side]
+	if bool(ax.any(scaling != 1.)):
 		lengths = lengths*scaling
 	poly = spectral.is_hyperspectral(new_bundle)
 	spectra_before = new_bundle.get_spectra() if poly else None
 	energy = new_bundle.get_energy()
-	grey = N.array([m.attenuation is not None for m in media])[parent_side]
-	mu = N.array([0. if m.attenuation is None else m.attenuation for m in media])[parent_side]
-	absorbing = N.array([m.attenuation is None and not isinstance(m, RaysMedium)
-		and (m.dispersive or complex(m.index).imag != 0.) for m in media])
-	rays_k = N.array([m.attenuation is None and isinstance(m, RaysMedium) for m in media])[parent_side]
+	grey = ax.asarray(N.array([m.attenuation is not None for m in media]))[parent_side]
+	mu = ax.asarray(N.array([0. if m.attenuation is None else m.attenuation for m in media]))[parent_side]
+	absorbing = ax.asarray(N.array([m.attenuation is None and not isinstance(m, RaysMedium)
+		and (m.dispersive or complex(m.index).imag != 0.) for m in media]))
+	rays_k = ax.asarray(N.array([m.attenuation is None and isinstance(m, RaysMedium) for m in media]))[parent_side]
 	n = len(parents)
 	if rays_k.any():
 		# Absorption index of the rays' own ref_index (constant over the wavelengths), as the former
 		# Absorbant without coefficients.
-		k_own = N.imag(previous_bundle.get_ref_index(parents[rays_k]))
+		k_own = previous_bundle.get_ref_index(parents[rays_k]).imag
 	if poly:
 		# As before media: a grey coefficient scales the spectra and the energy alike; an absorption
 		# index per wavelength, the energy then being the integral of the new spectra.
@@ -383,18 +406,18 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 				new_energy[k_rays] = spectral.integrate(P[:,k_rays], grid)
 			new_bundle.set_energy(new_energy)
 		return energy - new_energy, spectra_before - new_bundle.get_spectra()
-	T = N.ones(n)
+	T = ax.ones(n)
 	if grey.any():
-		T[grey] = N.exp(-mu[grey]*lengths[grey])
+		T[grey] = ax.exp(-mu[grey]*lengths[grey])
 	k_rays = absorbing[parent_side]
 	new_energy = energy*T
 	if k_rays.any():
 		wl = new_bundle.get_wavelengths()[k_rays]
-		k = N.zeros(N.sum(k_rays))
+		k = ax.zeros(int(k_rays.sum()))
 		for j, m in enumerate(media):
 			these = parent_side[k_rays] == j
 			if these.any():
-				k[these] = N.imag(m.m(wl[these]))
+				k[these] = ax.asarray(N.imag(m.m(to_numpy(wl[these])))) # material indices on the host
 		new_energy[k_rays] = optics.attenuations(lengths[k_rays], k, wl, energy[k_rays])
 	if rays_k.any():
 		new_energy[rays_k] = optics.attenuations(lengths[rays_k], k_own, new_bundle.get_wavelengths()[rays_k], energy[rays_k])
@@ -407,9 +430,10 @@ def attenuate(media, parent_side, previous_bundle, new_bundle, path_ends=None, x
 
 def hit_order(selector, parents, keys):
 	"""Order putting outgoing rays (their parents, and keys within a hit) in the order of the hits in selector."""
-	pos = N.empty(int(N.max(selector)) + 1 if len(selector) else 0, dtype=int)
-	pos[selector] = N.arange(len(selector))
-	return N.lexsort((keys, pos[parents]))
+	xp = xp_of(selector, parents, keys)
+	pos = xp.empty(int(selector.max()) + 1 if len(selector) else 0, dtype=int)
+	pos[selector] = xp.arange(len(selector))
+	return xp.lexsort(xp.stack((xp.asarray(keys), pos[parents])))
 
 def tag(bundle, medium):
 	"""
@@ -419,4 +443,4 @@ def tag(bundle, medium):
 	if isinstance(medium, Medium) and bundle.get_num_rays():
 		if not bundle.has_property('medium_tag'):
 			bundle._create_property('medium_tag', None)
-		bundle.set_medium_tag(N.full(bundle.get_num_rays(), medium.tag, dtype=int))
+		bundle.set_medium_tag(xp_of(bundle.get_vertices()).full(bundle.get_num_rays(), medium.tag, dtype=int))

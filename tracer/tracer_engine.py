@@ -206,6 +206,7 @@ class TracerEngine():
 						normals=None if kernel_normals is None else to_numpy(kernel_normals))
 				b, mins, kernel_normals = host['bundle'], host['mins'], host['normals']
 				rays, back = to_numpy(rays), True
+				self.host_groups += 1
 				for s in members:
 					surfaces[s].register_hits(b)
 			v, d, prm = b.get_vertices()[:,rays], b.get_directions()[:,rays], mins[rays]
@@ -430,8 +431,11 @@ class TracerEngine():
 			calls of fewer than TracerEngine.optics_gpu_min hits stay on the CPU (faster there).
 			With backend='warp' on the same GPU, every surface in the kernel and in a group, and rays
 			without spectra, the rays stay on the GPU between bounces (bundles of at least
-			WarpClosestHit.SMALL rays; TracerEngine.keep_rays_on_device = False to disable): groups whose
-			optics or accountants need the host get a copy there; the tree, records and escaping rays
+			WarpClosestHit.SMALL rays; TracerEngine.keep_rays_on_device = False to disable). Optics with
+			on_device_rays() (Reflector with GPU parts, with or without a medium; Refractor with one ray
+			per hit; Periodic; Transparent; backward tracing's adjoint optics with grey or angular
+			reflectors and next-event estimation) process them there; other groups, and groups with
+			different or unsplittable accountants, get a host copy. The tree, records and escaping rays
 			are on the host.
 		
 		Returns: 
@@ -518,11 +522,12 @@ class TracerEngine():
 		device_rays = False
 		if self.keep_rays_on_device and compiled is not None and self._optics_xp is not None and group_optics \
 				and not len(compiled.unsupported) and all(m is not None for m in group_of) \
-				and not spectral.is_hyperspectral(bund):
+				and not spectral.is_hyperspectral(bund) and getattr(bund, '_spectra', None) is None:
 			import warp as wp
 			dev = wp.get_device(compiled.device)
 			device_rays = dev.is_cuda and dev.ordinal == self._optics_gpu.id
 		self._group_index = None
+		self.host_groups = 0 # group calls of this trace processed on the host with the rays on the GPU
 		last_full = concatenate_rays([])
 		for i in range(reps):
 			t0 = time.time()
