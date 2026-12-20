@@ -332,7 +332,8 @@ class TracerEngine():
 			pos += c.sum()
 			for k, s in enumerate(members):
 				place[s] = (id(model), k)
-				surfaces[s].register_hits(bundle)
+				# no bundle kept on the surfaces (groups processed on the host register their copy)
+				surfaces[s].register_frame()
 		# Processed in the order of their first surface hit, as ray_tracer's surface loop does (the
 		# order in which they draw random numbers).
 		groups = dict((key, g) for _, key, g in sorted(made, key=lambda x: x[0]))
@@ -474,6 +475,8 @@ class TracerEngine():
 		single - backend='warp' on a GPU: the closest-hit search in single precision, each hit then
 			computed in double precision on the surface it chose (see warp_backend.WarpClosestHit:
 			hits within single-precision rounding of each other may be told apart differently).
+			With every surface in the compiled search, the rays are kept in single precision
+			between iterations, but their vertices (RayBundle.to_single).
 			For rendering; False (default): the double-precision search, exact to the NumPy hits.
 		optics_device - None (default): optics on the CPU. 'cuda' or 'cuda:<n>': the optics of
 			grouped surfaces (group_optics) run on that GPU with CuPy, where their parts support it
@@ -527,6 +530,7 @@ class TracerEngine():
 		num_rays = bund.get_num_rays()
 
 		compiled = None # the compiled closest-hit search (backend='warp')
+		single_rays = False
 		if accel:
 			if Kd_Tree is None:
 				self.build_kd_tree(accel, **kwargs)
@@ -538,6 +542,11 @@ class TracerEngine():
 			if backend == 'warp':
 				compiled = self.compiled_hit = self.warp_closest_hit(surfaces, self.Kd_Tree, device)
 				compiled.single = bool(single)
+				# Rays kept in single precision with the single-precision search on a GPU only, every
+				# surface searched there (the NumPy intersections take exact vertices)
+				single_rays = compiled.single and compiled.device != 'cpu' and not len(compiled.unsupported)
+				if single_rays:
+					bund.to_single()
 				logging.log(self.loglevel, f'Warp closest hit on {compiled.device}; '
 					f'{len(compiled.unsupported)} of {num_surfs} surfaces intersected with NumPy')
 		else: # these are legacy arrays from the original code from Y. Meller. The objective is that the objects, through their own_rays and surface_for_next_iteration methods, drive the next bundle restrictions. It requires object-specific interaction managementm which is less relevant if we use a generic binary tree type acceleration.
@@ -608,6 +617,8 @@ class TracerEngine():
 					break
 			if not accel or compiled is None:
 				front_surf, owned_rays, rays_mins = self._intersect_ray(bund, surfaces, surfs_relevancy)
+			if single_rays and on_device and self._kernel_normals is not None: # (distances stay double: the next vertices)
+				self._kernel_normals = self._kernel_normals.astype(N.float32)
 			if escape is not None:
 				escaping = N.flatnonzero(front_surf == -1)
 				if len(escaping):
@@ -697,6 +708,8 @@ class TracerEngine():
 				# (rays above min_energy, in surface order) and the weak rays.
 				# Peak memory: per-surface bundles + one concatenated copy + the culled bundle.
 				full, bund = self._next_bundle(record, weak_ray_pos, groups, pieces, tree)
+				if single_rays:
+					bund.to_single() # optics computing in double precision: their results stored in single
 			record = None # release the per-surface bundles
 			weak_ray_pos = None
 

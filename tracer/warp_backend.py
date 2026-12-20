@@ -773,8 +773,9 @@ class WarpClosestHit:
 			if not str(self.device).startswith('cuda'):
 				raise ValueError('Rays on the GPU need a search on the GPU, not %s' % self.device)
 			xp.cuda.get_current_stream().synchronize() # the inputs are written (Warp has its own stream)
-		o = xp.ascontiguousarray(bundle.get_vertices().T)
-		d = xp.ascontiguousarray(bundle.get_directions().T)
+		# (single-precision rays, see RayBundle.to_single: the double-precision steps take double copies)
+		o = xp.ascontiguousarray(bundle.get_vertices().T, dtype=xp.float64)
+		d = xp.ascontiguousarray(bundle.get_directions().T, dtype=xp.float64)
 		if self.single and self.device != 'cpu':
 			surf, t, nrm, any_box = self._search_single(xp, o, d, normals)
 		else:

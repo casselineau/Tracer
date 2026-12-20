@@ -167,6 +167,20 @@ class RayBundle:
 				self.set_scat_coeff(xp.zeros(n))
 			self.set_scat_coeff(medium.scat_coeff, sel)
 
+	def to_single(self):
+		"""
+		Its double-precision per-ray arrays in single precision, in place (rendering), but the
+		vertices: rays start on the surfaces they leave (single-precision vertices sit up to |v|*6e-8
+		off them, and rays leaving at grazing angles hit them again). Returns self.
+		"""
+		for attr in self._check_attr:
+			if attr == '_vertices':
+				continue
+			v = self.__dict__.get(attr)
+			if getattr(v, 'dtype', None) == N.float64:
+				self.__dict__[attr] = v.astype(N.float32)
+		return self
+
 	def on(self, xp):
 		"""
 		A copy of this bundle with its per-ray arrays on the array module xp: numpy (host) or cupy

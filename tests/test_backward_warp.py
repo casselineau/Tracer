@@ -13,7 +13,7 @@ from tracer.tracer_engine import TracerEngine
 from tracer.spatial_geometry import rotx
 from tracer.clipping import Clip, clipped
 from tracer import optics_callables as oc
-from tracer.backward import SurfaceSensor, SurfaceEmitter, PinholeCamera
+from tracer.backward import SurfaceSensor, SurfaceEmitter, PinholeCamera, backward_trace
 from tracer.backward.emitters import PointEmitter
 from tracer.backward.nee import NEE
 
@@ -22,6 +22,12 @@ try:
 	DEVICES = ['cpu'] + (['cuda:0'] if wp.is_cuda_available() else [])
 except ImportError:
 	wp, DEVICES = None, []
+warp = wp
+try:
+	import cupy
+	HAVE_CUPY = cupy.cuda.runtime.getDeviceCount() > 0
+except Exception:
+	HAVE_CUPY = False
 
 class Diagonal(Clip):
 	"""A clip of the user's own: its surface is intersected by NumPy."""
@@ -135,3 +141,50 @@ class TestBackwardWarp(unittest.TestCase):
 
 if __name__ == '__main__':
 	unittest.main()
+
+@unittest.skipUnless(HAVE_CUPY and warp is not None, 'needs CuPy, Warp and a CUDA GPU')
+class TestRenderSingle(unittest.TestCase):
+	"""
+	mode='render' on a GPU: the rays kept in single precision between bounces but their vertices
+	(search in single precision, hits in double), on curved mirror and glass surfaces with next-event estimation: the
+	image of the exact mode within the noise.
+	"""
+	def test_against_exact(self):
+		import logging
+		from tracer.ray_bundle import RayBundle
+		def box(lo, hi):
+			return [BoundaryBox([lo, hi])]
+		lamp = Surface(RoundPlateGM(.9), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
+		floor = Surface(RectPlateGM(6., 6.), oc.Lambertian(.3))
+		ball = Surface(SphericalGM(.4), oc.Reflective(.1), location=N.r_[.6, 0., .5])
+		glass = Surface(SphericalGM(.35), oc.RefractiveHomogenous(1., 1.5), location=N.r_[-.6, 0., .45])
+		wall = Surface(RectPlateGM(6., 3.), oc.Reflective(.1), location=N.r_[0., 1.5, 1.5], rotation=rotx(N.pi/2.)[:3,:3])
+		bnds = [box([-.91, -.91, 1.99], [.91, .91, 2.01]), box([-3.01, -3.01, -.01], [3.01, 3.01, .01]),
+			box([.19, -.41, .09], [1.01, .41, .91]), box([-.96, -.36, .09], [-.24, .36, .81]),
+			box([-3.01, 1.49, -.01], [3.01, 1.51, 3.01])]
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s], bounds=b)
+			for s, b in zip((lamp, floor, ball, glass, wall), bnds)]), loglevel=logging.NOTSET)
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(16, 12), spp=1000, ref_index=1.)
+		dtypes = set()
+		orig = RayBundle.to_single
+		def spy(self):
+			out = orig(self)
+			dtypes.add((str(self.get_vertices().dtype), str(self.get_directions().dtype)))
+			return out
+		RayBundle.to_single = spy
+		res = []
+		try:
+			for mode in ('exact', 'render'):
+				N.random.seed(5)
+				imgs = N.array([backward_trace(engine, cam, [em], nee=True, reps=30, roulette=.05, accel=True, backend='warp',
+					device='cuda:0', optics_device='cuda', mode=mode).values for k in range(8)])
+				res.append((imgs.mean(0), imgs.std(0, ddof=1)/N.sqrt(len(imgs))))
+		finally:
+			RayBundle.to_single = orig
+		self.assertEqual(dtypes, {('float64', 'float32')})
+		(a, sa), (b, sb) = res
+		ok = (sa > 0.) | (sb > 0.)
+		z = (b - a)[ok]/N.hypot(sa, sb)[ok]
+		self.assertLess(N.mean(N.abs(z) > 3.5), .03) # (sigma from 8 batches: heavy tails)
+		self.assertAlmostEqual(b.sum()/a.sum(), 1., delta=4.*N.sqrt((sa**2 + sb**2).sum())/a.sum())

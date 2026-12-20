@@ -85,6 +85,13 @@ class Surface(HasFrame):
 		self._current_bundle = ray_bundle
 		self._geom.set_working_bundle(self._temp_frame, ray_bundle)
 	
+	def register_frame(self):
+		"""
+		The working frame of the geometry manager only, for hits processed in a group with their
+		rays on the GPU (see TracerEngine): no bundle kept on the surface or its geometry.
+		"""
+		self._geom._working_frame = self._temp_frame
+
 	def select_rays(self, idxs, prm=None):
 		"""
 		Informs the geometry manager that only the specified rays are to be

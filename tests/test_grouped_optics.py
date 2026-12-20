@@ -707,6 +707,8 @@ class TestRaysOnDevice(unittest.TestCase):
 					e.ray_tracer(make_rays(), reps=40, min_energy=1e-9, tree=False, accel=True, backend='warp', device='cuda:0',
 						optics_device='cuda')
 				res.append(records(asm))
+				# no bundle left on the surfaces after the trace (GPU memory released)
+				self.assertEqual([s for s in asm.get_surfaces() if hasattr(s, '_current_bundle')], [])
 			self.assertEqual(e.host_groups, 0)
 			if group_min:
 				self.assertGreater(e.small_groups, 0)
