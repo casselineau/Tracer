@@ -169,7 +169,14 @@ class CutSphereGM(SphericalGM):
 		self._bound = bounding_volume
 	
 	def _on_surface(self, points):
-		raise NotImplementedError("CutSphereGM area sampling needs the global frame of its bounding volume")
+		"""
+		The bounding volume is given in the surface's local frame and moves with it: the local
+		points are tested with the identity frame (on a copy: the trace's frame is untouched).
+		"""
+		import copy
+		gm = copy.copy(self)
+		gm._working_frame = N.eye(4)
+		return QuadricGM._on_surface(gm, points)
 
 	def _clips(self):
 		"""Inside the bounding volume (moved with the surface, tested in global coordinates)."""

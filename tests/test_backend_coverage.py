@@ -502,13 +502,8 @@ class TestGeometryOnGPUArrays(unittest.TestCase):
 				p = v[:,hit] + t[hit]*d[:,hit]
 				N.testing.assert_allclose(cupy.asnumpy(gm._outward_normals(cupy.asarray(p))), gm._outward_normals(p),
 					rtol=1e-12, atol=1e-14)
-				if cls is CutSphereGM: # no area sampling (needs its bounding volume's frame)
-					continue
 				N.testing.assert_array_equal(cupy.asnumpy(gm._on_surface(cupy.asarray(p))), gm._on_surface(p))
-				try:
-					points, normals, area = gm.sample(5000, xp=cupy)
-				except NotImplementedError: # no area sampling for this class
-					continue
+				points, normals, area = gm.sample(5000, xp=cupy) # every bounded geometry
 				self.assertIsInstance(points, cupy.ndarray)
 				points = cupy.asnumpy(points)
 				self.assertTrue(gm._on_surface(points).all())

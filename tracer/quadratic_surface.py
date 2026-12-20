@@ -2,6 +2,7 @@ import numpy as N
 from tracer.array_module import xp_of
 from tracer.clipping import Rectangle
 from .quadric import QuadricGM
+from . import area_sampling
 
 class FlatQuadricSurfaceGM(QuadricGM):
 	"""Implements the geometry of an infinite "flat" quadratic surface. "Flat" refers to the fact that this surface will have only one solution in the local z plane."""
@@ -49,6 +50,32 @@ class RectFlatQuadricSurfaceGM(FlatQuadricSurfaceGM):
 	def _clips(self):
 		"""The rectangular frame."""
 		return (Rectangle(self._w, self._h),)
+
+	def _element(self, x, y):
+		"""Area element of the graph z(x, y): sqrt(1 + z_x**2 + z_y**2)."""
+		return (1. + (2.*self.a*x + self.c*y + self.d)**2 + (2.*self.b*y + self.c*x + self.e)**2)**.5
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The surface over the rectangle: (x, y) uniform, the area element by rejection (exact; its
+		maximum is at a corner, |grad z|**2 being convex).
+		"""
+		w, h = self._w, self._h
+		draw = lambda m, xp: xp.vstack((xp.random.uniform(-w, w, m), xp.random.uniform(-h, h, m)))
+		top = max(self._element(sx*w, sy*h) for sx in (-1., 1.) for sy in (-1., 1.))
+		x, y = area_sampling.by_area_element(xp, n, draw, lambda p: self._element(p[0], p[1]), top)
+		points = xp.vstack((x, y, self.a*x**2 + self.b*y**2 + self.c*x*y + self.d*x + self.e*y + self.f))
+		return points, self._unit_normals(points), self._exact_area()
+
+	def _exact_area(self):
+		w, h = self._w, self._h
+		return area_sampling.gauss_legendre_area(self._element, [(-w, w, lambda x: N.full(x.shape, -h),
+			lambda x: N.full(x.shape, h))])
+
+	def area(self):
+		if self._clipping_is(RectFlatQuadricSurfaceGM):
+			return self._exact_area()
+		return FlatQuadricSurfaceGM.area(self)
 
 	def mesh(self, resolution=None):
 		"""

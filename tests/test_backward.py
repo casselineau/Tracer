@@ -101,6 +101,59 @@ class TestAreaSampling(unittest.TestCase):
 		r = 1. + N.arange(.1, 2., .2)
 		N.testing.assert_allclose(h/h.sum(), r/r.sum(), rtol=.05)
 
+	def test_exact_samplers(self):
+		"""
+		Geometries sampled exactly (directly or on their area element): the areas of closed forms,
+		points on the surface, and their first and second moments those of a fine triangle mesh.
+		"""
+		from tracer.triangular_face import TriangularFace
+		from tracer.paraboloid import HexagonalParabolicDishGM, RectangularParabolicDishGM, ParabolicTroughGM
+		from tracer.ellipsoid import EllipsoidGM
+		from tracer.quadratic_surface import RectFlatQuadricSurfaceGM
+		from tracer.sphere_surface import CutSphereGM
+		from tracer.boundary_shape import BoundarySphere
+		f, R = 1., 1. # dish: z = r**2/(4 f)
+		dish = 8.*N.pi*f**2/3.*((1. + R**2/(4.*f**2))**1.5 - 1.)
+		k = 1. # trough z = x**2/(4*.5), half aperture 1: arc length of z = x**2/2 over [-1, 1]
+		trough = (N.sqrt(1. + k**2) + N.arcsinh(k)/k)*3.
+		e = N.sqrt(1. - .5**2) # prolate spheroid, semi axes .5, .5, 1
+		spheroid = 2.*N.pi*.5**2*(1. + 1./(.5*e)*N.arcsin(e))
+		cases = [(TriangularFace(N.array([[1., .2], [.3, 1.5], [0, 0]])), .72, 60),
+			(ParabolicDishGM(2.*R, f), dish, 200), (HexagonalParabolicDishGM(2., 1e6), 1.5*N.sqrt(3.), 100),
+			(RectangularParabolicDishGM(1.5, 2., .7), None, 200), (ParabolicTroughGM(2., .5, 3.), trough, 200),
+			(EllipsoidGM(.5, .5, 1.), spheroid, 200), (EllipsoidGM(2., 2., 2.), 16.*N.pi, 100),
+			(EllipsoidGM(1., 2., .5, zlim=[-.2, .5]), None, 200),
+			(RectFlatQuadricSurfaceGM(2., 1., a=0., b=0., c=0., d=.3, e=.4, f=1.), 2.*N.sqrt(1.25), 20),
+			(RectFlatQuadricSurfaceGM(2., 1., a=.3, b=-.2, c=.4, d=.1, e=.2, f=.1), None, 200),
+			(CutSphereGM(1., BoundarySphere(N.r_[0., 0., .8], .9)), None, None)]
+		N.random.seed(3)
+		n = 400000
+		for g, area, res in cases:
+			name = type(g).__name__
+			g._working_frame = N.eye(4) # local = global, for the clips by bounding volume
+			p, q, a = g.sample(n)
+			if area is not None:
+				self.assertAlmostEqual(a, area, delta=area*1e-12, msg=name)
+			self.assertTrue(g._on_surface(p).all(), name)
+			N.testing.assert_allclose(N.sum(q**2, axis=0), 1.)
+			prm = g._intersect_local(p + 1e-3*q, -q)
+			N.testing.assert_allclose(prm, 1e-3, atol=1e-6, err_msg=name)
+			if res is None:
+				continue
+			x, y, z = g.mesh(res)
+			P = N.stack((x, y, z))
+			corners = P[:,:-1,:-1], P[:,1:,:-1], P[:,1:,1:], P[:,:-1,1:]
+			total, m1, m2 = 0., 0., 0.
+			for u, v, w in ((corners[0], corners[1], corners[2]), (corners[0], corners[2], corners[3])):
+				t = N.linalg.norm(N.cross(v - u, w - u, axis=0), axis=0)/2.
+				total += t.sum()
+				m1 = m1 + ((u + v + w)/3.*t).reshape(3, -1).sum(1)
+				m2 = m2 + ((u**2 + v**2 + w**2 + u*v + v*w + w*u)/6.*t).reshape(3, -1).sum(1)
+			self.assertAlmostEqual(a, total, delta=total*1e-3, msg=name)
+			for m, mesh in ((p, m1/total), (p**2, m2/total)):
+				dev = N.abs(m.mean(axis=1) - mesh)/N.maximum(m.std(axis=1)/N.sqrt(n), 1e-12)
+				self.assertLess(dev.max(), 5., name)
+
 	def test_surface_global(self):
 		s = Surface(RectPlateGM(1., 1.), oc.Reflective(0.), location=N.r_[0., 0., 2.], rotation=rotx(N.pi/2.)[:3,:3])
 		p, n, a = s.sample(100)

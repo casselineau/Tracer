@@ -10,6 +10,7 @@ from tracer.clipping import Slab, Rectangle, Hexagon, Transformed
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 from .spatial_geometry import rotx, roty, rotz
+from . import area_sampling
 
 class Paraboloid(QuadricGM):
 	"""Implements the geometry of a circular paraboloid surface"""
@@ -28,6 +29,24 @@ class Paraboloid(QuadricGM):
 		QuadricGM.__init__(self)
 		self.a = 1./(a**2)
 		self.b = 1./(b**2)
+
+	# Area sampling of parts of the paraboloid seen as the graph z = a x**2 + b y**2 over an
+	# aperture of the xy plane: the aperture is sampled directly, then the area element
+	# sqrt(1 + |grad z|**2) by rejection (exact; nearly all kept for dishes).
+	def _graph_element(self, x, y):
+		return (1. + (2.*self.a*x)**2 + (2.*self.b*y)**2)**.5
+
+	def _graph_points(self, xy, xp):
+		x, y = xy
+		return xp.vstack((x, y, self.a*x**2 + self.b*y**2))
+
+	def _graph_sample(self, n, xp, draw, element_max, area):
+		xy = area_sampling.by_area_element(xp, n, draw, lambda p: self._graph_element(p[0], p[1]), element_max)
+		points = self._graph_points(xy, xp)
+		return points, self._unit_normals(points), area
+
+	def _graph_area(self, pieces):
+		return area_sampling.gauss_legendre_area(self._graph_element, pieces)
 		
 	def get_ABC(self, v, d):
 		"""
@@ -65,6 +84,22 @@ class ParabolicDishGM(Paraboloid):
 	def _clips(self):
 		"""Below the plane cutting the circular aperture."""
 		return (Slab(2, 0., self._h),)
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The dish (paraboloid of revolution within the aperture radius): radius by inversion of the
+		area within it, azimuth uniform (direct, no rejection).
+		"""
+		F, inverse = area_sampling.paraboloid_radial(self.a)
+		r = inverse(xp.random.uniform(size=n)*F(self._R), xp)
+		phi = xp.random.uniform(0., 2.*N.pi, n)
+		points = self._graph_points(xp.vstack((r*xp.cos(phi), r*xp.sin(phi))), xp)
+		return points, self._unit_normals(points), 2.*N.pi*F(self._R)
+
+	def area(self):
+		if self._clipping_is(ParabolicDishGM):
+			return 2.*N.pi*area_sampling.paraboloid_radial(self.a)[0](self._R)
+		return Paraboloid.area(self)
 	
 	def mesh(self, resolution=None):
 		"""
@@ -140,6 +175,28 @@ class HexagonalParabolicDishGM(Paraboloid):
 		"""The hexagonal aperture."""
 		return (Hexagon(self._R),)
 
+	def _hexagon(self):
+		R = self._R
+		ap = N.sqrt(3)*R/2.
+		return N.array([[0., ap, ap, 0., -ap, -ap], [R, R/2., -R/2., -R, -R/2., R/2.]])
+
+	def _sample_parent(self, n, xp=N):
+		"""The dish over the hexagon: aperture sampled directly, area element by rejection."""
+		hexagon = self._hexagon()
+		return self._graph_sample(n, xp, lambda m, xp: area_sampling.convex_polygon(xp, m, hexagon),
+			self._graph_element(0., self._R), self._exact_area())
+
+	def _exact_area(self):
+		R = self._R
+		ap, s = N.sqrt(3)*R/2., N.tan(N.pi/6.)
+		return self._graph_area([(-ap, 0., lambda x: -(R + s*x), lambda x: R + s*x),
+			(0., ap, lambda x: -(R - s*x), lambda x: R - s*x)])
+
+	def area(self):
+		if self._clipping_is(HexagonalParabolicDishGM):
+			return self._exact_area()
+		return Paraboloid.area(self)
+
 	def mesh(self, resolution=None):
 		"""
 		Represent the surface as a mesh in local coordinates. Polar grid: the angles
@@ -205,6 +262,23 @@ class RectangularParabolicDishGM(Paraboloid):
 		if self._off_axis_normal is not None:
 			rect = Transformed(rect, self._rect_rot, self._rect_center)
 		return (rect,)
+
+	def _sample_parent(self, n, xp=N):
+		"""On axis: the dish over the rectangle, sampled directly, area element by rejection."""
+		if self._off_axis_normal is not None:
+			raise NotImplementedError('Area sampling of off-axis rectangular dishes is not implemented')
+		w, h = self._w, self._h
+		draw = lambda m, xp: xp.vstack((xp.random.uniform(-w, w, m), xp.random.uniform(-h, h, m)))
+		return self._graph_sample(n, xp, draw, self._graph_element(w, h), self._exact_area())
+
+	def _exact_area(self):
+		w, h = self._w, self._h
+		return self._graph_area([(-w, w, lambda x: N.full(x.shape, -h), lambda x: N.full(x.shape, h))])
+
+	def area(self):
+		if self._off_axis_normal is None and self._clipping_is(RectangularParabolicDishGM):
+			return self._exact_area()
+		return Paraboloid.area(self)
 
 	def mesh(self, resolution=None):
 		"""
@@ -291,6 +365,41 @@ class ParabolicTroughGM(ParabolicCylinder):
 	def _clips(self):
 		"""Within the trough length and below the aperture plane."""
 		return (Slab(1, -self._l/2., self._l/2.), Slab(2, 0., self._h))
+
+	def _arc(self, x, xp=N):
+		"""Arc length of the parabola z = a x**2 from 0 to x."""
+		k = 2.*self.a
+		if k == 0.:
+			return x
+		return (x*xp.sqrt(1. + (k*x)**2) + xp.arcsinh(k*x)/k)/2.
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The trough: x by inversion of the arc length (safeguarded Newton iterations, to rounding),
+		y uniform along the length (direct, no rejection).
+		"""
+		X = self._w/2.
+		S = float(self._arc(X))
+		target = xp.random.uniform(-S, S, n)
+		x = xp.clip(target, -X, X) # the arc is at least as long as x
+		lo, hi = xp.full(n, -X), xp.full(n, X)
+		for _ in range(60):
+			res = self._arc(x, xp) - target
+			lo, hi = xp.where(res < 0., x, lo), xp.where(res > 0., x, hi)
+			step = x - res/xp.sqrt(1. + (2.*self.a*x)**2)
+			x_new = xp.where((step > lo) & (step < hi), step, (lo + hi)/2.)
+			if not bool(xp.any(xp.abs(x_new - x) > 4.*N.finfo(float).eps*X)):
+				x = x_new
+				break
+			x = x_new
+		y = xp.random.uniform(-self._l/2., self._l/2., n)
+		points = xp.vstack((x, y, self.a*x**2))
+		return points, self._unit_normals(points), 2.*S*self._l
+
+	def area(self):
+		if self._clipping_is(ParabolicTroughGM):
+			return 2.*float(self._arc(self._w/2.))*self._l
+		return ParabolicCylinder.area(self)
 	
 	def mesh(self, resolution=None):
 		"""

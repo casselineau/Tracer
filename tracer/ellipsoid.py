@@ -3,6 +3,8 @@ from tracer.array_module import xp_of
 from tracer.clipping import Slab
 from .quadric import QuadricGM
 from .spatial_geometry import rotx, roty, rotz
+from . import area_sampling
+from .geometry_manager import GeometryManager
 
 class Ellipsoid(QuadricGM):
 	"""Implements the geometry of a circular paraboloid surface"""
@@ -35,6 +37,29 @@ class Ellipsoid(QuadricGM):
 		xp = xp_of(hits)
 		return xp.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, 2*hits[2]*self.c))
 		
+	def _semi_axes(self):
+		return 1./N.sqrt(self.a), 1./N.sqrt(self.b), 1./N.sqrt(self.c)
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The whole ellipsoid: uniform directions u mapped to (A ux, B uy, C uz), kept with a
+		probability proportional to the area element of the map, ABC |(ux/A, uy/B, uz/C)| (exact;
+		at least min/max of the semi-axes kept).
+		"""
+		A, B, C = self._semi_axes()
+		axes = xp.asarray(N.r_[A, B, C])[:,None]
+		def draw(m, xp):
+			u = xp.random.normal(size=(3, m))
+			return u/xp.sqrt(xp.sum(u**2, axis=0))
+		u = area_sampling.by_area_element(xp, n, draw, lambda u: xp.sqrt(xp.sum((u/axes)**2, axis=0)), 1./min(A, B, C))
+		points = axes*u
+		return points, self._unit_normals(points), area_sampling.ellipsoid_area(A, B, C)
+
+	def area(self):
+		if not self.get_clips() and type(self)._inside_local is QuadricGM._inside_local:
+			return area_sampling.ellipsoid_area(*self._semi_axes())
+		return GeometryManager.area(self)
+
 class EllipsoidGM(Ellipsoid):
 	def __init__(self, a, b, c, xlim=None, ylim=None, zlim=None):
 		'''
