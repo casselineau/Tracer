@@ -330,5 +330,29 @@ class TestAllRaysMiss(unittest.TestCase):
 		self.assertEqual(engine.tree.num_bunds(), 1)  # only the source bundle
 
 
+class TestKdTreeCache(unittest.TestCase):
+	"""The engine keeps its Kd tree while the scene's boundaries are unchanged."""
+	def test_reused_until_the_scene_changes(self):
+		assembly = make_scene()
+		engine = TracerEngine(assembly)
+		tree = engine.build_kd_tree()
+		self.assertIs(engine.build_kd_tree(), tree)
+		self.assertIsNot(engine.build_kd_tree('fast'), tree) # other options: another tree
+		tree = engine.build_kd_tree()
+		self.assertIsNot(engine.build_kd_tree(force=True), tree)
+		tree = engine.Kd_Tree
+		obj = assembly.get_objects()[0]
+		obj.set_transform(translate(5., 0., 0.))
+		moved = engine.build_kd_tree()
+		self.assertIsNot(moved, tree)
+		self.assertIs(engine.build_kd_tree(), moved)
+
+	def test_user_tree_is_not_cached(self):
+		assembly = make_scene()
+		engine = TracerEngine(assembly)
+		own = KdTree(assembly, 10)
+		engine.ray_tracer(RayBundle(N.c_[[0., 0., 10.]], N.c_[[0., 0., -1.]], energy=N.ones(1)), reps=2, accel=True, Kd_Tree=own)
+		self.assertIsNot(engine.build_kd_tree(), own)
+
 if __name__ == '__main__':
 	unittest.main()

@@ -269,16 +269,41 @@ class TracerEngine():
 		order = N.concatenate(order)
 		return full.inherit(order), weak[order]
 
-	def build_kd_tree(self, accel=True, **kwargs):
+	def _kd_key(self, accel, kwargs):
+		"""
+		Fingerprint of what the Kd tree is built from: the options, and for each object its number of
+		surfaces and the state of its boundaries (all their arrays and numbers, e.g. global boxes).
+		"""
+		def state(b):
+			out = [type(b).__name__]
+			for k in sorted(vars(b)):
+				v = vars(b)[k]
+				if isinstance(v, N.ndarray):
+					out.append((k, v.shape, v.dtype.str, v.tobytes()))
+				elif isinstance(v, (int, float, complex, str, bool, type(None))):
+					out.append((k, v))
+			return tuple(out)
+		objects = self._asm.get_objects()
+		return (accel, tuple(sorted((k, repr(v)) for k, v in kwargs.items())),
+			tuple((id(o), len(o.get_surfaces()), tuple(state(b) for b in o.get_boundaries())) for o in objects))
+
+	def build_kd_tree(self, accel=True, force=False, **kwargs):
 		"""
 		Build the Kd tree of the assembly as ray_tracer(accel=accel, Kd_Tree=None, **kwargs) does
 		(accel: True or 'fast'), store it as self.Kd_Tree and return it: to reuse it in several traces.
+		The tree is kept and returned again while the objects, their boundaries (positions included)
+		and the options are unchanged; force - build it anyway.
 		"""
+		key = self._kd_key(accel, kwargs)
+		if not force and getattr(self, 'Kd_Tree', None) is not None and getattr(self, '_kd_tree_key', None) == key:
+			return self.Kd_Tree
+		self._kd_tree_key = None
 		num_surfs = len(self._asm.get_surfaces())
 		max_depth = 8+1.3*N.log(num_surfs)
 		logging.log(self.loglevel, 'Maximum Kd tree depth %i'%max_depth)
 		kwargs.setdefault('min_leaf', 1)
 		self.Kd_Tree = KdTree(self._asm, max_depth, loglevel=self.loglevel, fast=accel == 'fast', **kwargs)
+		self._kd_tree_key = key
 		return self.Kd_Tree
 
 	def ray_tracer(self, bundle, reps=100, min_energy=1e-10, tree=True, accel=False, Kd_Tree=None, escape=None,
@@ -368,6 +393,8 @@ class TracerEngine():
 			if Kd_Tree is None:
 				self.build_kd_tree(accel, **kwargs)
 			else:
+				if Kd_Tree is not getattr(self, 'Kd_Tree', None):
+					self._kd_tree_key = None # a tree of the user's: not the cached one
 				self.Kd_Tree = Kd_Tree
 			compiled = None
 			if backend == 'warp':
