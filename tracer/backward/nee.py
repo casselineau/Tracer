@@ -33,6 +33,7 @@ from tracer.ray_bundle import RayBundle
 from tracer import optics_callables as oc
 from tracer import reflectance as rf
 from tracer import spectral
+from tracer import qmc
 
 # Shadow rays crossing more pass-through surfaces than this are taken as blocked.
 MAX_PASSES = 64
@@ -324,7 +325,12 @@ class NEE(object):
 				yield k, ok, (f if T is None else f*T), p[:,o:o+n], d[:,o:o+n], idx[o:o+n], t[o:o+n]
 				o += n
 		if self.lights:
-			w, pl = self._light_samples(points)
+			ids = None
+			if qmc._sampler is not None and all(r[0].has_property('sample_id') and r[0].get_sample_id() is not None for r in reqs):
+				parts = [r[0].get_sample_id(r[1]) for r in reqs]
+				ids = parts[0] if len(parts) == 1 else xp_of(parts[0]).concatenate(parts)
+			with (qmc.rays(ids, qmc.LIGHT) if ids is not None else qmc.rays([], 0)): # rendering: quasi-random (tracer.qmc)
+				w, pl = self._light_samples(points)
 			todo = []
 			for k, (rays, selector, pts, f_cos, pdf_bsdf) in enumerate(reqs):
 				wk, plk = w[:,starts[k]:starts[k+1]], pl[starts[k]:starts[k+1]]
@@ -370,16 +376,33 @@ class NEE(object):
 		p = xp.asarray(points)
 		w = xp.empty((3, n))
 		failed = xp.zeros(n, dtype=bool)
-		pick = xp.random.randint(len(self.lights), size=n)
+		U = qmc.uniform2(n, xp) # rendering: one stratified 2D point per sample (tracer.qmc)
+		if U is None:
+			pick = xp.random.randint(len(self.lights), size=n)
+		else: # the light from the first coordinate, its remainder and the second one for the light's own draw
+			L = len(self.lights)
+			pick = xp.minimum((U[0]*L).astype(int), L - 1)
+			U = xp.vstack((xp.minimum(U[0]*L - pick, 1. - 2.**-53), U[1]))
 		for k, l in enumerate(self.lights):
 			sel = xp.flatnonzero(pick == k)
 			if len(sel):
-				w[:,sel], pdf = l.sample_from(p[:,sel])
+				if U is not None and _takes_u(l):
+					w[:,sel], pdf = l.sample_from(p[:,sel], u=U[:,sel])
+				else:
+					w[:,sel], pdf = l.sample_from(p[:,sel])
 				failed[sel] = pdf == 0. # a sample off the light (weighted area sampling): not scored
 		pl = xp.where(failed, 0., self.light_pdf(p, w))
 		if xp is not N and not on_device:
 			w, pl = w.get(), pl.get()
 		return w, pl
+
+def _takes_u(light):
+	"""Whether light.sample_from accepts given uniform draws (u=)."""
+	import inspect
+	try:
+		return 'u' in inspect.signature(light.sample_from).parameters
+	except (TypeError, ValueError):
+		return False
 
 def _positive(f_cos):
 	"""Rays with a non-zero (possibly spectral) f_cos."""

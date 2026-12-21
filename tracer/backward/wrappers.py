@@ -12,6 +12,7 @@ from tracer.array_module import xp_of
 from tracer.optics_callables import OpticsCallable, BiFacial, scale_spectra, shared_optics
 from tracer.backward.bsdf import adapter_for, DeltaAdapter
 from tracer.backward import caustics
+from tracer import qmc
 
 def bare_optics(optics):
 	"""The optics of an optics callable with accountants (which a backward trace must not feed)."""
@@ -32,9 +33,26 @@ def roulette(outg, threshold):
 		return
 	factor = xp.ones(len(e))
 	p = e[low]/threshold
-	factor[low] = xp.where(xp.random.uniform(size=len(low)) < p, 1./p, 0.)
+	u = None
+	if outg.has_property('sample_id') and outg.get_sample_id() is not None:
+		with qmc.rays(outg.get_sample_id(), qmc.ROULETTE): # rendering: quasi-random (tracer.qmc)
+			u = qmc.uniform2(len(e), xp)
+	factor[low] = xp.where((xp.random.uniform(size=len(low)) if u is None else u[0][low]) < p, 1./p, 0.)
 	outg.set_energy(e*factor)
 	scale_spectra(outg, factor)
+
+def _draws(rays, selector):
+	"""Context of the optics' draws for the hits selector (rendering: quasi-random, see tracer.qmc)."""
+	if qmc._sampler is None or not rays.has_property('sample_id') or rays.get_sample_id() is None:
+		return qmc.rays([], 0) if qmc._sampler is not None else _NOTHING
+	return qmc.rays(rays.get_sample_id(selector), qmc.BSDF)
+
+class _Nothing(object):
+	def __enter__(self):
+		return self
+	def __exit__(self, *exc):
+		return False
+_NOTHING = _Nothing()
 
 def _new_origin(outg):
 	"""The outgoing rays leave a scattering: the origin of their MIS weights (see nee.mis_weight) is their vertex."""
@@ -113,7 +131,9 @@ class AdjointOptics(object):
 	def __call__(self, geometry, rays, selector):
 		if self.emitter is not None and len(selector):
 			self._score_emission(self.emitter, geometry.get_intersection_points_global(), rays, selector)
-		return self._finish(geometry, rays, selector, self._opt(geometry, rays, selector))
+		with _draws(rays, selector):
+			outg = self._opt(geometry, rays, selector)
+		return self._finish(geometry, rays, selector, outg)
 
 	def _score_emission(self, emitter, points, rays, selector):
 		"""Score the radiance of emitter at the hits (points) of the rays selector."""
@@ -207,4 +227,6 @@ class AdjointGroup(AdjointOptics):
 			if e is not None and starts[k+1] > starts[k]:
 				part = slice(starts[k], starts[k+1])
 				self._score_emission(e, points[:,part], rays, selector[part])
-		return self._finish(geometry, rays, selector, self._opt(geometry, rays, selector))
+		with _draws(rays, selector):
+			outg = self._opt(geometry, rays, selector)
+		return self._finish(geometry, rays, selector, outg)

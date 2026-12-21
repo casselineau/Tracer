@@ -225,3 +225,76 @@ class TestRenderSingle(unittest.TestCase):
 		z = (b - a)[ok]/N.hypot(sa, sb)[ok]
 		self.assertLess(N.mean(N.abs(z) > 3.5), .03) # (sigma from 8 batches: heavy tails)
 		self.assertAlmostEqual(b.sum()/a.sum(), 1., delta=4.*N.sqrt((sa**2 + sb**2).sum())/a.sum())
+
+class TestQuasi(unittest.TestCase):
+	"""
+	Quasi-Monte Carlo draws in render mode (tracer.qmc): used for the camera, diffuse directions,
+	light samples and roulette; the image of the exact mode within the noise; refused in exact mode.
+	"""
+	def scene(self):
+		def box(lo, hi):
+			return [BoundaryBox([lo, hi])]
+		lamp = Surface(RoundPlateGM(.9), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
+		floor = Surface(RectPlateGM(6., 6.), oc.Lambertian(.3))
+		ball = Surface(SphericalGM(.4), oc.Reflective(.1), location=N.r_[.6, 0., .5])
+		glass = Surface(SphericalGM(.35), oc.RefractiveHomogenous(1., 1.5), location=N.r_[-.6, 0., .45])
+		wall = Surface(RectPlateGM(6., 3.), oc.Lambertian(.6), location=N.r_[0., 1.5, 1.5], rotation=rotx(N.pi/2.)[:3,:3])
+		bnds = [box([-.91, -.91, 1.99], [.91, .91, 2.01]), box([-3.01, -3.01, -.01], [3.01, 3.01, .01]),
+			box([.19, -.41, .09], [1.01, .41, .91]), box([-.96, -.36, .09], [-.24, .36, .81]),
+			box([-3.01, 1.49, -.01], [3.01, 1.51, 3.01])]
+		import logging
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s], bounds=b)
+			for s, b in zip((lamp, floor, ball, glass, wall), bnds)]), loglevel=logging.NOTSET)
+		ems = [SurfaceEmitter(lamp, exitance=1000., side='back'), PointEmitter(N.r_[1., -1., 2.5], 300.)]
+		return engine, ems
+
+	def test_against_exact(self):
+		from tracer import qmc
+		engine, ems = self.scene()
+		cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(16, 12), spp=16, ref_index=1.)
+		used = []
+		orig = qmc.uniform2
+		def spy(n, xp=N):
+			r = orig(n, xp)
+			if r is not None:
+				used.append(qmc._context[1])
+			return r
+		qmc.uniform2 = spy
+		res = []
+		try:
+			for mode in ('exact', 'render'):
+				N.random.seed(9)
+				imgs = N.array([backward_trace(engine, cam, ems, nee=True, reps=30, roulette=.05, accel=True,
+					mode=mode).values for k in range(24)])
+				res.append((imgs.mean(0), imgs.std(0, ddof=1)/N.sqrt(len(imgs))))
+		finally:
+			qmc.uniform2 = orig
+		self.assertEqual(set(used), {qmc.CAMERA, qmc.BSDF, qmc.LIGHT, qmc.ROULETTE})
+		(a, sa), (b, sb) = res
+		ok = (sa > 0.) | (sb > 0.)
+		z = (b - a)[ok]/N.hypot(sa, sb)[ok]
+		self.assertLess(N.mean(N.abs(z) > 3.5), .03)
+		self.assertAlmostEqual(b.sum()/a.sum(), 1., delta=4.*N.sqrt((sa**2 + sb**2).sum())/a.sum())
+
+	def test_options(self):
+		engine, ems = self.scene()
+		cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(4, 3), spp=6, ref_index=1.)
+		with self.assertRaises(ValueError): # not a power of two
+			backward_trace(engine, cam, ems, nee=True, reps=3, mode='render', quasi=True)
+		cam.spp = 4
+		with self.assertRaises(ValueError): # exact mode
+			backward_trace(engine, cam, ems, nee=True, reps=3, quasi=True)
+		self.assertEqual(backward_trace(engine, cam, ems, nee=True, reps=3, mode='render', quasi=True).mode, 'render')
+
+	def test_nets(self):
+		"""Each pixel's samples stratified in every elementary box of each 2D dimension; NumPy and CuPy the same."""
+		from tracer import qmc
+		s = qmc.Sampler(16, 3)
+		u = s.points(N.arange(16*500), 7, N)
+		for a in range(5):
+			cells = (N.floor(u[0]*2**a)*2**(4 - a) + N.floor(u[1]*2**(4 - a))).astype(int).reshape(-1, 16)
+			self.assertTrue(all(len(set(r)) == 16 for r in cells))
+		self.assertTrue(((u >= 0.) & (u < 1.)).all())
+		if HAVE_CUPY:
+			import cupy
+			N.testing.assert_array_equal(s.points(cupy.arange(16*500), 7, cupy).get(), u)

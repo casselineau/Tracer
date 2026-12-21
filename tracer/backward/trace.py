@@ -6,6 +6,7 @@ from tracer.backward.emitters import SurfaceEmitter
 from tracer.backward.guiding import Guide
 from tracer.backward.nee import NEE
 from tracer import dispersion
+from tracer import qmc
 from tracer.optics_callables import Scattering, BiFacial
 
 MODES = ('exact', 'render')
@@ -35,7 +36,7 @@ def scene_media(surfaces):
 
 def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=False, Kd_Tree=None,
 		tree=False, guide=None, nee=False, roulette=None, adjoint=True, caustics=None, photons=None,
-		mode='exact', backend='numpy', device=None, group_optics=True, optics_device=None):
+		mode='exact', backend='numpy', device=None, group_optics=True, optics_device=None, quasi=None):
 	"""
 	Trace one batch of backward rays from a sensor and score the emitters they reach.
 
@@ -82,14 +83,41 @@ def backward_trace(engine, sensor, emitters, reps=100, min_energy=1e-10, accel=F
 		appearance matters more than an exact expected value; the biased options are allowed, and
 		with backend='warp' on a GPU the closest-hit search runs in single precision (each hit then
 		computed in double precision, see TracerEngine.ray_tracer(single=True)). Recorded in Batch.mode.
+	quasi - quasi-Monte Carlo draws for cameras in mode='render' (see tracer.qmc: the spp samples of
+		each pixel stratified in the pixel position, diffuse directions, light choice and light
+		samples, and roulette; unbiased pixel means, but the samples of a pixel are not independent:
+		use between-batch statistics, render()). None (default): with mode='render', a camera and a
+		power of two spp; False: never; True: required (refused otherwise). Exact mode: never.
 
 	Returns a tracer.backward.tally.Batch: values (flux in W for surface sensors, radiance image
 	for cameras) per bin, spectral values for spectral sensors, and the within-batch statistics.
 	Several batches give the uncertainty, e.g. with ray_trace_utils.estimator.Estimator.
 	"""
-	with engine.fixed_scene(): # one compiled scene for the trace and its shadow rays
+	sampler = _quasi_sampler(sensor, mode, quasi)
+	with engine.fixed_scene(), qmc.active(sampler): # one compiled scene for the trace and its shadow rays
 		return _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, tree, guide, nee, roulette,
 			adjoint, caustics, photons, mode, backend, device, group_optics, optics_device)
+
+def _after_optics(estimator):
+	"""What ends a bounce: next-event estimation of its hits, and the next bounce's quasi-random draws."""
+	if estimator is None and qmc._sampler is None:
+		return None
+	def after():
+		if estimator is not None:
+			estimator.flush()
+		qmc.next_bounce()
+	return after
+
+def _quasi_sampler(sensor, mode, quasi):
+	"""The quasi-Monte Carlo sampler of a trace (tracer.qmc), or None."""
+	from tracer.backward.sensors import PinholeCamera
+	spp = getattr(sensor, 'spp', 0)
+	possible = mode == 'render' and isinstance(sensor, PinholeCamera) and spp > 0 and not spp & (spp - 1)
+	if quasi and not possible:
+		raise ValueError("quasi=True needs mode='render' and a camera with a power of two samples per pixel")
+	if quasi is False or not possible:
+		return None
+	return qmc.Sampler(spp, N.random.randint(0, 2**62)) # (seeded by N.random: render(seed=) reproducible)
 
 def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, tree, guide, nee, roulette,
 		adjoint, caustics, photons, mode, backend, device, group_optics, optics_device):
@@ -206,7 +234,7 @@ def _backward_trace(engine, sensor, emitters, reps, min_energy, accel, Kd_Tree, 
 		engine.ray_tracer(holder.pop(), reps=reps, min_energy=min_energy, tree=tree, accel=accel,
 			Kd_Tree=Kd_Tree, escape=escape, keep_last=False, backend=backend, device=device,
 			group_optics=group_optics, optics_device=optics_device, single=mode == 'render',
-			after_optics=None if estimator is None else estimator.flush)
+			after_optics=_after_optics(estimator))
 		if estimator is not None:
 			estimator.flush()
 			estimator.pending = None

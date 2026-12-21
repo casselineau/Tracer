@@ -53,9 +53,10 @@ class CosineTable(object):
 		self.cdf = N.hstack(([0.], N.cumsum(self.cells)))/self.total
 		self.u_min = u_min
 
-	def sample(self, n, xp=N):
+	def sample(self, n, xp=N, u=None):
+		"""n values of u = cos(theta); u - given uniform draws in [0, 1) (default: drawn)."""
 		on = lambda name: device_copy(self, name, getattr(self, name), xp)
-		return xp.interp(xp.random.uniform(size=n), on('cdf'), on('u'))
+		return xp.interp(xp.random.uniform(size=n) if u is None else u, on('cdf'), on('u'))
 
 	def pdf(self, u):
 		"""Density of the samples at u (per unit u), zero outside [u_min, 1]."""

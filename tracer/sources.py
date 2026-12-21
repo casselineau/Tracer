@@ -89,13 +89,15 @@ def Lambertian_directions(num_rays, ang_range, normals=None, xp=N):
 	# Diffuse divergence from +Z:
 	# development based on eq. 2.12  from [1]
 	# xp: numpy, or cupy for directions drawn on the GPU (cupy's random generator)
+	from tracer import qmc
 	rnd = random if xp is N else xp.random
-	xi1 = rnd.uniform(low=0., high=2.*N.pi, size=num_rays) # Phi
+	u = qmc.uniform2(num_rays, xp) if ang_range != 0. else None # rendering: quasi-random (see tracer.qmc)
+	xi1 = rnd.uniform(low=0., high=2.*N.pi, size=num_rays) if u is None else 2.*N.pi*u[0] # Phi
 	if ang_range == 0.:
 		dirs = xp.zeros((3, num_rays))
 		dirs[2] = 1.
 	else:
-		xi2 = rnd.uniform(size=num_rays) # Rtheta
+		xi2 = rnd.uniform(size=num_rays) if u is None else u[1] # Rtheta
 		sinsqrt = N.sin(ang_range)*xp.sqrt(xi2)
 		dirs = xp.vstack((xp.cos(xi1)*sinsqrt, xp.sin(xi1)*sinsqrt , xp.sqrt(1.-sinsqrt**2.)))
 	if normals is not None:

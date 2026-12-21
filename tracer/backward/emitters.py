@@ -270,12 +270,13 @@ class DirectionalEmitter(Emitter):
 			return xp.zeros(directions.shape[1])
 		return self._radiance_table.pdf(-xp.dot(xp.asarray(self.direction), directions))/(2.*N.pi)
 
-	def sample_from(self, points):
+	def sample_from(self, points, u=None):
+		"""u - None, or given uniform draws (2, n) (rendering: quasi-random, see tracer.qmc)."""
 		xp = xp_of(points)
 		n = points.shape[1]
-		u = self._radiance_table.sample(n, xp=xp)
+		c = self._radiance_table.sample(n, xp=xp, u=None if u is None else u[0])
 		normals = xp.tile(xp.asarray(-self.direction)[:,None], (1, n)) # towards the emitter
-		dirs = from_local(u, xp.random.uniform(0., 2.*N.pi, n), normals)
+		dirs = from_local(c, xp.random.uniform(0., 2.*N.pi, n) if u is None else 2.*N.pi*u[1], normals)
 		return dirs, self.pdf(points, dirs)
 
 	def connect(self, points):
@@ -369,9 +370,11 @@ class EnvironmentEmitter(Emitter):
 		xp = xp_of(points, directions)
 		return xp.full(directions.shape[1], 1./(4.*N.pi))
 
-	def sample_from(self, points):
+	def sample_from(self, points, u=None):
+		"""u - None, or given uniform draws (2, n) (rendering: quasi-random, see tracer.qmc)."""
 		xp = xp_of(points)
 		n = points.shape[1]
-		u = xp.random.uniform(-1., 1., n)
-		dirs = from_local(u, xp.random.uniform(0., 2.*N.pi, n), xp.tile(xp.c_[[0., 0., 1.]], (1, n)))
+		c = xp.random.uniform(-1., 1., n) if u is None else 2.*u[0] - 1.
+		dirs = from_local(c, xp.random.uniform(0., 2.*N.pi, n) if u is None else 2.*N.pi*u[1],
+			xp.tile(xp.c_[[0., 0., 1.]], (1, n)))
 		return dirs, self.pdf(points, dirs)

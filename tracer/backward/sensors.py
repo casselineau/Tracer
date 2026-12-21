@@ -311,8 +311,11 @@ class PinholeCamera(object):
 		pixel = N.repeat(N.arange(r0*W, r1*W), self.spp) # pixel index i*W + j, row i from the top
 		n = len(pixel)
 		i, j = N.divmod(pixel, W)
-		x = (j + N.random.uniform(size=n))/W*2. - 1.
-		y = 1. - (i + N.random.uniform(size=n))/H*2.
+		from tracer import qmc
+		with qmc.rays(N.arange(n), qmc.CAMERA): # rendering: quasi-random positions in the pixels (sample_id below)
+			uv = qmc.uniform2(n)
+		x = (j + (N.random.uniform(size=n) if uv is None else uv[0]))/W*2. - 1.
+		y = 1. - (i + (N.random.uniform(size=n) if uv is None else uv[1]))/H*2.
 		f, r, u = self._frame()
 		vertices, dirs = self._rays(x, y, f, r, u)
 		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
