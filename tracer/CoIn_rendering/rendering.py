@@ -681,7 +681,11 @@ class Renderer(object):
 		object or assemblies, and to change the mesh and fluxmap resolution and re-render. f
 		shows the fluxmap of the selection on one colour scale, with a colour bar that can be
 		dragged; [ ] and - = step vmin and vmax, v and V or a click on a limit's label take
-		typed values, r resets them; h lists the keys. See tracer.CoIn_rendering.interactive.
+		typed values, r resets them; z frames the selection and Z the whole scene; h lists the
+		keys. See tracer.CoIn_rendering.interactive.
+		Large scenes: meshes are drawn coarser from afar (level of detail, see
+		tracer.CoIn_rendering.lod; picks always use the full meshes), and while the camera moves
+		transparent surfaces are drawn unsorted, then sorted again once it stops.
 
 		Arguments:
 		groups - None or a dict {name: list of Surface, AssembledObject or Assembly}: keys 1

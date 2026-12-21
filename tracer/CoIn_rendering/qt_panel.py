@@ -211,12 +211,17 @@ class ExplorerPanel(QtWidgets.QWidget):
 			self.persp_check.toggled.connect(lambda on: self._guard(self._set_perspective, on))
 			bl.addWidget(_row(self.mode_button, self.seek_button, self.persp_check))
 			b_all = QtWidgets.QPushButton('View all')
-			b_all.clicked.connect(v.viewAll)
+			b_all.setToolTip('Frame the whole scene (Z)')
+			b_all.clicked.connect(ex.view_all)
+			b_sel = QtWidgets.QPushButton('View selection')
+			b_sel.setToolTip('Frame the selected surfaces (z)')
+			b_sel.clicked.connect(ex.view_selection)
+			bl.addWidget(_row(b_all, b_sel))
 			b_home = QtWidgets.QPushButton('Home')
 			b_home.clicked.connect(v.resetToHomePosition)
 			b_sethome = QtWidgets.QPushButton('Set home')
 			b_sethome.clicked.connect(v.saveHomePosition)
-			bl.addWidget(_row(b_all, b_home, b_sethome))
+			bl.addWidget(_row(b_home, b_sethome))
 			views = []
 			for name, d, up in VIEWS:
 				b = QtWidgets.QPushButton(name)
@@ -882,6 +887,7 @@ class SceneTree(QtWidgets.QWidget):
 		self.sync()
 
 	def _build(self):
+		self._shown_selection = None
 		ex = self.ex
 		self._syncing = True
 		self.tree.clear()
@@ -978,11 +984,18 @@ class SceneTree(QtWidgets.QWidget):
 		self._syncing = True
 		self.tree.blockSignals(True)
 		try:
-			sel = set(id(e.surface) for e in self.ex.selection)
-			for key, item in self.items.items():
-				item.setSelected(key in sel)
-			for item in self.containers.values():
-				item.setSelected(False)
+			sel = frozenset(id(e.surface) for e in self.ex.selection)
+			if sel != getattr(self, '_shown_selection', None):
+				# one selection for all the items: per-item setSelected() takes seconds on thousands of surfaces
+				qsel = QtCore.QItemSelection()
+				for key in sel:
+					item = self.items.get(key)
+					if item is not None:
+						idx = self.tree.indexFromItem(item)
+						qsel.select(idx, idx)
+				self.tree.selectionModel().select(qsel, QtCore.QItemSelectionModel.ClearAndSelect
+					| QtCore.QItemSelectionModel.Rows)
+				self._shown_selection = sel
 			cur = self.ex.current
 			if cur is not None and id(cur.surface) in self.items:
 				self.tree.scrollToItem(self.items[id(cur.surface)])
@@ -997,6 +1010,7 @@ class SceneTree(QtWidgets.QWidget):
 	def _selected(self):
 		if self._syncing:
 			return
+		self._shown_selection = None # the tree's selection is now the user's: shown again at the next sync
 		entries = self._entries()
 		keys, seen = [], set()
 		for item in self.tree.selectedItems():
@@ -1067,6 +1081,92 @@ class SceneTree(QtWidgets.QWidget):
 			return match or child_shown
 		for i in range(self.tree.topLevelItemCount()):
 			visit(self.tree.topLevelItem(i))
+
+class BusyOverlay(QtWidgets.QWidget):
+	"""A progress bar over a plot (its parent), following its size; hidden until show_progress()."""
+	def __init__(self, target):
+		QtWidgets.QWidget.__init__(self, target)
+		self.setAttribute(QtCore.Qt.WA_StyledBackground, True)
+		self.setStyleSheet('BusyOverlay { background: rgba(255, 255, 255, 200); }')
+		lay = QtWidgets.QVBoxLayout(self)
+		lay.setContentsMargins(24, 0, 24, 0)
+		lay.addStretch(1)
+		self.label = QtWidgets.QLabel()
+		self.label.setAlignment(QtCore.Qt.AlignCenter)
+		lay.addWidget(self.label)
+		self.bar = QtWidgets.QProgressBar()
+		self.bar.setFormat('%v / %m')
+		lay.addWidget(self.bar)
+		lay.addStretch(1)
+		target.installEventFilter(self)
+		self.hide()
+
+	def eventFilter(self, obj, ev):
+		if obj is self.parent() and ev.type() == QtCore.QEvent.Resize:
+			self.setGeometry(obj.rect())
+		return False
+
+	def show_progress(self, done, total, text):
+		self.setGeometry(self.parent().rect())
+		self.bar.setRange(0, max(int(total), 1))
+		self.bar.setValue(int(done))
+		self.label.setText(text)
+		self.show()
+		self.raise_()
+
+class SlicedWork(object):
+	"""
+	Runs a generator of (done, total) steps a time slice (SLICE seconds) at a time from the Qt
+	event loop, so that the window stays responsive, with a progress bar over the given
+	plots meanwhile; then calls done(). Work that ends within its first slice shows no
+	progress bar. start() again replaces the running work, cancel() drops it.
+	"""
+	SLICE = .04
+
+	def __init__(self, overlays, text='Computing...'):
+		self.overlays, self.text = overlays, text
+		self.gen = self.done = None
+
+	@property
+	def running(self):
+		return self.gen is not None
+
+	def start(self, gen, done):
+		self.gen, self.done = gen, done
+		self._run(gen)
+
+	def cancel(self):
+		self.gen = self.done = None
+		self._hide()
+
+	def _hide(self):
+		for o in self.overlays:
+			o.hide()
+
+	def _run(self, gen):
+		import time
+		if gen is not self.gen:
+			return # replaced or cancelled
+		t0 = time.time()
+		progress = None
+		try:
+			while True: # at least one step per slice
+				progress = next(gen)
+				if time.time() - t0 >= self.SLICE:
+					break
+		except StopIteration:
+			done, self.gen, self.done = self.done, None, None
+			self._hide()
+			done()
+			return
+		except Exception:
+			self.cancel()
+			raise
+		if progress is not None:
+			for o in self.overlays:
+				if o.parent().isVisible():
+					o.show_progress(progress[0], progress[1], '%s %i of %i surfaces' % (self.text, progress[0], progress[1]))
+		QtCore.QTimer.singleShot(0, lambda: self._run(gen))
 
 class SpectrumPanel(QtWidgets.QWidget):
 	"""
@@ -1235,6 +1335,8 @@ class SpectrumPanel(QtWidgets.QWidget):
 		self.canvas = FigureCanvasQTAgg(self.figure)
 		self.canvas.setMinimumHeight(220)
 		lay.addWidget(self.canvas, 1)
+		self.work = SlicedWork([BusyOverlay(self.canvas)], 'Spectra:')
+		self._pending = None
 		self.export = QtWidgets.QPushButton('Export CSV...')
 		self.export.clicked.connect(self.export_csv)
 		lay.addWidget(self.export)
@@ -1455,16 +1557,24 @@ class SpectrumPanel(QtWidgets.QWidget):
 
 	def refresh(self, force=False):
 		sig = self._signature_now()
-		if sig == self._signature and not force:
+		if not force and (sig == self._signature or (self.work.running and sig == self._pending)):
 			return
-		self._signature = sig
+		# The per-surface spectra first, a slice at a time (progress bar over the plot), then the plot.
+		self._pending = sig
+		filters = []
+		if self.curve_mode.currentData() == 'directions':
+			try:
+				filters = self.direction_filters()[:self.MAX_CURVES]
+			except ValueError:
+				pass
+		def done():
+			self._signature = sig
+			self._draw()
+		self.work.start(self.ex.spectrum_work(filters=filters), done)
+
+	def _draw(self):
 		ex, sp = self.ex, self.spectral
-		app = QtWidgets.QApplication.instance()
-		app.setOverrideCursor(QtCore.Qt.WaitCursor)
-		try:
-			self.spectrum = s = ex.selection_spectrum()
-		finally:
-			app.restoreOverrideCursor()
+		self.spectrum = s = ex.selection_spectrum()
 		self.figure.clear()
 		ax = self.figure.add_subplot(111)
 		unit = ex.wl_unit or 'nm'
@@ -1871,6 +1981,8 @@ class DirectionPanel(QtWidgets.QWidget):
 		self._layout = lay
 		self.view3d = None
 		self._press = None
+		self.work = SlicedWork([BusyOverlay(self.canvas), BusyOverlay(self.profile_canvas)], 'Directions:')
+		self._pending = None
 		self.export = QtWidgets.QPushButton('Export CSV...')
 		self.export.clicked.connect(self.export_csv)
 		lay.addWidget(self.export)
@@ -2011,9 +2123,16 @@ class DirectionPanel(QtWidgets.QWidget):
 
 	def refresh(self, force=False):
 		sig = self._signature_now()
-		if sig == self._signature and not force:
+		if not force and (sig == self._signature or (self.work.running and sig == self._pending)):
 			return
-		self._signature = sig
+		# The hit directions of each surface first, a slice at a time (progress bars over the plots).
+		self._pending = sig
+		def done():
+			self._signature = sig
+			self._draw()
+		self.work.start(self.ex.directions_work(), done)
+
+	def _draw(self):
 		d = self.directional
 		self.grid = g = self.ex.selection_directions(self.n_theta.value(), self.n_phi.value(), self.quantity())
 		self.figure.clear()
@@ -2196,6 +2315,64 @@ def wrap_widget(swig_widget):
 	import shiboken2
 	return shiboken2.wrapInstance(int(swig_widget.this), QtWidgets.QWidget)
 
+class MotionQuality(object):
+	"""
+	Faster drawing while the camera moves: transparent surfaces are then drawn unsorted
+	(DELAYED_BLEND), and sorted again (SORTED_OBJECT_BLEND, correct overlaps) once the camera
+	has been still for STILL_MS. Sorting costs a bounding box per transparent shape and frame,
+	which dominates in scenes of thousands of transparent surfaces (Fresnel lenses).
+	Also keeps the level of detail (CoIn_rendering.lod) off in orthographic views, where the
+	camera distance does not follow the zoom.
+	"""
+	STILL_MS = 300
+
+	def __init__(self, viewer):
+		from pivy import coin
+		self.viewer, self.camera, self.moving = viewer, None, False
+		self.sensor = coin.SoNodeSensor(self._moved, None)
+		self.still = QtCore.QTimer()
+		self.still.setSingleShot(True)
+		self.still.timeout.connect(self._stopped)
+		self.poll = QtCore.QTimer() # the camera is replaced when switching perspective
+		self.poll.timeout.connect(self.bind)
+		self.poll.start(500)
+		self.bind()
+
+	def bind(self):
+		from pivy import coin
+		from tracer.CoIn_rendering import lod
+		try:
+			cam = self.viewer.getCamera()
+		except RuntimeError: # closed
+			self.poll.stop()
+			return
+		if cam is None:
+			return
+		persp = cam.isOfType(coin.SoPerspectiveCamera.getClassTypeId())
+		if lod.lod_enabled() != persp:
+			lod.set_lod_enabled(persp)
+			self.viewer.scheduleRedraw()
+		if self.camera is None or cam != self.camera:
+			self.sensor.detach()
+			self.sensor.attach(cam)
+			self.camera = cam
+
+	def _moved(self, userdata, sensor):
+		from pivy import coin
+		if not self.moving:
+			self.moving = True
+			self.viewer.setTransparencyType(coin.SoGLRenderAction.DELAYED_BLEND)
+		self.still.start(self.STILL_MS)
+
+	def _stopped(self):
+		from pivy import coin
+		self.moving = False
+		try:
+			self.viewer.setTransparencyType(coin.SoGLRenderAction.SORTED_OBJECT_BLEND)
+			self.viewer.scheduleRedraw()
+		except RuntimeError: # closed
+			pass
+
 class ExplorerWindow(object):
 	"""
 	Main window of Renderer.explore(): the examiner viewer, with the panel docked on the left
@@ -2232,6 +2409,7 @@ class ExplorerWindow(object):
 		root.addChild(renderer.r)
 		viewer.setSceneGraph(root)
 		ex.attach(viewer, window=mw)
+		self.motion = MotionQuality(viewer)
 		# The viewer's side and bottom bars (thumbwheels, buttons): their actions are in the
 		# panel's View section, so that every control is on the left.
 		viewer.setDecoration(False)

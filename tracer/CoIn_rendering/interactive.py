@@ -64,6 +64,7 @@ HELP = [
 	'r: reset limits, Esc or c: clear, h: help',
 	'p: show / hide the side panel (Qt)',
 	's: seek mode (the next click flies the camera to the point)',
+	'z: view the selection, Z: view all',
 ]
 
 def entry_for_path(registry, path):
@@ -798,6 +799,7 @@ class Explorer(object):
 				self._set_band_flux(new)
 			self._colored.discard(id(old))
 			self._outlines.pop(id(old), None)
+			self.__dict__.get("_outline_shown", {}).pop(id(old), None)
 			for m in old.meshes:
 				self._unlit_switches.pop(id(m), None)
 		if self._auto_limits and self.group and self.data_range():
@@ -877,6 +879,10 @@ class Explorer(object):
 			self.hooks['panel']()
 		elif ch == 's':
 			self.set_seek(not self.seeking)
+		elif ch == 'z':
+			self.view_selection()
+		elif ch == 'Z':
+			self.view_all()
 		elif len(ch) == 1 and ch in '123456789':
 			self.select_group(int(ch) - 1)
 		else:
@@ -914,6 +920,52 @@ class Explorer(object):
 		if 'seek' in self.hooks:
 			self.hooks['seek'](on)
 		self.update()
+
+	def bounds_of(self, entries):
+		"""(lo, hi) global corners of the bounding box of entries' meshes, as drawn (explosion included); None if none."""
+		pts = []
+		for e in entries:
+			b = [m.bounds for m in e.meshes if getattr(m, 'bounds', None) is not None]
+			if not b:
+				continue
+			lo = N.min([x[0] for x in b], axis=0)
+			hi = N.max([x[1] for x in b], axis=0)
+			corners = N.array([[(lo, hi)[i][0], (lo, hi)[j][1], (lo, hi)[k][2], 1.]
+				for i in (0, 1) for j in (0, 1) for k in (0, 1)])
+			pts.append(N.dot(self.frame_of(e), corners.T)[:3].T + self._displacement(e))
+		if not pts:
+			return None
+		pts = N.vstack(pts)
+		return pts.min(axis=0), pts.max(axis=0)
+
+	def view_selection(self):
+		"""
+		Frame the selected surfaces (z), as view all (Z) frames the scene: the camera keeps
+		its direction and moves (perspective) or zooms (orthographic) so that they fill the view.
+		"""
+		if self.viewer is None:
+			return
+		b = self.bounds_of(self.selection)
+		if b is None:
+			self.message = 'select surfaces first'
+			self.update()
+			return
+		lo, hi = b
+		pad = 1e-6*max(1., float(N.max(N.abs(hi - lo)))) # flat selections: a box with some thickness
+		box = coin.SbBox3f(*(list(map(float, lo - pad)) + list(map(float, hi + pad))))
+		cam = self.viewer.getCamera()
+		w, h = self.size
+		cam.viewBoundingBox(box, float(w)/max(h, 1), 1.)
+		n = len(self.selection)
+		self.message = 'view: %i surface%s' % (n, 's' if n != 1 else '')
+		self.update()
+
+	def view_all(self):
+		"""Frame the whole scene (Z), as the viewer's view all."""
+		if self.viewer is not None:
+			self.viewer.viewAll()
+			self.message = 'view all'
+			self.update()
 
 	def _seek_point(self, pixel):
 		"""Global point of the scene at a viewport pixel, or None."""
@@ -1214,7 +1266,7 @@ class Explorer(object):
 		"""(mesh entry, drawn face index) under a Coin picked point on entry, or None."""
 		path = picked_point.getPath()
 		tail = path.getTail()
-		mesh = next((m for m in entry.meshes if m.sep.findChild(tail) >= 0), None)
+		mesh = next((m for m in entry.meshes if m.owns(tail)), None)
 		if mesh is None:
 			return None
 		d = picked_point.getDetail()
@@ -1485,12 +1537,80 @@ class Explorer(object):
 			self.direction_filter, self._spec_cells = saved_filter, saved_cells
 
 	def _face_areas(self, e, m):
-		"""Areas of mesh m's drawn faces: the geometry's exact cell areas, else the drawn faces'."""
+		"""Areas of mesh m's drawn faces: the geometry's exact cell areas, else the drawn faces'; cached per mesh."""
 		from tracer.CoIn_rendering import spectral
+		cache = self.__dict__.setdefault('_area_cache', {})
+		got = cache.get(id(m))
+		if got is not None and got[0] is m:
+			return got[1]
 		exact = spectral.cell_areas(e.surface, self.resolution_of(e))
 		if exact is not None and m.mesh_index < len(exact) and len(exact[m.mesh_index]) > (m.cells.max() if len(m.cells) else -1):
-			return exact[m.mesh_index][m.cells]
-		return m.face_areas
+			out = exact[m.mesh_index][m.cells]
+		else:
+			out = m.face_areas
+		cache[id(m)] = (m, out)
+		return out
+
+	# Analysis in steps: the per-surface caches of selection_directions() and
+	# selection_spectrum() filled one surface at a time, so that a window can stay responsive
+	# and show the progress (qt_panel runs these a time slice at a time).
+
+	def _target_entries(self):
+		seen, out = set(), []
+		for e, m, f in self.spectrum_targets()[0]:
+			if id(e) not in seen:
+				seen.add(id(e))
+				out.append(e)
+		return out
+
+	def directions_work(self):
+		"""
+		Generator: fills the caches of selection_directions() one selected surface per step,
+		yielding (done, total) steps; selection_directions() is then fast.
+		"""
+		ents = self._target_entries()
+		yield 0, len(ents)
+		for k, e in enumerate(ents):
+			if self.entry_angles(e) is not None:
+				for m in e.meshes:
+					self._face_areas(e, m)
+			yield k + 1, len(ents)
+
+	def spectrum_work(self, native=None, filters=()):
+		"""
+		Generator: fills the caches of selection_spectrum(native) and of
+		spectra_by_directions(filters, native) one surface per step, yielding (done, total)
+		steps; these are then fast. The bands, when not chosen yet, need the hits of every
+		surface of the scene first.
+		"""
+		ents = self._target_entries()
+		first = list(self.registry) if self.bands is None else ents
+		total = len(first) + len(ents)*(1 + len(filters))
+		done = 0
+		yield done, total
+		for e in first:
+			self.spectral_hits(e)
+			done += 1
+			yield done, total
+		kind = self.spectral_kind()
+		if native is None:
+			native = kind == 'polychromatic' and self.spectral_quantity == 'density'
+		if not native and self.ensure_bands() is None:
+			return
+		def fill(e):
+			if native:
+				self.entry_node_spectra(e)
+			else:
+				self.entry_spectra(e)
+		for e in ents:
+			fill(e)
+			done += 1
+			yield done, total
+		for filt in filters:
+			for e in ents:
+				self._with_filter(filt, lambda e=e: fill(e))
+				done += 1
+				yield done, total
 
 	def selection_directions(self, n_theta=9, n_phi=12, quantity='sr'):
 		"""
@@ -2658,7 +2778,7 @@ void main() {
 						m.material.transparency.setNum(n)
 					else:
 						m.material.transparency.setValue(m.base.get('transparency', 0.))
-					m.binding.value = coin.SoMaterialBinding.PER_FACE
+					m.set_binding(coin.SoMaterialBinding.PER_FACE)
 					if self.lighting == 'flat':
 						self._unlit(m).whichChild = coin.SO_SWITCH_ALL
 			elif id(e) in self._colored:
@@ -2723,7 +2843,7 @@ void main() {
 			mat.diffuseColor.setNum(len(rgb))
 			mat.transparency.setValues(0, len(alpha), alpha.tolist())
 			mat.transparency.setNum(len(alpha))
-			m.binding.value = coin.SoMaterialBinding.PER_FACE
+			m.set_binding(coin.SoMaterialBinding.PER_FACE)
 			return
 		mat = m.material
 		fixed = self.fixed_color(entry) if entry is not None else None
@@ -2732,62 +2852,96 @@ void main() {
 		if fixed is not None:
 			mat.diffuseColor.setNum(1)
 			mat.transparency.setNum(1)
-			m.binding.value = coin.SoMaterialBinding.OVERALL
+			m.set_binding(coin.SoMaterialBinding.OVERALL)
 		elif m.plain_rgb is not None:
 			n = len(m.plain_rgb)
 			mat.diffuseColor.setValues(0, n, N.asarray(m.plain_rgb, dtype=float).tolist())
 			if m.plain_alpha is not None:
 				mat.transparency.setValues(0, n, N.asarray(m.plain_alpha, dtype=float).tolist())
-			m.binding.value = coin.SoMaterialBinding.PER_FACE
+			m.set_binding(coin.SoMaterialBinding.PER_FACE)
 		else:
-			m.binding.value = coin.SoMaterialBinding.OVERALL
+			m.set_binding(coin.SoMaterialBinding.OVERALL)
 
-	def _outline(self, entry):
-		"""Switches holding the border lines of each mesh of entry, made on first use."""
-		if id(entry) in self._outlines:
-			return self._outlines[id(entry)]
-		switches = []
-		for m in entry.meshes:
-			idx = N.reshape(m.coord_index, (-1, 5))[:, :4]
-			edges = N.stack([idx, N.roll(idx, -1, axis=1)], axis=-1).reshape(-1, 2)
-			key = N.sort(edges, axis=1)
-			uniq, inv, cnt = N.unique(key, axis=0, return_inverse=True, return_counts=True)
-			border = edges[cnt[N.ravel(inv)] == 1]
-			sw = coin.SoSwitch()
-			sep = coin.SoSeparator()
+	@staticmethod
+	def _border_edges(m):
+		"""(n, 2) point indices of the edges of mesh m's drawn faces that only one drawn face uses."""
+		if m.shape is not None and m.cells is not None and len(m.cells) == len(m.coord_index)//5:
+			# a grid of points: straight from the grid of drawn faces, without sorting
+			nr, nc = m.shape
+			# drawn faces, framed by a row (column) of undrawn ones
+			Fr = N.zeros((nr + 1, nc - 1), dtype=bool)
+			Fr[1:-1].flat[m.cells] = True
+			Fc = N.zeros((nr - 1, nc + 1), dtype=bool)
+			Fc[:, 1:-1] = Fr[1:-1]
+			i, j = N.nonzero(Fr[:-1] ^ Fr[1:]) # along the rows: points (i, j)-(i, j+1)
+			a = i*nc + j
+			k, l = N.nonzero(Fc[:, :-1] ^ Fc[:, 1:]) # along the columns: points (k, l)-(k+1, l)
+			b = k*nc + l
+			return N.stack([N.concatenate([a, b]), N.concatenate([a + 1, b + nc])], axis=1)
+		idx = N.reshape(N.asarray(m.coord_index, dtype=N.int64), (-1, 5))[:, :4]
+		edges = N.stack([idx, N.roll(idx, -1, axis=1)], axis=-1).reshape(-1, 2)
+		lo, hi = edges.min(axis=1), edges.max(axis=1)
+		key = lo*(int(hi.max()) + 1 if len(hi) else 1) + hi # each edge as one integer: 1D unique
+		uniq, inv, cnt = N.unique(key, return_inverse=True, return_counts=True)
+		return edges[cnt[N.ravel(inv)] == 1]
+
+	def _outline_style(self):
+		"""The nodes drawing outlines (unpickable, unlit, thick orange lines), shared by all of them."""
+		if getattr(self, '_outline_style_node', None) is None:
+			g = coin.SoGroup()
 			ps = coin.SoPickStyle()
 			ps.style = coin.SoPickStyle.UNPICKABLE
-			sep.addChild(ps)
+			g.addChild(ps)
 			lm = coin.SoLightModel()
 			lm.model = coin.SoLightModel.BASE_COLOR
-			sep.addChild(lm)
+			g.addChild(lm)
 			ds = coin.SoDrawStyle()
 			ds.lineWidth = 3.
-			sep.addChild(ds)
+			g.addChild(ds)
 			mat = coin.SoMaterial()
 			mat.diffuseColor = (1., .45, 0.)
-			sep.addChild(mat)
+			g.addChild(mat)
 			b = coin.SoMaterialBinding()
 			b.value = coin.SoMaterialBinding.OVERALL
-			sep.addChild(b)
+			g.addChild(b)
+			self._outline_style_node = g
+		return self._outline_style_node
+
+	def _outline(self, entry):
+		"""Switches holding the border lines of each mesh of entry, made on first use (hidden)."""
+		if id(entry) in self._outlines:
+			return self._outlines[id(entry)]
+		style = self._outline_style()
+		switches = []
+		for m in entry.meshes:
+			border = self._border_edges(m)
+			sw = coin.SoSwitch()
+			sep = coin.SoSeparator()
+			sep.addChild(style)
 			ils = coin.SoIndexedLineSet()
 			lines = N.c_[border, N.full(len(border), -1)].ravel().tolist()
 			ils.coordIndex.setValues(0, len(lines), lines)
 			sep.addChild(ils)
 			sw.addChild(sep)
-			sw.whichChild = coin.SO_SWITCH_NONE
 			m.sep.addChild(sw)
 			switches.append(sw)
 		self._outlines[id(entry)] = switches
+		self.__dict__.setdefault('_outline_shown', {})[id(entry)] = False
 		return switches
 
 	def _apply_highlight(self):
 		sel = set(id(e) for e in self.selection)
+		shown = self.__dict__.setdefault('_outline_shown', {})
 		for e in self.registry:
 			if id(e) in sel or id(e) in self._outlines:
-				on = coin.SO_SWITCH_ALL if id(e) in sel else coin.SO_SWITCH_NONE
-				for sw in self._outline(e):
-					sw.whichChild = on
+				on = id(e) in sel
+				switches = self._outline(e)
+				if shown.get(id(e)) is on:
+					continue # unchanged: pivy field access is slow on thousands of surfaces
+				value = coin.SO_SWITCH_ALL if on else coin.SO_SWITCH_NONE
+				for sw in switches:
+					sw.whichChild.setValue(value)
+				shown[id(e)] = on
 
 	# Overlays
 
