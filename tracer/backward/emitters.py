@@ -21,6 +21,7 @@ leaving the scene (the engine's escape hook); the others are surfaces of the sce
 when backward rays hit them (see tracer.backward.wrappers.AdjointOptics), or points.
 """
 import numpy as N
+from tracer.array_module import xp_of, to_numpy
 from tracer.ray_bundle import RayBundle
 from tracer import spectral
 from tracer.backward._vectors import from_local, CosineTable
@@ -28,8 +29,15 @@ from tracer.backward._vectors import from_local, CosineTable
 def _profile(f):
 	"""Relative radiance profile as a function of u = cos(theta): None for a uniform one."""
 	if f is None:
-		return lambda u: N.ones(N.shape(u))
-	return f
+		return lambda u: xp_of(u).ones(N.shape(u))
+	return lambda u: _on_host(f, u)
+
+def _on_host(f, x):
+	"""A user function f(x) of NumPy arrays, for x on the GPU too (evaluated on a host copy)."""
+	xp = xp_of(x)
+	if xp is N:
+		return f(x)
+	return xp.asarray(N.asarray(f(to_numpy(x)), dtype=float))
 
 def _spectrum(spectrum):
 	"""(wavelengths, values normalised to a unit integral) or None."""
@@ -45,7 +53,8 @@ class Emitter(object):
 	Medium of the light-traced rays of surface and point emitters (caustics, see
 	tracer.backward.caustics), attributes that can be set on an emitter: ref_index (refractive
 	index, or a material callable for a dispersive medium) and scat_coeff (scattering coefficient,
-	for scenes with scattering media). None: the camera's.
+	for scenes with scattering media), or medium (tracer.media.Medium: the rays are tagged with it).
+	None: the camera's.
 	"""
 	at_infinity = False
 	delta = False # cannot be hit: reached by connect() only
@@ -53,6 +62,7 @@ class Emitter(object):
 	spectrum = None
 	ref_index = None
 	scat_coeff = None
+	medium = None
 
 	def radiance(self, points, directions):
 		raise NotImplementedError
@@ -97,34 +107,42 @@ class SurfaceSampler(object):
 		Solid-angle density of sample_from() directions: the area samples seen along each
 		direction, d**2/(A*cos) summed over all the intersections of the line with the surface.
 		"""
+		xp = xp_of(points, directions)
 		g, R, t = self._geometry()
-		area = g.area()
-		v = N.dot(R.T, points - t[:,None])
-		d = N.dot(R.T, directions)
-		pdf = N.zeros(points.shape[1])
-		dist = N.zeros(points.shape[1])
-		active = N.arange(points.shape[1])
+		# Uniform samples (exact area): d**2/(A cos); otherwise the density of the samples.
+		area = g.area() if g._area_is_exact() else None
+		R, t = xp.asarray(R), xp.asarray(t)
+		v = xp.dot(R.T, points - t[:,None])
+		d = xp.dot(R.T, directions)
+		pdf = xp.zeros(points.shape[1])
+		dist = xp.zeros(points.shape[1])
+		active = xp.arange(points.shape[1])
 		for _ in range(max_hits):
 			if not len(active):
 				break
 			# _intersect_local is free of trace state: safe while the engine is tracing.
 			prm = g._intersect_local(v[:,active], d[:,active])
-			hit = N.isfinite(prm)
+			hit = xp.isfinite(prm)
 			active, prm = active[hit], prm[hit]
 			if not len(active):
 				break
 			v[:,active] = v[:,active] + prm*d[:,active]
 			dist[active] += prm
-			cos = N.abs(N.sum(g._outward_normals(v[:,active])*d[:,active], axis=0))
-			pdf[active] += dist[active]**2/(area*N.maximum(cos, 1e-12))
+			cos = xp.abs(xp.sum(g._outward_normals(v[:,active])*d[:,active], axis=0))
+			if area is None:
+				pdf[active] += dist[active]**2*g.density(v[:,active])/xp.maximum(cos, 1e-12)
+			else:
+				pdf[active] += dist[active]**2/(area*xp.maximum(cos, 1e-12))
 		return pdf
 
 	def sample_from(self, points):
+		xp = xp_of(points)
 		n = points.shape[1]
-		targets, _, _ = self.surface.sample(n)
+		targets, _, weights = self.surface.sample_weighted(n, xp=xp)
 		dirs = targets - points
-		dirs /= N.sqrt(N.sum(dirs**2, axis=0))
-		return dirs, self.pdf(points, dirs)
+		dirs /= xp.sqrt(xp.sum(dirs**2, axis=0))
+		# A sample off the surface (weight 0) fails: density 0, its direction must not be scored.
+		return dirs, xp.where(weights > 0., self.pdf(points, dirs), 0.)
 
 class Target(SurfaceSampler):
 	"""
@@ -165,19 +183,21 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 
 	def _emission_cos(self, points, directions):
 		"""Cosine between the emission direction (-directions) and the emitting side's normal."""
+		xp = xp_of(points, directions)
 		g, R, t = self._geometry()
-		local = N.dot(R.T, points - t[:,None])
-		normals = N.dot(R, g._outward_normals(local))
-		cos = -N.sum(directions*normals, axis=0)
+		R, t = xp.asarray(R), xp.asarray(t)
+		local = xp.dot(R.T, points - t[:,None])
+		normals = xp.dot(R, g._outward_normals(local))
+		cos = -xp.sum(directions*normals, axis=0)
 		if self.side == 'back':
 			return -cos
 		if self.side == 'both':
-			return N.abs(cos)
+			return xp.abs(cos)
 		return cos
 
 	def radiance(self, points, directions):
 		cos = self._emission_cos(points, directions)
-		L = N.zeros(len(cos))
+		L = xp_of(cos).zeros(len(cos))
 		emitting = cos > 0.
 		L[emitting] = self.L0*self._f(cos[emitting])
 		return L
@@ -187,7 +207,10 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 		Emitted rays: uniform on the surface, directions following the radiance profile.
 		spectral_grid - for an emitter with a spectrum: hyperspectral rays on this grid.
 		"""
-		positions, normals, area = self.surface.sample(num_rays)
+		positions, normals, area = self.surface.sample_weighted(num_rays)
+		keep = area > 0. # weighted samples: the area per sample; 0 off the surface
+		positions, normals, area = positions[:,keep], normals[:,keep], area[keep]
+		num_drawn, num_rays = num_rays, int(keep.sum())
 		if self.side == 'back':
 			normals = -normals
 		elif self.side == 'both':
@@ -197,7 +220,7 @@ class SurfaceEmitter(SurfaceSampler, Emitter):
 		# Exact energies: true density f(u)*u over the tabulated one.
 		weights = self._f(u)*u/self._emission.total/N.maximum(self._emission.pdf(u), 1e-300)
 		power = self.exitance*area*(2. if self.side == 'both' else 1.)
-		bundle = RayBundle(vertices=positions, directions=dirs, energy=power/num_rays*weights)
+		bundle = RayBundle(vertices=positions, directions=dirs, energy=power/num_drawn*weights)
 		return self._with_spectrum(bundle, spectral_grid)
 
 class DirectionalEmitter(Emitter):
@@ -232,37 +255,45 @@ class DirectionalEmitter(Emitter):
 		self.L0 = self.irradiance/(2.*N.pi*self._flux_table.total)
 
 	def radiance(self, points, directions):
+		xp = xp_of(directions)
 		if self.delta:
-			return N.zeros(directions.shape[1])
-		u = -N.dot(self.direction, directions)
-		L = N.zeros(len(u))
+			return xp.zeros(directions.shape[1])
+		u = -xp.dot(xp.asarray(self.direction), directions)
+		L = xp.zeros(len(u))
 		inside = u >= self._radiance_table.u_min
 		L[inside] = self.L0*self._f(u[inside])
 		return L
 
 	def pdf(self, points, directions):
+		xp = xp_of(points, directions)
 		if self.delta:
-			return N.zeros(directions.shape[1])
-		return self._radiance_table.pdf(-N.dot(self.direction, directions))/(2.*N.pi)
+			return xp.zeros(directions.shape[1])
+		return self._radiance_table.pdf(-xp.dot(xp.asarray(self.direction), directions))/(2.*N.pi)
 
-	def sample_from(self, points):
+	def sample_from(self, points, u=None):
+		"""u - None, or given uniform draws (2, n) (rendering: quasi-random, see tracer.qmc)."""
+		xp = xp_of(points)
 		n = points.shape[1]
-		u = self._radiance_table.sample(n)
-		normals = N.tile(-self.direction[:,None], (1, n)) # towards the emitter
-		dirs = from_local(u, N.random.uniform(0., 2.*N.pi, n), normals)
+		c = self._radiance_table.sample(n, xp=xp, u=None if u is None else u[0])
+		normals = xp.tile(xp.asarray(-self.direction)[:,None], (1, n)) # towards the emitter
+		dirs = from_local(c, xp.random.uniform(0., 2.*N.pi, n) if u is None else 2.*N.pi*u[1], normals)
 		return dirs, self.pdf(points, dirs)
 
 	def connect(self, points):
 		"""Collimated beam: directions towards it, distances (inf) and irradiance factors."""
 		n = points.shape[1]
-		return N.tile(-self.direction[:,None], (1, n)), N.full(n, N.inf), N.full(n, self.irradiance)
+		xp = xp_of(points)
+		return xp.tile(xp.asarray(-self.direction)[:,None], (1, n)), xp.full(n, N.inf), xp.full(n, self.irradiance)
 
 	def forward_bundle(self, num_rays, aperture, spectral_grid=None):
 		"""
 		Rays crossing a flat aperture surface (a Surface, not necessarily in the scene, e.g. a
 		disc or rectangle facing the light), with the flux it intercepts.
 		"""
-		positions, normals, area = aperture.sample(num_rays)
+		positions, normals, area = aperture.sample_weighted(num_rays)
+		keep = area > 0. # weighted samples (see Surface.sample_weighted)
+		positions, normals, area = positions[:,keep], normals[:,keep], area[keep]
+		num_drawn, num_rays = num_rays, int(keep.sum())
 		cos_ap = N.abs(N.dot(self.direction, normals[:,0]))
 		if self.delta:
 			dirs = N.tile(self.direction[:,None], (1, num_rays))
@@ -273,7 +304,7 @@ class DirectionalEmitter(Emitter):
 				N.tile(self.direction[:,None], (1, num_rays)))
 			weights = self._f(u)*u/self._flux_table.total/N.maximum(self._flux_table.pdf(u), 1e-300)
 		bundle = RayBundle(vertices=positions, directions=dirs,
-			energy=self.irradiance*area*cos_ap/num_rays*weights*N.ones(num_rays))
+			energy=self.irradiance*area*cos_ap/num_drawn*weights*N.ones(num_rays))
 		return self._with_spectrum(bundle, spectral_grid)
 
 class PointEmitter(Emitter):
@@ -298,12 +329,13 @@ class PointEmitter(Emitter):
 		self.spectrum = _spectrum(spectrum)
 
 	def radiance(self, points, directions):
-		return N.zeros(directions.shape[1])
+		return xp_of(directions).zeros(directions.shape[1])
 
 	def connect(self, points):
 		"""Directions towards the point, distances and irradiance factors I/r**2."""
-		v = self.position[:,None] - points
-		dist = N.sqrt(N.sum(v**2, axis=0))
+		xp = xp_of(points)
+		v = xp.asarray(self.position)[:,None] - points
+		dist = xp.sqrt(xp.sum(v**2, axis=0))
 		return v/dist, dist, self.intensity/dist**2
 
 	def forward_bundle(self, num_rays, spectral_grid=None):
@@ -331,14 +363,18 @@ class EnvironmentEmitter(Emitter):
 
 	def radiance(self, points, directions):
 		if callable(self._L):
-			return N.asarray(self._L(directions), dtype=float)
-		return N.full(directions.shape[1], float(self._L))
+			return _on_host(self._L, directions)
+		return xp_of(directions).full(directions.shape[1], float(self._L))
 
 	def pdf(self, points, directions):
-		return N.full(directions.shape[1], 1./(4.*N.pi))
+		xp = xp_of(points, directions)
+		return xp.full(directions.shape[1], 1./(4.*N.pi))
 
-	def sample_from(self, points):
+	def sample_from(self, points, u=None):
+		"""u - None, or given uniform draws (2, n) (rendering: quasi-random, see tracer.qmc)."""
+		xp = xp_of(points)
 		n = points.shape[1]
-		u = N.random.uniform(-1., 1., n)
-		dirs = from_local(u, N.random.uniform(0., 2.*N.pi, n), N.tile(N.c_[[0., 0., 1.]], (1, n)))
+		c = xp.random.uniform(-1., 1., n) if u is None else 2.*u[0] - 1.
+		dirs = from_local(c, xp.random.uniform(0., 2.*N.pi, n) if u is None else 2.*N.pi*u[1],
+			xp.tile(xp.c_[[0., 0., 1.]], (1, n)))
 		return dirs, self.pdf(points, dirs)

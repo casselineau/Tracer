@@ -4,6 +4,7 @@
 
 from math import sin,  cos
 import numpy as N
+from tracer.array_module import xp_of
 
 def general_axis_rotation(axis,  ang):
     """Generates a rotation matrix around <axis> by <angle>, using the right-hand
@@ -38,14 +39,15 @@ def rotation_to_z(vecs):
     A 3x3 array representing the global-to-local rotation to get the desired
         frame.
     """
-    vecs = N.atleast_2d(vecs)
-    perp = N.hstack((vecs[:,1][:,None],  -vecs[:,0][:,None],
-        N.zeros((vecs.shape[0], 1)) ))
-    perp[N.all(perp == 0., axis=1)] = N.r_[1.,  0.,  0.]
-    perp /= N.sqrt(N.sum(perp**2., axis=1))[:,None]
-    perp_rot = N.concatenate((perp[...,None], N.cross(vecs, perp)[...,None],
+    xp = xp_of(vecs) # NumPy or CuPy arrays
+    vecs = xp.atleast_2d(vecs)
+    perp = xp.hstack((vecs[:,1][:,None],  -vecs[:,0][:,None],
+        xp.zeros((vecs.shape[0], 1)) ))
+    perp[xp.all(perp == 0., axis=1)] = xp.asarray([1.,  0.,  0.])
+    perp /= xp.sqrt(xp.sum(perp**2., axis=1))[:,None]
+    perp_rot = xp.concatenate((perp[...,None], xp.cross(vecs, perp)[...,None],
         vecs[...,None]), axis=2)
-    return N.squeeze(perp_rot)
+    return xp.squeeze(perp_rot)
 
 def generate_transform(axis, angle, translation):
     """Generates a transformation matrix                                                      

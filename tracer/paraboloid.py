@@ -5,9 +5,12 @@
 # [2] http://en.wikipedia.org/wiki/Parabola
 
 import numpy as N
+from tracer.array_module import xp_of
+from tracer.clipping import Slab, Rectangle, Hexagon, Transformed
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 from .spatial_geometry import rotx, roty, rotz
+from . import area_sampling
 
 class Paraboloid(QuadricGM):
 	"""Implements the geometry of a circular paraboloid surface"""
@@ -26,6 +29,34 @@ class Paraboloid(QuadricGM):
 		QuadricGM.__init__(self)
 		self.a = 1./(a**2)
 		self.b = 1./(b**2)
+
+	def _cover_radius(self):
+		"""Radius of a disc of the xy plane covering the surface (None: unbounded)."""
+		return None
+
+	def _covering(self):
+		R = self._cover_radius()
+		if R is None:
+			return None
+		a, b = self.a, self.b
+		return area_sampling.polar_map(0., R, lambda x, y, xp: a*x**2 + b*y**2,
+			lambda x, y, xp: xp.sqrt(1. + (2.*a*x)**2 + (2.*b*y)**2), key=(a, b))
+
+	def _graph_points(self, xy, xp):
+		x, y = xy
+		return xp.vstack((x, y, self.a*x**2 + self.b*y**2))
+
+	def _aperture_graph(self, vertices):
+		"""The dish (of revolution) over a convex aperture: exact area and sampling (area_sampling.PolygonGraph)."""
+		key = N.asarray(vertices, dtype=float).tobytes() + N.float64(self.a).tobytes()
+		if getattr(self, '_graph_cache', (None,))[0] != key:
+			self._graph_cache = (key, area_sampling.PolygonGraph(vertices, 4.*self.a**2))
+		return self._graph_cache[1]
+
+	def _polygon_sample(self, n, xp, vertices):
+		graph = self._aperture_graph(vertices)
+		points = self._graph_points(graph.sample(xp, n), xp)
+		return points, self._unit_normals(points), graph.area()
 		
 	def get_ABC(self, v, d):
 		"""
@@ -39,7 +70,8 @@ class Paraboloid(QuadricGM):
 		
 	def _normals_local(self, hits, d):
 		"""Normal to the paraboloid at the local hit points (partial derivatives)."""
-		return N.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, -N.ones(hits.shape[1])))
+		xp = xp_of(hits)
+		return xp.vstack((2*hits[0]*self.a, 2*hits[1]*self.b, -xp.ones(hits.shape[1])))
 
 class ParabolicDishGM(Paraboloid):
 	"""
@@ -59,9 +91,28 @@ class ParabolicDishGM(Paraboloid):
 		self._R = float(diameter/2.) # For the mesh
 		self._h = float((diameter/2./par_param)**2)
 	
-	def _inside_local(self, coords):
-		"""Only intersections below the plane cutting the circular aperture."""
-		return (coords[:,2] <= self._h) & (coords[:,2] >= 0)
+	def _clips(self):
+		"""Below the plane cutting the circular aperture."""
+		return (Slab(2, 0., self._h),)
+
+	def _cover_radius(self):
+		return self._R
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The dish (paraboloid of revolution within the aperture radius): radius by inversion of the
+		area within it, azimuth uniform (direct, no rejection).
+		"""
+		F, inverse = area_sampling.paraboloid_radial(self.a)
+		r = inverse(xp.random.uniform(size=n)*F(self._R), xp)
+		phi = xp.random.uniform(0., 2.*N.pi, n)
+		points = self._graph_points(xp.vstack((r*xp.cos(phi), r*xp.sin(phi))), xp)
+		return points, self._unit_normals(points), 2.*N.pi*F(self._R)
+
+	def area(self):
+		if self._clipping_is(ParabolicDishGM):
+			return 2.*N.pi*area_sampling.paraboloid_radial(self.a)[0](self._R)
+		return Paraboloid.area(self)
 	
 	def mesh(self, resolution=None):
 		"""
@@ -133,11 +184,26 @@ class HexagonalParabolicDishGM(Paraboloid):
 	
 	_prm_tol = 0.
 
-	def _inside_local(self, coords):
-		"""Only intersections inside the hexagonal aperture."""
-		abs_x = N.abs(coords[:,0])
-		abs_y = N.abs(coords[:,1])
-		return (abs_x <= N.sqrt(3)*self._R/2.) & (abs_y <= self._R - N.tan(N.pi/6.)*abs_x)
+	def _clips(self):
+		"""The hexagonal aperture."""
+		return (Hexagon(self._R),)
+
+	def _cover_radius(self):
+		return self._R
+
+	def _hexagon(self):
+		R = self._R
+		ap = N.sqrt(3)*R/2.
+		return N.array([[0., ap, ap, 0., -ap, -ap], [R, R/2., -R/2., -R, -R/2., R/2.]])
+
+	def _sample_parent(self, n, xp=N):
+		"""The dish over the hexagon, exactly without rejection (area_sampling.PolygonGraph)."""
+		return self._polygon_sample(n, xp, self._hexagon())
+
+	def area(self):
+		if self._clipping_is(HexagonalParabolicDishGM):
+			return self._aperture_graph(self._hexagon()).area()
+		return Paraboloid.area(self)
 
 	def mesh(self, resolution=None):
 		"""
@@ -195,12 +261,33 @@ class RectangularParabolicDishGM(Paraboloid):
 		par_param = 2.*N.sqrt(focal_length)
 		Paraboloid.__init__(self, par_param, par_param)
 
-	def _inside_local(self, coords):
-		"""Only intersections inside the rectangular aperture."""
+	def _clips(self):
+		"""
+		The rectangular aperture; off axis, in the rectangle's frame (centered on the off-axis
+		section and normal to the off-axis normal).
+		"""
+		rect = Rectangle(self._w, self._h)
 		if self._off_axis_normal is not None:
-			# Rectangle frame: centered on the off-axis section and normal to the off-axis normal.
-			coords = N.matmul(self._rect_rot, coords + N.vstack(self._rect_center))
-		return (N.abs(coords[:,0]) <= self._w) & (N.abs(coords[:,1]) <= self._h)
+			rect = Transformed(rect, self._rect_rot, self._rect_center)
+		return (rect,)
+
+	def _cover_radius(self):
+		return None if self._off_axis_normal is not None else float(N.hypot(self._w, self._h))
+
+	def _rectangle(self):
+		w, h = self._w, self._h
+		return N.array([[-w, w, w, -w], [-h, -h, h, h]])
+
+	def _sample_parent(self, n, xp=N):
+		"""On axis: the dish over the rectangle, exactly without rejection (area_sampling.PolygonGraph)."""
+		if self._off_axis_normal is not None:
+			raise NotImplementedError('Area sampling of off-axis rectangular dishes is not implemented')
+		return self._polygon_sample(n, xp, self._rectangle())
+
+	def area(self):
+		if self._off_axis_normal is None and self._clipping_is(RectangularParabolicDishGM):
+			return self._aperture_graph(self._rectangle()).area()
+		return Paraboloid.area(self)
 
 	def mesh(self, resolution=None):
 		"""
@@ -262,7 +349,8 @@ class ParabolicCylinder(QuadricGM):
 		
 	def _normals_local(self, hits, d):
 		"""Normal to the parabolic cylinder at the local hit points (partial derivatives)."""
-		return N.vstack((2*hits[0]*self.a, N.zeros(hits.shape[1]), -N.ones(hits.shape[1])))
+		xp = xp_of(hits)
+		return xp.vstack((2*hits[0]*self.a, xp.zeros(hits.shape[1]), -xp.ones(hits.shape[1])))
 
 class ParabolicTroughGM(ParabolicCylinder):
 	"""
@@ -283,9 +371,41 @@ class ParabolicTroughGM(ParabolicCylinder):
 		self._w = float(aperture) # For the mesh
 		self._h = float((aperture/2./par_param)**2)
 	
-	def _inside_local(self, coords):
-		"""Only intersections within the trough length and below the aperture plane."""
-		return (N.abs(coords[:,1]) <= self._l/2.) & (coords[:,2] <= self._h) & (coords[:,2] >= 0.)
+	def _clips(self):
+		"""Within the trough length and below the aperture plane."""
+		return (Slab(1, -self._l/2., self._l/2.), Slab(2, 0., self._h))
+
+	def _covering(self):
+		X, a = self._w/2., self.a
+		return area_sampling.rectangle_map(-X, X, -self._l/2., self._l/2., lambda x, y, xp: a*x**2,
+			lambda x, y, xp: xp.sqrt(1. + (2.*a*x)**2), key=(a,))
+
+	def _arc(self, x, xp=N):
+		"""Arc length of the parabola z = a x**2 from 0 to x."""
+		k = 2.*self.a
+		if k == 0.:
+			return x
+		return (x*xp.sqrt(1. + (k*x)**2) + xp.arcsinh(k*x)/k)/2.
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The trough: x by inversion of the closed-form arc length (Newton steps to rounding, as the
+		inverse has no closed form: with k x = sinh(v) the arc length is (sinh(2 v)/2 + v)/(2 k), a
+		Kepler-type equation), y uniform along the length. Exact, no rejection.
+		"""
+		X = self._w/2.
+		S = float(self._arc(X))
+		target = xp.random.uniform(-S, S, n)
+		x = area_sampling.newton_inverse(xp, lambda x: self._arc(x, xp), lambda x: xp.sqrt(1. + (2.*self.a*x)**2),
+			target, xp.full(n, -X), xp.full(n, X), xp.clip(target, -X, X), X)
+		y = xp.random.uniform(-self._l/2., self._l/2., n)
+		points = xp.vstack((x, y, self.a*x**2))
+		return points, self._unit_normals(points), 2.*S*self._l
+
+	def area(self):
+		if self._clipping_is(ParabolicTroughGM):
+			return 2.*float(self._arc(self._w/2.))*self._l
+		return ParabolicCylinder.area(self)
 	
 	def mesh(self, resolution=None):
 		"""

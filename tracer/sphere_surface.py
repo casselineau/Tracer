@@ -4,6 +4,8 @@
 # [1] http://www.siggraph.org/education/materials/HyperGraph/raytrace/rtinter1.htm
 
 import numpy as N
+from tracer.clipping import Slab, Rectangle, Bounds
+from tracer.array_module import xp_of
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 
@@ -47,17 +49,28 @@ class SphericalGM(QuadricGM):
 		C = (v**2).sum(axis=0) - self.get_radius()**2
 		return A, B, C
 
-	def _sample_parent(self, n):
-		phis = N.random.uniform(0., 2.*N.pi, n)
-		cos_ths = N.random.uniform(-1., 1., n)
-		sin_ths = N.sqrt(1. - cos_ths**2)
-		normals = N.vstack((sin_ths*N.cos(phis), sin_ths*N.sin(phis), cos_ths))
+	def _sample_parent(self, n, xp=N):
+		phis = xp.random.uniform(0., 2.*N.pi, n)
+		cos_ths = xp.random.uniform(-1., 1., n)
+		sin_ths = xp.sqrt(1. - cos_ths**2)
+		normals = xp.vstack((sin_ths*xp.cos(phis), sin_ths*xp.sin(phis), cos_ths))
 		return self._rad*normals, normals, 4.*N.pi*self._rad**2
 
 	def area(self):
-		if self._inside_local is None:
+		if not self._clipped():
 			return 4.*N.pi*self._rad**2
 		return QuadricGM.area(self)
+
+	def _covering(self):
+		"""z = R (2u - 1) and phi = 2 pi v: uniform on the sphere (Archimedes)."""
+		from tracer.area_sampling import Parametrisation, angle01
+		R = self._rad
+		def point(u, v, xp):
+			z, phi = R*(2.*u - 1.), 2.*N.pi*v
+			s = xp.sqrt(xp.maximum(R**2 - z**2, 0.))
+			return xp.vstack((s*xp.cos(phi), s*xp.sin(phi), z))
+		return Parametrisation(point, lambda u, v, xp: xp.full(u.shape, 4.*N.pi*R**2),
+			lambda p, xp: ((p[2]/R + 1.)/2., angle01(xp, p[1], p[0])), ('sphere', R))
 
 	def mesh(self, resolution):
 		"""
@@ -117,9 +130,9 @@ class HemisphereGM(SphericalGM):
 	"""
 	resolution_axes = None # its mesh() takes one number
 
-	def _inside_local(self, coords):
-		"""Only intersections in the lower hemisphere (local z <= 0)."""
-		return coords[:,2] <= 0
+	def _clips(self):
+		"""The lower hemisphere (local z <= 0)."""
+		return (Slab(2, high=0.),)
 
 	def area(self):
 		return 2.*N.pi*self._rad**2
@@ -167,23 +180,75 @@ class CutSphereGM(SphericalGM):
 		SphericalGM.__init__(self, radius)
 		self._bound = bounding_volume
 	
-	def find_intersections(self, frame, ray_bundle):
-		if self._bound is not None:
-			self._bound.transform_frame(frame)
-		return SphericalGM.find_intersections(self, frame, ray_bundle)
-	
-	def _on_surface(self, points):
-		raise NotImplementedError("CutSphereGM area sampling needs the global frame of its bounding volume")
+	def _frame(self):
+		"""The surface frame (set by the trace and by Surface.sample); the identity if none yet."""
+		frame = getattr(self, '_working_frame', None)
+		return N.eye(4) if frame is None else frame
 
-	def _inside_local(self, coords):
+	def _on_surface(self, points):
+		if getattr(self, '_working_frame', None) is not None:
+			return QuadricGM._on_surface(self, points)
+		import copy # no frame yet: the identity, on a copy (no trace state set)
+		gm = copy.copy(self)
+		gm._working_frame = N.eye(4)
+		return QuadricGM._on_surface(gm, points)
+
+	def _cap(self):
 		"""
-		Only intersections inside the bounding volume, which is defined in
-		global coordinates.
+		(n, h): the bounding volume keeps the cap n.x >= h of the sphere (local coordinates, n a
+		unit vector) for a BoundarySphere (the plane of the two spheres' intersection circle) or a
+		BoundaryPlane; None for other volumes or added clips.
 		"""
-		if self._bound is None:
-			return N.ones((2, coords.shape[2]), dtype=bool)
-		glob = self._to_global(coords) # 2 by 3 by k
-		return self._bound.in_bounds(glob.transpose(0,2,1).reshape(-1,3)).reshape(2,-1)
+		from tracer.boundary_shape import BoundarySphere, BoundaryPlane
+		b = self._bound
+		if not self._clipping_is(CutSphereGM) or type(b) not in (BoundarySphere, BoundaryPlane):
+			return None
+		frame = self._frame()
+		b.transform_frame(frame)
+		R, t = frame[:3,:3], frame[:3,3]
+		if type(b) is BoundarySphere:
+			c = N.dot(R.T, b._temp_loc[:3] - t)
+			dist = N.sqrt(N.dot(c, c))
+			if dist == 0.:
+				return N.r_[0., 0., 1.], (-self._rad if b._radius >= self._rad else 2.*self._rad)
+			return c/dist, (self._rad**2 + dist**2 - b._radius**2)/(2.*dist)
+		row = N.linalg.inv(b._temp_frame)[2]
+		a = N.dot(R.T, row[:3])
+		norm = N.sqrt(N.dot(a, a))
+		return a/norm, -(N.dot(row[:3], t) + row[3])/norm
+
+	def _sample_parent(self, n, xp=N):
+		"""
+		The cap of a spherical or plane bounding volume, directly (Archimedes: the height along
+		its axis is uniform); otherwise the sphere (the volume's clip rejects).
+		"""
+		cap = self._cap()
+		if cap is None:
+			return SphericalGM._sample_parent(self, n, xp=xp)
+		axis, h = cap
+		low = max(h/self._rad, -1.)
+		if low >= 1.:
+			raise ValueError('CutSphereGM: the bounding volume does not cut the sphere')
+		e1 = N.cross(axis, N.r_[1., 0., 0.] if abs(axis[0]) < .9 else N.r_[0., 1., 0.])
+		e1 /= N.sqrt(N.dot(e1, e1))
+		e2 = N.cross(axis, e1)
+		ct = xp.random.uniform(low, 1., n)
+		st = xp.sqrt(1. - ct**2)
+		phi = xp.random.uniform(0., 2.*N.pi, n)
+		a, b, c = (xp.asarray(v)[:,None] for v in (axis, e1, e2))
+		normals = a*ct + b*(st*xp.cos(phi)) + c*(st*xp.sin(phi))
+		return self._rad*normals, normals, 2.*N.pi*self._rad**2*(1. - low)
+
+	def area(self):
+		"""Exact for a cap (see _cap); otherwise estimated, per surface frame (a BoundaryBox is global)."""
+		cap = self._cap()
+		if cap is not None:
+			return 2.*N.pi*self._rad**2*(1. - max(cap[1]/self._rad, -1.))
+		return SphericalGM.area(self) # estimated, per frame (see GeometryManager.area)
+
+	def _clips(self):
+		"""Inside the bounding volume (moved with the surface, tested in global coordinates)."""
+		return () if self._bound is None else (Bounds(self._bound),)
 
 	def get_scene_graph(self, resolution=None, frame=None):
 		"""
@@ -256,9 +321,9 @@ class SphericalRectFacet(SphericalGM):
 		self.lx = lx
 		self.ly = ly
 
-	def _inside_local(self, coords):
-		"""Lower hemisphere intersections inside the lx by ly rectangle."""
-		return (coords[:,2] <= 0) & (N.abs(coords[:,0]) <= self.lx/2.) & (N.abs(coords[:,1]) <= self.ly/2.)
+	def _clips(self):
+		"""Lower hemisphere, inside the lx by ly rectangle."""
+		return (Slab(2, high=0.), Rectangle(self.lx/2., self.ly/2.))
 
 	def mesh(self, resolution):
 		"""

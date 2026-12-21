@@ -33,21 +33,24 @@ wavelength, as before.
 """
 import numpy as N
 from tracer import spectral
+from tracer.array_module import xp_of, to_numpy
 
 def single_node(spectra):
 	"""Index of the only non-zero node of each spectrum (n_wl, n), -1 where there are 0 or several."""
+	xp = xp_of(spectra)
 	nz = spectra != 0.
-	one = N.sum(nz, axis=0) == 1
-	return N.where(one, N.argmax(nz, axis=0), -1)
+	one = xp.sum(nz, axis=0) == 1
+	return xp.where(one, xp.argmax(nz, axis=0), -1)
 
 def node_probabilities(spectra, grid):
 	"""
 	Probabilities c (n_wl, n) of the nodes, proportional to their share of the ray energy w_k S_k.
 	Rays without energy get uniform probabilities (their weights are 0 anyway).
 	"""
-	p = trapezoid(grid)[:,None]*N.clip(spectra, 0., None)
-	tot = N.sum(p, axis=0)
-	return N.where(tot > 0., p/N.where(tot > 0., tot, 1.), 1./len(grid))
+	xp = xp_of(spectra)
+	p = xp.asarray(trapezoid(grid))[:,None]*xp.clip(spectra, 0., None)
+	tot = xp.sum(p, axis=0)
+	return xp.where(tot > 0., p/xp.where(tot > 0., tot, 1.), 1./len(grid))
 
 def trapezoid(grid):
 	return spectral.trapezoid_weights(grid)
@@ -57,11 +60,12 @@ def draw_nodes(c, u=None):
 	One node per ray from the probabilities c (n_wl, n), by inverse CDF of the uniform numbers u in
 	[0, 1) (drawn if None; given for stratified draws).
 	"""
-	cdf = N.cumsum(c, axis=0)
+	xp = xp_of(c)
+	cdf = xp.cumsum(c, axis=0)
 	if u is None:
-		u = N.random.uniform(size=c.shape[1])
+		u = xp.random.uniform(size=c.shape[1])
 	u = u*cdf[-1]
-	return N.minimum(N.sum(cdf <= u[None,:], axis=0), c.shape[0] - 1)
+	return xp.minimum(xp.sum(cdf <= u[None,:], axis=0), c.shape[0] - 1)
 
 def collapse(spectra, grid, u=None):
 	"""
@@ -72,9 +76,10 @@ def collapse(spectra, grid, u=None):
 	c = node_probabilities(spectra, grid)
 	j = draw_nodes(c, u)
 	n = spectra.shape[1]
+	xp = xp_of(spectra)
 	E = spectral.integrate(spectra, grid)
-	new = N.zeros_like(spectra)
-	new[j, N.arange(n)] = E/trapezoid(grid)[j]
+	new = xp.zeros_like(spectra)
+	new[j, xp.arange(n)] = (E/xp.asarray(trapezoid(grid))[j]).astype(new.dtype, copy=False)
 	return j, new
 
 def strata(rays, selector):
@@ -90,12 +95,13 @@ def strata(rays, selector):
 		return None
 	k = rays.get_stratum(selector)
 	K = rays.get_n_strata(selector)
-	return (k + N.random.uniform(size=len(k)))/K
+	return (k + xp_of(k).random.uniform(size=len(k)))/K
 
 def tag_wavelengths(spectra, grid):
 	"""Wavelength at which each ray's medium index (ref_index) is given: its node if collapsed, else grid[0]."""
 	j = single_node(spectra)
-	return N.where(j >= 0, grid[N.maximum(j, 0)], grid[0])
+	xp = xp_of(j)
+	return xp.where(j >= 0, xp.asarray(grid)[xp.maximum(j, 0)], float(grid[0]))
 
 def media(materials, ref_index, spectra, grid):
 	"""
@@ -121,14 +127,15 @@ def mono_media(materials, ref_index, wavelengths):
 
 def tags(materials, side, spectra, grid):
 	"""ref_index of hyperspectral rays in the materials side (0 or 1), per the convention."""
-	lam = tag_wavelengths(spectra, grid)
-	m0, m1 = (N.asarray(materials[k].m(lam))*N.ones(len(side)) for k in (0, 1))
-	return N.where(side == 0, m0, m1)
+	xp = xp_of(spectra)
+	lam = to_numpy(tag_wavelengths(spectra, grid)) # materials on the host
+	m0, m1 = (xp.asarray(N.asarray(materials[k].m(lam))*N.ones(len(side))) for k in (0, 1))
+	return xp.where(xp.asarray(side) == 0, m0, m1)
 
 def node_indices(materials, side, grid):
 	"""Real refractive indices (n_wl, n) of the materials side at the grid nodes."""
 	m = N.array([N.real(N.asarray(materials[k].m(grid))*N.ones(len(grid))) for k in (0, 1)]) # (2, n_wl)
-	return m[side].T
+	return xp_of(side).asarray(m)[side].T
 
 def is_material(medium):
 	"""A material callable (an object with m(wavelengths)), as opposed to a scalar refractive index."""
@@ -172,18 +179,19 @@ class Media(object):
 
 	def node_indices(self, ref_index, spectra, grid):
 		"""Real refractive indices (n_wl, n) of the rays' media at the grid nodes."""
-		ref_index = N.asarray(ref_index)
+		xp = xp_of(ref_index, spectra) # rays on the GPU: there (the table of indices from the host)
+		ref_index = xp.asarray(ref_index)
 		n = len(ref_index)
-		out = N.real(ref_index).astype(float)[None,:]*N.ones((len(grid), 1))
+		out = ref_index.real.astype(float)[None,:]*xp.ones((len(grid), 1))
 		if not self.materials or not n:
 			return out
-		m = self._table(grid) # (n_mat, n_wl)
+		m = xp.asarray(self._table(grid)) # (n_mat, n_wl)
 		j = single_node(spectra)
-		found = N.zeros(n, dtype=bool)
-		for nodes in (N.maximum(j, 0), N.zeros(n, dtype=int)): # either convention, as media()
+		found = xp.zeros(n, dtype=bool)
+		for nodes in (xp.maximum(j, 0), xp.zeros(n, dtype=int)): # either convention, as media()
 			for k in range(len(self.materials)):
-				match = ~found & N.isclose(ref_index, m[k, nodes], rtol=1e-12, atol=0.)
+				match = ~found & xp.isclose(ref_index, m[k, nodes], rtol=1e-12, atol=0.)
 				if match.any():
-					out[:, match] = N.real(m[k])[:,None]
+					out[:, match] = m[k].real[:,None]
 					found |= match
 		return out

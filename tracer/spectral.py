@@ -17,6 +17,7 @@ Model:
   (rough interfaces): see tracer.dispersion.
 """
 import numpy as N
+from tracer.array_module import xp_of
 
 def is_hyperspectral(bundle):
 	"""True if the bundle carries spectra on a spectral grid."""
@@ -48,17 +49,20 @@ def resample(spectra, grid, new_grid):
 	the piecewise linear spectra) when new_grid contains grid and spans the same range. Outside
 	the range of grid the spectra are zero.
 	"""
-	spectra = N.asarray(spectra, dtype=float)
+	xp = xp_of(spectra) # spectra on the GPU: resampled there (grids on the host)
+	spectra = xp.asarray(spectra, dtype=float)
 	grid, new_grid = N.asarray(grid, dtype=float), N.asarray(new_grid, dtype=float)
 	if len(grid) == len(new_grid) and N.all(grid == new_grid):
 		return spectra
 	# Linear interpolation of all rays at once: locate each new node between two old nodes.
 	idx = N.clip(N.searchsorted(grid, new_grid, side='right') - 1, 0, len(grid) - 2)
 	x0, x1 = grid[idx], grid[idx + 1]
-	w = ((new_grid - x0)/(x1 - x0))[:, None]
+	w = xp.asarray(((new_grid - x0)/(x1 - x0))[:, None])
+	idx = xp.asarray(idx)
 	out = (1. - w)*spectra[idx] + w*spectra[idx + 1]
-	outside = (new_grid < grid[0]) | (new_grid > grid[-1])
-	out[outside] = 0.
+	outside = N.flatnonzero((new_grid < grid[0]) | (new_grid > grid[-1]))
+	if len(outside):
+		out[xp.asarray(outside)] = 0.
 	return out
 
 def trapezoid_weights(grid):
@@ -72,7 +76,8 @@ def trapezoid_weights(grid):
 
 def integrate(spectra, grid):
 	"""Energy of each ray: integral of its piecewise linear spectrum over the grid."""
-	return N.dot(trapezoid_weights(grid), spectra)
+	xp = xp_of(spectra)
+	return xp.dot(xp.asarray(trapezoid_weights(grid)), spectra)
 
 def common_grid(bundles):
 	"""

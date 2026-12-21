@@ -134,6 +134,73 @@ class RayBundle:
 		attributes were set (vertices, directions).
 		"""
 		return self.get_vertices().shape[1]
+
+	def set_medium(self, medium, selector=None):
+		"""
+		Put the rays (all, or selector) in a medium (tracer.media.Medium; a number is taken as
+		Medium(number)): their medium tag, and the ref_index (and scat_coeff if the medium scatters or
+		the rays have one) consistent with it.
+		"""
+		from tracer.media import Medium, UNTAGGED
+		if not isinstance(medium, Medium):
+			medium = Medium(medium)
+		n = self.get_num_rays()
+		from tracer.array_module import xp_of
+		xp = xp_of(self.get_vertices()) # rays on the GPU: their properties there
+		sel = xp.arange(n) if selector is None else xp.arange(n)[selector]
+		from tracer.media import prop
+		if prop(self, 'medium_tag') is None:
+			if not self.has_property('medium_tag'):
+				self._create_property('medium_tag', None)
+			self.set_medium_tag(xp.full(n, UNTAGGED, dtype=int))
+		self.set_medium_tag(medium.tag, sel)
+		ref = medium.ref_index(self, sel)
+		if prop(self, 'ref_index') is None:
+			self.set_ref_index(xp.zeros(n, dtype=N.result_type(ref, float)))
+		elif N.iscomplexobj(ref) and not N.iscomplexobj(self.get_ref_index()):
+			self.set_ref_index(self.get_ref_index().astype(complex))
+		self.set_ref_index(ref, sel)
+		if medium.scattering is not None or prop(self, 'scat_coeff') is not None:
+			if prop(self, 'scat_coeff') is None:
+				if not self.has_property('scat_coeff'):
+					self._create_property('scat_coeff', None)
+				self.set_scat_coeff(xp.zeros(n))
+			self.set_scat_coeff(medium.scat_coeff, sel)
+
+	def to_single(self):
+		"""
+		Its double-precision per-ray arrays in single precision, in place (rendering), but the
+		vertices: rays start on the surfaces they leave (single-precision vertices sit up to |v|*6e-8
+		off them, and rays leaving at grazing angles hit them again). Returns self.
+		"""
+		for attr in self._check_attr:
+			if attr == '_vertices':
+				continue
+			v = self.__dict__.get(attr)
+			if getattr(v, 'dtype', None) == N.float64:
+				self.__dict__[attr] = v.astype(N.float32)
+		return self
+
+	def on(self, xp):
+		"""
+		A copy of this bundle with its per-ray arrays on the array module xp: numpy (host) or cupy
+		(GPU, see TracerEngine.ray_tracer: bundles kept on the GPU between bounces). The spectral
+		grid stays on the host.
+		"""
+		from tracer.array_module import to_numpy
+		move = to_numpy if xp is N else xp.asarray
+		vals = {}
+		for attr in self._check_attr:
+			v = getattr(self, attr, None)
+			vals[attr[1:]] = None if v is None else move(v)
+		return RayBundle(spectral_grid=self.spectral_grid, **vals)
+
+	def get_media(self, selector=None):
+		"""The media (tracer.media.Medium) of the rays, None for untagged rays (a list)."""
+		from tracer.media import Medium, tags_of
+		n = self.get_num_rays()
+		tags = tags_of(self, N.arange(n) if selector is None else N.arange(n)[selector])
+		return [None if t < 0 else Medium.of(t) for t in tags]
 	
 	def inherit(self, selector=N.s_[:], vertices=None, direction=None, energy=None,
 		parents=None, ref_index=None, spectral_grid=None, **kwds):
@@ -187,6 +254,7 @@ class RayBundle:
 		grid = spectral.common_grid([self, added])
 		newbund.spectral_grid = grid
 
+		_default_properties([self, added])
 		for attr in self._check_attr:
 			if hasattr(self, attr) and hasattr(added, attr):
 				# Create the property if its not in the base set:
@@ -242,6 +310,7 @@ class RayBundleView(RayBundle):
 			parent = parent._parent
 		self.__dict__['_parent'] = parent
 		self.__dict__['_rel'] = N.asarray(rel)
+		self.__dict__['spectral_grid'] = getattr(parent, 'spectral_grid', None) # hyperspectral rays: their grid
 		self.__dict__['_check_attr'] = list(parent._check_attr)
 		self.__dict__['_copied'] = {}
 		# get_/set_ of the other properties: built on first use (__getattr__), as most views
@@ -332,7 +401,9 @@ class RayBundleView(RayBundle):
 		return len(self._rel)
 
 	def inherit(self, selector=N.s_[:], vertices=None, direction=None, energy=None,
-		parents=None, ref_index=None, **kwds):
+		parents=None, ref_index=None, spectral_grid=None, **kwds):
+		if spectral_grid is None:
+			spectral_grid = self.spectral_grid
 		base_vals = dict((attr[1:], None) for attr in self._check_attr)
 		base_vals.update({
 			'vertices': vertices,
@@ -344,7 +415,7 @@ class RayBundleView(RayBundle):
 		for p, v in base_vals.items():
 			if v is None and self._has_values('_' + p):
 				base_vals[p] = getattr(self, 'get_' + p)(selector)
-		return RayBundle(**base_vals)
+		return RayBundle(spectral_grid=spectral_grid, **base_vals)
 
 def _bundle_from_state(state):
 	b = RayBundle.__new__(RayBundle)
@@ -372,6 +443,7 @@ def concatenate_rays(bundles):
 	newbund = RayBundle()
 	grid = spectral.common_grid(bundles)
 	newbund.spectral_grid = grid
+	_default_properties(bundles)
 	for attr in bundles[0]._check_attr:
 		if hasattr(bundles[0], attr):
 			# The new bundle only starts with the basic set, here we equalize:
@@ -388,9 +460,11 @@ def _stack(bundles, attr, grid):
 	"""Property attr of the bundles side by side; single-precision spectra stay so if any is."""
 	single = attr == '_spectra' and any(getattr(b.__dict__.get(attr), 'dtype', None) == N.float32 for b in bundles)
 	values = [_on_grid(b, attr, grid) for b in bundles] # resampled spectra are in double precision
+	from tracer.array_module import xp_of
+	xp = xp_of(*values)
 	if single:
-		values = [N.asarray(v, dtype=N.float32) for v in values]
-	return N.hstack(values)
+		values = [xp.asarray(v, dtype=N.float32) for v in values]
+	return xp.hstack(values)
 
 def _keep_dtype(old, new):
 	"""
@@ -398,8 +472,24 @@ def _keep_dtype(old, new):
 	replaced or inherited (optics compute their factors in double precision).
 	"""
 	if new is not None and getattr(old, 'dtype', None) == N.float32 and getattr(new, 'dtype', None) != N.float32:
-		return N.asarray(new, dtype=N.float32)
+		from tracer.array_module import xp_of
+		return xp_of(new).asarray(new, dtype=N.float32)
 	return new
+
+# Properties with a value for rays that lack them: kept when bundles with and without them are joined.
+DEFAULTS = {'medium_tag': -1} # untagged (tracer.media)
+
+def _default_properties(bundles):
+	"""Give the bundles lacking a property of DEFAULTS that another has the default value (in place)."""
+	for prop, value in DEFAULTS.items():
+		attr = '_' + prop
+		if any(getattr(b, attr, None) is not None for b in bundles):
+			for b in bundles:
+				if getattr(b, attr, None) is None and _num_rays(b) > 0:
+					if not b.has_property(prop):
+						b._create_property(prop, None)
+					from tracer.array_module import xp_of
+					b.__dict__[attr] = xp_of(b._vertices).full(_num_rays(b), value, dtype=int)
 
 def _num_rays(bundle):
 	v = getattr(bundle, '_vertices', None)

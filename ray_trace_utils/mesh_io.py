@@ -273,6 +273,8 @@ def read_ply(path):
 	"""
 	with open(path, 'rb') as f:
 		data = f.read()
+	if data.split(b'\n', 1)[0].strip() != b'ply' or b'end_header' not in data:
+		raise ValueError('%s: not a PLY file' % path)
 	end = data.index(b'end_header') + len('end_header')
 	end = data.index(b'\n', end) + 1
 	header = data[:end].decode('ascii', 'replace').splitlines()

@@ -8,6 +8,8 @@
 
 import numpy as np
 from .flat_surface import FiniteFlatGM
+from .clipping import Triangle
+from . import area_sampling
 
 class TriangularFace(FiniteFlatGM):
 	"""
@@ -32,21 +34,33 @@ class TriangularFace(FiniteFlatGM):
 		"""
 		self._verts = verts
 	
-	def _in_aperture(self, x, y):
+	def _clips(self):
 		"""
-		Hits inside the triangle, using barycentric coordinates [1, 2] of the
-		local hit points with respect to the two user vertices (the third
-		vertex is the origin).
+		The triangle, using barycentric coordinates [1, 2] of the local hit points with respect to
+		the two user vertices (the third vertex is the origin), see clipping.Triangle.
 		"""
+		return (Triangle(self._verts[:2,0], self._verts[:2,1]),)
+
+	def _sample_parent(self, n, xp=np):
+		"""Uniform in the triangle (direct, no rejection)."""
 		u, w = self._verts[:2,0], self._verts[:2,1]
-		uw = np.dot(u, w)
-		uu, ww = np.dot(u, u), np.dot(w, w)
-		pu = x*u[0] + y*u[1]
-		pw = x*w[0] + y*w[1]
-		denom = uw**2 - uu*ww
-		b0 = (uw*pw - ww*pu)/denom
-		b1 = (uw*pu - uu*pw)/denom
-		return (b0 >= 0) & (b1 >= 0) & (b0 + b1 <= 1.)
+		xy = area_sampling.triangles(xp, n, (0., 0.), u, w)
+		return xp.vstack((xy, xp.zeros(n))), self._flat_normals(n, xp=xp), self._triangle_area()
+
+	def _covering(self):
+		from .area_sampling import rectangle_map
+		x = np.r_[0., self._verts[0,0], self._verts[0,1]]
+		y = np.r_[0., self._verts[1,0], self._verts[1,1]]
+		return rectangle_map(x.min(), x.max(), y.min(), y.max())
+
+	def _triangle_area(self):
+		u, w = self._verts[:2,0], self._verts[:2,1]
+		return abs(float(u[0]*w[1] - u[1]*w[0]))/2.
+
+	def area(self):
+		if self._clipping_is(TriangularFace):
+			return self._triangle_area()
+		return FiniteFlatGM.area(self)
 
 		
 	def mesh(self, resolution=None):

@@ -75,7 +75,23 @@ class Surface(HasFrame):
 		"""	
 		self._current_bundle = ray_bundle
 		return self._geom.find_intersections(self._temp_frame, ray_bundle)
+
+	def register_hits(self, ray_bundle):
+		"""
+		register_incoming() for rays whose hits on this surface were found elsewhere (e.g. by
+		a compiled closest-hit kernel): nothing is intersected, and select_rays() must then be
+		given the parametric distances.
+		"""
+		self._current_bundle = ray_bundle
+		self._geom.set_working_bundle(self._temp_frame, ray_bundle)
 	
+	def register_frame(self):
+		"""
+		The working frame of the geometry manager only, for hits processed in a group with their
+		rays on the GPU (see TracerEngine): no bundle kept on the surface or its geometry.
+		"""
+		self._geom._working_frame = self._temp_frame
+
 	def select_rays(self, idxs, prm=None):
 		"""
 		Informs the geometry manager that only the specified rays are to be
@@ -126,7 +142,7 @@ class Surface(HasFrame):
 		proj = N.round(N.linalg.inv(self._temp_frame), decimals=9)
 		return N.dot(proj, N.vstack((points, N.ones(points.shape[1]))))
 	
-	def sample(self, n):
+	def sample(self, n, xp=N):
 		"""
 		n points uniformly distributed on the surface, in global coordinates (see
 		GeometryManager.sample).
@@ -135,10 +151,23 @@ class Surface(HasFrame):
 		points, normals - 3 by n global positions and unit normals (local +z for flat
 			surfaces, away from the axis or centre for quadrics).
 		area - the area of the surface.
+		xp - array module of the samples (numpy, or cupy: drawn on the GPU).
 		"""
-		points, normals, area = self._geom.sample(n)
-		R, t = self._temp_frame[:3,:3], self._temp_frame[:3,3]
-		return N.dot(R, points) + t[:,None], N.dot(R, normals), area
+		self._geom._working_frame = self._temp_frame # for clips by bounding volume (global)
+		points, normals, area = self._geom.sample(n, xp=xp)
+		R, t = xp.asarray(self._temp_frame[:3,:3]), xp.asarray(self._temp_frame[:3,3])
+		return xp.dot(R, points) + t[:,None], xp.dot(R, normals), area
+
+	def sample_weighted(self, n, xp=N):
+		"""
+		n points with known densities, in global coordinates (see
+		GeometryManager.sample_weighted): points, normals and weights (inverse area densities,
+		0 off the surface).
+		"""
+		self._geom._working_frame = self._temp_frame # for clips by bounding volume (global)
+		points, normals, weights = self._geom.sample_weighted(n, xp=xp)
+		R, t = xp.asarray(self._temp_frame[:3,:3]), xp.asarray(self._temp_frame[:3,3])
+		return xp.dot(R, points) + t[:,None], xp.dot(R, normals), weights
 
 	def mesh(self, resolution):
 		"""

@@ -30,6 +30,7 @@ may change the optics' behaviour).
 """
 import warnings
 import numpy as N
+from tracer.array_module import xp_of, device_copy
 from tracer import optics_callables as oc
 from tracer import reflectance as rf
 from tracer import spectral
@@ -43,6 +44,10 @@ def register(optics_class, adapter_class):
 	_registry.insert(0, (optics_class, adapter_class))
 
 def adapter_for(optics, adjoint=True):
+	if oc.pass_through(optics) is not None: # undeflected: not a scattering event of the path
+		return PassThroughAdapter(optics, adjoint)
+	if getattr(optics, 'medium', None) is not None: # a volume on the paths (Reflector(medium=)):
+		return DeltaAdapter(optics, adjoint) # shadow rays would ignore it
 	for cls, adapter in _registry:
 		if type(optics) is cls:
 			return adapter(optics, adjoint)
@@ -84,7 +89,8 @@ def _needs_wavelengths(dist):
 def _local(d, w, n):
 	"""Incidence angles of the directions d (as travelled) and the local coordinates of w."""
 	t, b, nn, cos_i = rf.local_frames(d, n)
-	return N.arccos(cos_i), N.array([N.sum(w*t, axis=0), N.sum(w*b, axis=0), N.sum(w*nn, axis=0)])
+	xp = xp_of(d, w, n)
+	return xp.arccos(cos_i), xp.stack([xp.sum(w*t, axis=0), xp.sum(w*b, axis=0), xp.sum(w*nn, axis=0)])
 
 class DeltaAdapter(object):
 	"""Optics with delta parts only, or unknown: no next-event estimation, weights unchanged."""
@@ -95,6 +101,10 @@ class DeltaAdapter(object):
 		self.optics = optics
 		self.adjoint = adjoint
 
+	def on_device(self):
+		"""True if the calls of this adapter take arrays on the GPU (rays kept there)."""
+		return type(self) is DeltaAdapter
+
 	def prepare(self, rays, selector, geometry=None):
 		"""Incoming rays and hit geometry of the next calls (wavelength-dependent, one-sided optics)."""
 		pass
@@ -103,7 +113,18 @@ class DeltaAdapter(object):
 		return 1.
 
 	def sampled_delta(self, d, w, n):
-		return N.ones(d.shape[1], dtype=bool)
+		return xp_of(d).ones(d.shape[1], dtype=bool)
+
+class PassThroughAdapter(DeltaAdapter):
+	"""
+	Optics letting the rays through undeflected (optics_callables.pass_through): no next-event
+	estimation at the surface, which the shadow rays of the earlier scattering see through; the rays
+	keep the sampling density and origin of that scattering for the MIS weights (wrappers._finish).
+	"""
+	passes = True
+
+	def on_device(self):
+		return True
 
 class ReflectorAdapter(DeltaAdapter):
 	"""
@@ -156,13 +177,21 @@ class ReflectorAdapter(DeltaAdapter):
 		self._wl = None
 		self._front = 1.
 
+	def on_device(self):
+		"""The absorptances and distributions of Reflector's GPU path (Reflector.device_parts) run on the GPU."""
+		parts = oc.Reflector.device_parts
+		return type(self.absorptance) in parts and type(self.distribution) in parts
+
 	# Reflectance ------------------------------------------------------------------------------
 
 	def prepare(self, rays, selector, geometry=None):
 		# one-sided reflectors absorb rays arriving from the back: no light reflected there
 		self._front = 1.
 		if getattr(self.optics, 'one_sided', False) and geometry is not None:
-			self._front = N.sum(rays.get_directions(selector)*geometry.up()[:,None], axis=0) <= 0.
+			up = geometry.up() # one direction, or one per hit (surfaces processed together)
+			d = rays.get_directions(selector)
+			up = xp_of(d).asarray(up)
+			self._front = (d*(up[:,None] if up.ndim == 1 else up)).sum(axis=0) <= 0.
 		if not self._spectral:
 			return
 		if spectral.is_hyperspectral(rays):
@@ -182,27 +211,32 @@ class ReflectorAdapter(DeltaAdapter):
 		(len(grid), n) for hyperspectral ones (wl: ('grid', grid) or ('mono', wavelengths)).
 		"""
 		a = self.absorptance
-		cos = N.abs(N.sum(directions*n, axis=0))
+		xp = xp_of(directions, n) # rays on the GPU: there (wavelength grids on the host)
+		cos = xp.abs(xp.sum(directions*n, axis=0))
 		if isinstance(a, rf.Constant):
 			return 1. - a.a
 		if isinstance(a, rf.Angular):
 			return a.fraction(cos)
-		theta = N.arccos(N.clip(cos, 0., 1.))
+		theta = xp.arccos(xp.clip(cos, 0., 1.))
 		kind, values = wl
 		if isinstance(a, rf.AngularSpectral):
 			if kind == 'grid':
 				return 1. - a.absorptance_grid(theta, values)
-			return 1. - a.absorptance(theta, values)
+			return 1. - a.absorptance(theta, xp.asarray(values))
 		if isinstance(a, rf.Spectral):
-			r = 1. - N.interp(values, a.wavelengths, a.absorptances)
-			return r[:,None]*N.ones(len(cos)) if kind == 'grid' else r
+			if kind == 'grid':
+				r = xp.asarray(1. - N.interp(values, a.wavelengths, a.absorptances))
+				return r[:,None]*xp.ones(len(cos))
+			return 1. - xp.interp(xp.asarray(values), device_copy(a, 'wl', N.asarray(a.wavelengths, dtype=float), xp),
+				device_copy(a, 'a', N.asarray(a.absorptances, dtype=float), xp))
 		if isinstance(a, rf.FresnelConductor):
 			if not self._a_spectral:
 				return a.reflectance(theta)
 			if kind == 'grid':
 				k = len(values)
-				return a.reflectance(N.tile(theta, k), N.repeat(values, len(theta))).reshape(k, len(theta))
-			return a.reflectance(theta, values)
+				g = xp.asarray(values)
+				return a.reflectance(xp.tile(theta, k), xp.repeat(g, len(theta))).reshape(k, len(theta))
+			return a.reflectance(theta, xp.asarray(values))
 		raise TypeError('No backward view of the absorptance %s' % type(a).__name__)
 
 	def _rho(self, d, w, n):
@@ -218,11 +252,12 @@ class ReflectorAdapter(DeltaAdapter):
 		if self._angular:
 			old = self._reflectance(d, n, wl)
 			new = self._reflectance(w, n, wl)
-			ratio = N.where(old > 0., new/N.where(old > 0., old, 1.), 0.)
+			ratio = xp_of(old, new).where(old > 0., new/xp_of(old).where(old > 0., old, 1.), 0.)
 		if self._brdf_ratio:
 			old = self._brdf_value(d, w, n, wl)
 			new = self._brdf_value(-w, -d, n, wl)
-			ratio = ratio*N.where(old > 0., new/N.where(old > 0., old, 1.), 0.)
+			xp = xp_of(old, new)
+			ratio = ratio*xp.where(old > 0., new/xp.where(old > 0., old, 1.), 0.)
 		return ratio
 
 	# BRDFs ------------------------------------------------------------------------------------
@@ -233,7 +268,8 @@ class ReflectorAdapter(DeltaAdapter):
 		wavelength = None
 		if self._brdf_spectral:
 			kind, values = wl
-			wavelength = values[:,None] if kind == 'grid' else values
+			xp = xp_of(o)
+			wavelength = xp.asarray(values)[:,None] if kind == 'grid' else xp.asarray(values)
 		return self.distribution.value(theta_i, o, wavelength)
 
 	def _brdf_pdf(self, d, w, n):
@@ -242,6 +278,8 @@ class ReflectorAdapter(DeltaAdapter):
 		if self._brdf_spectral:
 			kind, wavelength = self._wl
 			poly = kind == 'grid'
+			if not poly:
+				wavelength = xp_of(o).asarray(wavelength)
 		return self.distribution.pdf(theta_i, o, wavelength, poly)
 
 	# Distribution -----------------------------------------------------------------------------
@@ -297,22 +335,24 @@ class ReflectorAdapter(DeltaAdapter):
 		if self._brdf:
 			# physical light path: arriving along -w, leaving along -d (forward rays: along d then w)
 			f = self._brdf_value(-w, -d, n, self._wl) if self.adjoint else self._brdf_value(d, w, n, self._wl)
-			return self._rho(d, w, n)*f*N.abs(N.sum(w*n, axis=0))*self._front
+			xp = xp_of(w, n)
+			return self._rho(d, w, n)*f*xp.abs(xp.sum(w*n, axis=0))*self._front
 		if self._adjoint_dist is not None:
 			return self._rho(d, w, n)*self._adjoint_pdf_f(d, w, n)[1]*self._front
 		return self._rho(d, w, n)*self.pdf(d, w, n)*self._front
 
 	def sampled_delta(self, d, w, n):
 		dist = self.distribution
+		xp = xp_of(d)
 		if not self.nee:
-			return N.ones(d.shape[1], dtype=bool)
+			return xp.ones(d.shape[1], dtype=bool)
 		if self._brdf:
-			return N.zeros(d.shape[1], dtype=bool)
+			return xp.zeros(d.shape[1], dtype=bool)
 		if type(dist) is rf.SpecularDiffuse or self._adjoint_dist is not None:
 			return N.sum((w - _reflection(d, n))**2, axis=0) < 1e-18
 		if type(dist) is rf.SemiDiffuse:
 			return ~self._diffuse(d, n)
-		return N.zeros(d.shape[1], dtype=bool)
+		return xp.zeros(d.shape[1], dtype=bool)
 
 class RoughRefractiveAdapter(DeltaAdapter):
 	"""
@@ -337,8 +377,12 @@ class RoughRefractiveAdapter(DeltaAdapter):
 				'reciprocal: backward results differ from forward ones')
 		self._eta = None
 
+	def on_device(self):
+		"""Through tracer.refraction.Refractor (one ray per hit), which takes rays kept on the GPU."""
+		return getattr(self.optics, 'on_device_rays', lambda h=False: False)()
+
 	def prepare(self, rays, selector, geometry=None):
-		self._eta = N.real(rays.get_ref_index(selector)).astype(float)
+		self._eta = rays.get_ref_index(selector).real.astype(float)
 
 	def pdf(self, d, w, n):
 		theta_i, o = _local(d, w, n)
@@ -346,12 +390,14 @@ class RoughRefractiveAdapter(DeltaAdapter):
 
 	def f_cos(self, d, w, n):
 		theta_i, o = _local(d, w, n)
-		f = self.model.value(theta_i, o, self._eta)*N.abs(o[2])
+		xp = xp_of(o)
+		f = self.model.value(theta_i, o, self._eta)*xp.abs(o[2])
 		eta_o = self.model.other_index(self._eta)
-		return N.where(o[2] < 0., f*(self._eta/eta_o)**2, f)
+		return xp.where(o[2] < 0., f*(self._eta/eta_o)**2, f)
 
 	def sampled_delta(self, d, w, n):
-		return N.zeros(d.shape[1], dtype=bool) if self.nee else N.ones(d.shape[1], dtype=bool)
+		xp = xp_of(d)
+		return xp.zeros(d.shape[1], dtype=bool) if self.nee else xp.ones(d.shape[1], dtype=bool)
 
 register(oc.RoughRefractiveHomogenous, RoughRefractiveAdapter)
 
@@ -380,14 +426,30 @@ class DispersiveRoughAdapter(RoughRefractiveAdapter):
 
 	def f_cos(self, d, w, n):
 		theta_i, o = _local(d, w, n)
+		xp = xp_of(o)
 		if self._c is not None:
-			f = self.optics.node_values(theta_i, o, self._eta, self._eta_o)*N.abs(o[2])[None,:]
+			f = self.optics.node_values(theta_i, o, self._eta, self._eta_o)*xp.abs(o[2])[None,:]
 		else:
-			f = self.model.value(theta_i, o, self._eta, self._eta_o)*N.abs(o[2])
-		light = N.where(o[2] < 0., self._eta_o, self._eta)
+			f = self.model.value(theta_i, o, self._eta, self._eta_o)*xp.abs(o[2])
+		light = xp.where(o[2] < 0., self._eta_o, self._eta)
 		return f*(self._eta/light)**2
 
 register(oc.RoughRefractive, DispersiveRoughAdapter)
+
+def RefractorAdapter(optics, adjoint=True):
+	"""
+	tracer.refraction.Refractor: next-event estimation through a rough interface between clear media
+	(the adapters above); delta otherwise (smooth or slope-error interfaces, and media that attenuate
+	or scatter, which the shadow rays would ignore).
+	"""
+	from tracer.refraction import Rough
+	volume = any(m.scattering is not None for m in optics.media) or optics.attenuating
+	if isinstance(optics.interface, Rough) and not volume:
+		return (DispersiveRoughAdapter if optics.dispersive else RoughRefractiveAdapter)(optics, adjoint)
+	return DeltaAdapter(optics, adjoint)
+
+from tracer.refraction import Refractor
+register(Refractor, RefractorAdapter)
 
 # Former adapter names (one adapter now reads the parts of all reflective optics).
 LambertianAdapter = SemiLambertianAdapter = LambertianSpecularAdapter = SpectralLambertianAdapter = ReflectorAdapter

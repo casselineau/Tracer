@@ -380,9 +380,9 @@ class TestPeriodicBoundaries(HyperspectralTestCase):
 		out = oc.PeriodicBoundary(2.5)(gm, bund, sel)
 		self.assert_consistent(out)
 		N.testing.assert_array_equal(out.spectral_grid, GRID)
-		# Stopped zero-energy copies, then the translated rays with their whole spectra.
-		N.testing.assert_array_equal(out.get_spectra()[:, :3], 0.)
-		N.testing.assert_allclose(out.get_spectra()[:, 3:], bund.get_spectra())
+		# For each hit: a stopped zero-energy copy, then the translated ray with its whole spectrum.
+		N.testing.assert_array_equal(out.get_spectra()[:, ::2], 0.)
+		N.testing.assert_allclose(out.get_spectra()[:, 1::2], bund.get_spectra())
 
 	def test_absorbant_periodic_boundary_per_wavelength(self):
 		k = 1e-7
@@ -392,9 +392,9 @@ class TestPeriodicBoundaries(HyperspectralTestCase):
 		out = opt(gm, bund, sel)
 		self.assert_consistent(out)
 		T = N.exp(-4.*N.pi*k*L[None, :]/GRID[:, None])
-		N.testing.assert_allclose(out.get_spectra()[:, 3:], bund.get_spectra()*T)
-		N.testing.assert_allclose(opt.spectral_attenuations[:, 3:], bund.get_spectra()*(1. - T))
-		N.testing.assert_array_equal(opt.spectral_attenuations[:, :3], 0.)
+		N.testing.assert_allclose(out.get_spectra()[:, 1::2], bund.get_spectra()*T)
+		N.testing.assert_allclose(opt.spectral_attenuations[:, 1::2], bund.get_spectra()*(1. - T))
+		N.testing.assert_array_equal(opt.spectral_attenuations[:, ::2], 0.)
 
 	def test_scattering_periodic_boundaries(self):
 		"""Scattered and translated rays carry their parent's spectrum (grey scattering), attenuated

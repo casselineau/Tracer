@@ -76,11 +76,13 @@ class PhotonMap(object):
 	"""
 	Photons of the light tracer per surface: positions, incoming directions and powers (energy, or
 	spectral density on the camera's grid), with a KD-tree per surface; k nearest photons per
-	query.
+	query. xp - array module of the trees: numpy (scipy.spatial.cKDTree) or cupy
+	(cupyx.scipy.spatial.KDTree: built and queried on the GPU).
 	"""
-	def __init__(self, k, grid=None):
+	def __init__(self, k, grid=None, xp=N):
 		self.k = int(k)
 		self.grid = grid
+		self.xp = xp
 		self._parts = {} # surface key -> lists
 		self.trees = None
 
@@ -88,7 +90,12 @@ class PhotonMap(object):
 		self._parts.setdefault(key, []).append((points, directions, power))
 
 	def build(self):
-		from scipy.spatial import cKDTree
+		if self.xp is N:
+			from scipy.spatial import cKDTree
+		else:
+			from cupyx.scipy.spatial import KDTree
+			# contiguous arrays: cupyx's KDTree (CuPy 14) returns wrong neighbours for transposed views
+			cKDTree = lambda pts: KDTree(self.xp.ascontiguousarray(self.xp.asarray(pts)))
 		self.trees = {}
 		for key, parts in self._parts.items():
 			pts = N.hstack([p[0] for p in parts])
@@ -111,7 +118,10 @@ class PhotonMap(object):
 		k = min(self.k, pts.shape[1])
 		if k < 2:
 			return None
-		dist, idx = tree.query(points.T, k=k)
+		if self.xp is N:
+			dist, idx = tree.query(points.T, k=k)
+		else: # on the GPU, the neighbours brought back
+			dist, idx = (a.get() for a in tree.query(self.xp.ascontiguousarray(self.xp.asarray(points.T)), k=k))
 		dist, idx = dist.reshape(n, k), idx.reshape(n, k)
 		r2 = N.maximum(dist[:,-1]**2, 1e-300)
 		side = N.sign(N.sum(d*normals, axis=0))
@@ -185,16 +195,17 @@ class CausticTracer(object):
 	n_rays - rays per light-traced emitter.
 	"""
 	def __init__(self, engine, camera, emitters, tally, n_rays, reps=100, min_energy=1e-10, accel=False,
-			Kd_Tree=None, photon_map=None, scattering=False):
+			Kd_Tree=None, photon_map=None, scattering=False, backend='numpy', device=None):
 		self.engine, self.camera, self.tally = engine, camera, tally
 		self.scattering = scattering # the scene has scattering media: the rays need scat_coeff
 		self.photon_map = photon_map
 		self.emitters = [e for e in emitters if light_traced(e)]
 		self.n_rays = int(n_rays)
 		self.reps, self.min_energy, self.accel, self.Kd_Tree = reps, min_energy, accel, Kd_Tree
+		self.backend, self.device = backend, device
 		surfaces = engine._asm.get_surfaces()
 		kd = (lambda: Kd_Tree if Kd_Tree is not None else getattr(engine, 'Kd_Tree', None)) if accel else None
-		self.shadow = NEE(surfaces, [], {}, None, kd)
+		self.shadow = NEE(surfaces, [], {}, None, kd, lambda: getattr(engine, 'compiled_hit', None))
 		cam = camera
 		W, H = cam.resolution
 		self.f, self.r, self.u = cam._frame()
@@ -215,15 +226,20 @@ class CausticTracer(object):
 				bundle = e.forward_bundle(self.n_rays, spectral_grid=self.camera.spectral_grid)
 				n = bundle.get_num_rays()
 				medium = e.ref_index if e.ref_index is not None else self.camera.ref_index
+				if medium is None and e.medium is not None:
+					medium = e.medium.index
 				if medium is not None:
 					grid = bundle.spectral_grid if spectral.is_hyperspectral(bundle) else None
 					bundle.set_ref_index(N.full(n, dispersion.start_tag(medium, grid)))
 				s_c = e.scat_coeff if e.scat_coeff is not None else getattr(self.camera, 'scat_coeff', None)
 				if s_c is not None or self.scattering:
 					bundle._create_property('scat_coeff', N.full(n, 0. if s_c is None else float(s_c)))
+				m = e.medium if e.medium is not None else getattr(self.camera, 'medium', None)
+				if m is not None:
+					bundle.set_medium(m)
 				bundle._create_property('caustic_k', N.zeros(n, dtype=int))
 				self.engine.ray_tracer(bundle, reps=self.reps, min_energy=self.min_energy, tree=False,
-					accel=self.accel, Kd_Tree=self.Kd_Tree, keep_last=False)
+					accel=self.accel, Kd_Tree=self.Kd_Tree, keep_last=False, backend=self.backend, device=self.device)
 		finally:
 			for s, o in zip(surfaces, originals):
 				s._opt = o

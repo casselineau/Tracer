@@ -9,6 +9,7 @@
 
 import numpy as N
 import logging
+from tracer.array_module import xp_of # NumPy or CuPy arrays: the same code on the CPU or a GPU
 
 def fresnel(ray_dirs, normals, n1, n2):
 	"""Determines what ratio of the ray bundle is reflected and what is refracted, 
@@ -25,10 +26,11 @@ def fresnel(ray_dirs, normals, n1, n2):
 	R - the reflectance of a homogenously-polarized light ray with the given
 		parameters.
 	""" 
-	theta_in = N.arccos(N.abs((normals*ray_dirs).sum(axis=0)))
+	xp = xp_of(ray_dirs, normals)
+	theta_in = xp.arccos(xp.abs((normals*ray_dirs).sum(axis=0)))
 	# Factor out common terms in Fresnel's equations:
-	foo = N.cos(theta_in) 
-	bar = N.sqrt(1 - (n1/n2 * N.sin(theta_in))**2)
+	foo = xp.cos(theta_in) 
+	bar = xp.sqrt(1 - (n1/n2 * xp.sin(theta_in))**2)
 	Rs = ((n1*foo - n2*bar)/(n1*foo + n2*bar))**2 
 	Rp = ((n1*bar - n2*foo)/(n1*bar + n2*foo))**2
 
@@ -67,16 +69,17 @@ an Absorbing Medium.
 	returns:
 	parallel (p) and perpendicular (s) polarized reflectivities + transmission (refraction) angle
 	'''
-	b = (m2.real**2 - m2.imag**2- (n1*N.sin(theta1))**2)	
-	a = N.sqrt(b**2 + 4.*(m2.real*m2.imag)**2 ) 
+	xp = xp_of(theta1, m2)
+	b = (m2.real**2 - m2.imag**2- (n1*xp.sin(theta1))**2)	
+	a = xp.sqrt(b**2 + 4.*(m2.real*m2.imag)**2 ) 
 
-	p = N.sqrt(0.5*(a+b))
-	q = N.sqrt(0.5*(a-b))
+	p = xp.sqrt(0.5*(a+b))
+	q = xp.sqrt(0.5*(a-b))
 
-	theta2 = N.arctan(n1*N.sin(theta1)/p)
+	theta2 = xp.arctan(n1*xp.sin(theta1)/p)
 
-	R_s = ((n1*N.cos(theta1)-p)**2+q**2)/((n1*N.cos(theta1)+p)**2+q**2) # s is perpendicular to the plane of incidence	
-	R_p = ((p-n1*N.sin(theta1)*N.tan(theta1))**2+q**2)/((p+n1*N.sin(theta1)*N.tan(theta1))**2+q**2)*R_s # p is parallel to the plane of incidence
+	R_s = ((n1*xp.cos(theta1)-p)**2+q**2)/((n1*xp.cos(theta1)+p)**2+q**2) # s is perpendicular to the plane of incidence	
+	R_p = ((p-n1*xp.sin(theta1)*xp.tan(theta1))**2+q**2)/((p+n1*xp.sin(theta1)*xp.tan(theta1))**2+q**2)*R_s # p is parallel to the plane of incidence
 	
 	return R_p, R_s, theta2
 
@@ -117,7 +120,7 @@ def reflections(ray_dirs, normals):
 	
 	Returns: new ray directions as the result of reflection, 3 by n array.
 	"""
-	vertical = N.sum(ray_dirs*normals, axis=0)*normals # normal dot ray, really
+	vertical = (ray_dirs*normals).sum(axis=0)*normals # normal dot ray, really (NumPy or CuPy arrays)
 	return ray_dirs - 2.*vertical
 
 def refractions(n1, n2, ray_dirs, normals):
@@ -138,8 +141,9 @@ def refractions(n1, n2, ray_dirs, normals):
 		rays in the input bundle.
 	"""
 	# Broadcast all necessary arrays to the larger size required:
-	n = N.broadcast_arrays(n2/n1, ray_dirs[0])[0]
-	normals = N.broadcast_arrays(normals, ray_dirs)[0]
+	xp = xp_of(ray_dirs, normals)
+	n = xp.broadcast_arrays(n2/n1, ray_dirs[0])[0]
+	normals = xp.broadcast_arrays(normals, ray_dirs)[0]
 	cos1 = (normals*ray_dirs).sum(axis=0)
 	refracted = cos1**2 >= 1. - n**2
 	
@@ -150,8 +154,8 @@ def refractions(n1, n2, ray_dirs, normals):
 	n = n[refracted]
 	
 	refr_dirs = (ray_dirs - cos1*normals)/n
-	cos2 = N.sqrt(1 - 1./n**2*(1. - cos1**2))
-	refr_dirs += normals*cos2*N.where(cos1 < 0., -1, 1)
+	cos2 = xp.sqrt(1 - 1./n**2*(1. - cos1**2))
+	refr_dirs += normals*cos2*xp.where(cos1 < 0., -1, 1)
 
 	return refracted, refr_dirs
 
@@ -192,12 +196,14 @@ def scattering(sigma, intersection_path_lengths, keep_path_lengths=False):
 	 - Uniformly sampled path lengths to scattering event for scattered rays
 	'''
 
-	realsig = N.isrealobj(sigma)
+	xp = xp_of(sigma, intersection_path_lengths)
+	realsig = xp.isrealobj(sigma)
 	if not realsig:
 		path_lengths_left = sigma.imag # path length left to check scattering from a previous random number generation
 		sigma = sigma.real
-	R = N.random.uniform(size=len(intersection_path_lengths))
-	scattered_path_lengths = -N.log(R)/sigma
+	R = xp.random.uniform(size=len(intersection_path_lengths))
+	with N.errstate(divide='ignore'):
+		scattered_path_lengths = -xp.log(R)/sigma
 	scattered_path_lengths[sigma==0.] = intersection_path_lengths[sigma==0.]
 	if not realsig:
 		scattered_path_lengths[path_lengths_left != 0] = path_lengths_left[path_lengths_left != 0]

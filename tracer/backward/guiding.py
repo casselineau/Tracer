@@ -12,6 +12,7 @@ Optics supporting it (Lambertian, SemiLambertian, LambertianSpecular) take guide
 backward_trace(..., guide=alpha) sets it on all of them for the duration of a trace.
 """
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.backward._vectors import cosine_hemisphere, cosine_pdf
 
 class Guide(object):
@@ -34,19 +35,22 @@ def guided_cosine_directions(points, normals, ang_range, guide):
 	Outgoing directions about the normals (3 by n, facing the side of the outgoing rays) and the
 	weights to apply to the cosine-sampled estimate.
 	"""
+	xp = xp_of(points, normals)
 	n = normals.shape[1]
 	dirs = cosine_hemisphere(normals, ang_range)
 	if guide is None or guide.alpha == 0.:
-		return dirs, N.ones(n)
-	to_emitters = N.random.uniform(size=n) < guide.alpha
+		return dirs, xp.ones(n)
+	to_emitters = xp.random.uniform(size=n) < guide.alpha
+	failed = xp.zeros(n, dtype=bool)
 	if to_emitters.any():
-		idx = N.flatnonzero(to_emitters)
-		pick = N.random.randint(len(guide.emitters), size=len(idx))
+		idx = xp.flatnonzero(to_emitters)
+		pick = xp.random.randint(len(guide.emitters), size=len(idx))
 		for k, e in enumerate(guide.emitters):
 			sel = idx[pick == k]
 			if len(sel):
-				dirs[:,sel] = e.sample_from(points[:,sel])[0]
-	p_cos = cosine_pdf(N.sum(dirs*normals, axis=0), ang_range)
+				dirs[:,sel], pdf = e.sample_from(points[:,sel])
+				failed[sel] = pdf == 0. # a sample off the emitter (weighted area sampling): weight 0
+	p_cos = cosine_pdf(xp.sum(dirs*normals, axis=0), ang_range)
 	p_mix = guide.alpha*guide.emitters_pdf(points, dirs) + (1. - guide.alpha)*p_cos
-	weights = N.where(p_mix > 0., p_cos/N.where(p_mix > 0., p_mix, 1.), 0.)
+	weights = xp.where((p_mix > 0.) & ~failed, p_cos/xp.where(p_mix > 0., p_mix, 1.), 0.)
 	return dirs, weights

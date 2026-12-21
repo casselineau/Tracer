@@ -101,6 +101,174 @@ class TestAreaSampling(unittest.TestCase):
 		r = 1. + N.arange(.1, 2., .2)
 		N.testing.assert_allclose(h/h.sum(), r/r.sum(), rtol=.05)
 
+	def test_exact_samplers(self):
+		"""
+		Geometries sampled exactly (directly or on their area element): the areas of closed forms,
+		points on the surface, and their first and second moments those of a fine triangle mesh.
+		"""
+		from tracer.triangular_face import TriangularFace
+		from tracer.paraboloid import HexagonalParabolicDishGM, RectangularParabolicDishGM, ParabolicTroughGM
+		from tracer.ellipsoid import EllipsoidGM
+		from tracer.quadratic_surface import RectFlatQuadricSurfaceGM
+		from tracer.sphere_surface import CutSphereGM
+		from tracer.boundary_shape import BoundarySphere
+		f, R = 1., 1. # dish: z = r**2/(4 f)
+		dish = 8.*N.pi*f**2/3.*((1. + R**2/(4.*f**2))**1.5 - 1.)
+		k = 1. # trough z = x**2/(4*.5), half aperture 1: arc length of z = x**2/2 over [-1, 1]
+		trough = (N.sqrt(1. + k**2) + N.arcsinh(k)/k)*3.
+		e = N.sqrt(1. - .5**2) # prolate spheroid, semi axes .5, .5, 1
+		spheroid = 2.*N.pi*.5**2*(1. + 1./(.5*e)*N.arcsin(e))
+		from scipy.integrate import dblquad
+		from tracer.area_sampling import gauss_legendre_area
+		from tracer.boundary_shape import BoundaryPlane
+		def graph_area(element, w, h): # independent quadrature of an area element over a rectangle
+			return gauss_legendre_area(element, [(-w, w, lambda x: N.full(x.shape, -h), lambda x: N.full(x.shape, h))])
+		def quadric_area(a, b, c, d, e):
+			return graph_area(lambda x, y: N.sqrt(1. + (2*a*x + c*y + d)**2 + (2*b*y + c*x + e)**2), 1., .5)
+		def dish_element(f):
+			return lambda x, y: N.sqrt(1. + (x**2 + y**2)/(4.*f**2))
+		ap = N.sqrt(3.)/2.
+		hexagon = gauss_legendre_area(dish_element(.6), [(-ap, 0., lambda x: -(1. + x/N.sqrt(3.)), lambda x: 1. + x/N.sqrt(3.)),
+			(0., ap, lambda x: -(1. - x/N.sqrt(3.)), lambda x: 1. - x/N.sqrt(3.))])
+		band = dblquad(lambda phi, u: N.sqrt((1. - u**2)*.25*((2.*N.cos(phi))**2 + N.sin(phi)**2) + (2.*u)**2),
+			-.4, 1., 0., 2.*N.pi, epsabs=0., epsrel=1e-13)[0] # semi-axes 1, 2, .5 cut at z = -.2, .5
+		quadrics = [dict(a=.3, b=-.2, c=.4, d=.1, e=.2, f=.1), dict(a=.5, b=0., c=0., d=.2, e=.3, f=0.),
+			dict(a=1., b=-1e-12, c=1e-9, d=3., e=2., f=0.), dict(a=.3, b=.2, c=.1, d=30., e=-20., f=0.),
+			dict(a=0., b=0., c=0., d=.3, e=.4, f=1.)]
+		cases = [(TriangularFace(N.array([[1., .2], [.3, 1.5], [0, 0]])), .72, 60),
+			(ParabolicDishGM(2.*R, f), dish, 200), (HexagonalParabolicDishGM(2., 1e6), 1.5*N.sqrt(3.), 100),
+			(HexagonalParabolicDishGM(2., .6), hexagon, 200),
+			(RectangularParabolicDishGM(1.5, 2., .7), graph_area(dish_element(.7), .75, 1.), 200),
+			(ParabolicTroughGM(2., .5, 3.), trough, 200),
+			(EllipsoidGM(.5, .5, 1.), spheroid, 200), (EllipsoidGM(2., 2., 2.), 16.*N.pi, 100),
+			(EllipsoidGM(1., 1., 1., zlim=[-.3, .5]), 2.*N.pi*.8, None),
+			(EllipsoidGM(1., 2., .5, zlim=[-.2, .5]), band, None), # its mesh ignores truncations
+			(EllipsoidGM(1., 2., .5, xlim=[-.5, .9], ylim=[-1., 1.5]), None, None)] + \
+			[(RectFlatQuadricSurfaceGM(2., 1., **q), quadric_area(*(q[k] for k in 'abcde')), 200) for q in quadrics] + \
+			[(CutSphereGM(1., BoundarySphere(N.r_[0., 0., .8], .9)), 2.*N.pi*(1. - (1. + .64 - .81)/1.6), None),
+			(CutSphereGM(1., BoundaryPlane(N.r_[0., 0., .3])), 2.*N.pi*.7, None),
+			(CutSphereGM(1., BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])), None, None)]
+		N.random.seed(3)
+		n = 400000
+		for g, area, res in cases:
+			name = type(g).__name__
+			g._working_frame = N.eye(4) # local = global, for the clips by bounding volume
+			p, q, a = g.sample(n)
+			if area is not None:
+				self.assertAlmostEqual(a, area, delta=area*1e-12, msg=name)
+				self.assertEqual(a, g.area())
+			self.assertTrue(g._on_surface(p).all(), name)
+			N.testing.assert_allclose(N.sum(q**2, axis=0), 1.)
+			prm = g._intersect_local(p + 1e-3*q, -q)
+			N.testing.assert_allclose(prm, 1e-3, atol=1e-6, err_msg=name)
+			if res is None:
+				continue
+			x, y, z = g.mesh(res)
+			P = N.stack((x, y, z))
+			corners = P[:,:-1,:-1], P[:,1:,:-1], P[:,1:,1:], P[:,:-1,1:]
+			total, m1, m2 = 0., 0., 0.
+			for u, v, w in ((corners[0], corners[1], corners[2]), (corners[0], corners[2], corners[3])):
+				t = N.linalg.norm(N.cross(v - u, w - u, axis=0), axis=0)/2.
+				total += t.sum()
+				m1 = m1 + ((u + v + w)/3.*t).reshape(3, -1).sum(1)
+				m2 = m2 + ((u**2 + v**2 + w**2 + u*v + v*w + w*u)/6.*t).reshape(3, -1).sum(1)
+			self.assertAlmostEqual(a, total, delta=total*1e-3, msg=name)
+			for m, mesh in ((p, m1/total), (p**2, m2/total)):
+				dev = N.abs(m.mean(axis=1) - mesh)/N.maximum(m.std(axis=1)/N.sqrt(n), 1e-12)
+				self.assertLess(dev.max(), 5., name)
+
+	def test_cut_sphere_frame(self):
+		"""
+		A cut sphere's samples follow its surface frame: a BoundaryBox clips with the global box, so
+		the kept part depends on the rotation; spherical and plane volumes move with the surface.
+		"""
+		from tracer.sphere_surface import CutSphereGM
+		from tracer.boundary_shape import BoundarySphere, BoundaryPlane
+		from tracer.spatial_geometry import general_axis_rotation
+		rot = general_axis_rotation(N.r_[1., 2., .5]/N.linalg.norm([1., 2., .5]), .7)
+		N.random.seed(4)
+		for b in (BoundarySphere(N.r_[.3, -.2, .6], .9), BoundaryPlane(N.r_[0., 0., .3], rotation=general_axis_rotation(N.r_[1., 0., 0.], .4)),
+				BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])):
+			s = Surface(CutSphereGM(1., b), oc.Reflective(0.), location=N.r_[1., 2., 3.], rotation=rot)
+			p, _, a = s.sample(100000)
+			local = N.dot(rot.T, p - N.c_[[1., 2., 3.]])
+			self.assertTrue(s._geom._on_surface(local).all()) # by the trace's own clip, in this frame
+			u = N.random.normal(size=(3, 1000000))
+			u /= N.sqrt(N.sum(u**2, axis=0))
+			frac = s._geom._on_surface(u).mean()
+			self.assertAlmostEqual(a, 4.*N.pi*frac, delta=4.*N.pi*5.*N.sqrt(frac*(1. - frac)/1e6))
+
+	def test_weighted_sampling(self):
+		"""
+		Geometries of estimated area sampled by importance on a covering parametrisation: the mean
+		weight an unbiased area (against an independent estimate), the weights the inverse
+		densities, 0 off the surface; geometries of exact area: uniform, weights the area.
+		"""
+		from tracer.sphere_surface import CutSphereGM, SphericalRectFacet
+		from tracer.ellipsoid import EllipsoidGM
+		from tracer.cylinder import RectCutCylinder
+		from tracer.clipping import clipped, Disc
+		N.random.seed(6)
+		n = 200000
+		sphere = lambda: Surface(SphericalGM(1.), oc.Reflective(0.)).get_geometry_manager()
+		cases = [CutSphereGM(1., BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])), SphericalRectFacet(1., .8, .6),
+			EllipsoidGM(1., 2., .5, xlim=[-.5, .9], ylim=[-1., 1.5]), RectCutCylinder(2., 2., 1.6, 2.4),
+			clipped(SphericalGM(1.), Disc(.5, (.2, .1)))]
+		for g in cases:
+			name = type(g).__name__
+			g._working_frame = N.eye(4)
+			self.assertFalse(g._area_is_exact(), name)
+			p, q, w = g.sample_weighted(n)
+			on = g._in_surface(p)
+			N.testing.assert_array_equal(w > 0., on)
+			N.testing.assert_allclose(g.density(p[:,on])*w[on], 1., rtol=1e-9, err_msg=name)
+			N.testing.assert_allclose(N.sum(q**2, axis=0), 1.)
+			# independent area: uniform points of the whole parent kept by the clips
+			parent = g._sample_parent(2000000)
+			ref = parent[2]*g._in_surface(parent[0]).mean()
+			err = N.hypot(w.std()/N.sqrt(n), ref*N.sqrt(1./2e6))
+			self.assertLess(abs(w.mean() - ref), 5.*err, name)
+			self.assertLess(abs(g.area() - ref), 5.*err, name)
+			self.assertGreater(on.mean(), .6, name) # the proposal follows the surface
+		for g, area in ((SphericalGM(2.), 16.*N.pi), (RoundPlateGM(1., .5), N.pi*.75)):
+			p, q, w = g.sample_weighted(1000)
+			N.testing.assert_array_equal(w, area)
+			N.testing.assert_allclose(g.density(p), 1./area)
+
+	def test_weighted_sensor_and_emitter(self):
+		"""
+		A sphere clipped by a box (global, so in a rotated frame): as a sensor in a uniform
+		environment it receives pi L A; as an emitter of exitance M inside an absorbing sphere it
+		delivers M A, also with next-event estimation (densities of the clipped surface).
+		"""
+		from tracer.sphere_surface import CutSphereGM
+		from tracer.spatial_geometry import general_axis_rotation
+		rot = general_axis_rotation(N.r_[1., 2., .5]/N.linalg.norm([1., 2., .5]), .7)
+		box = BoundaryBox([[-.5, -.6, -2.], [.7, .4, .5]])
+		cut = lambda: Surface(CutSphereGM(1., box), oc.LambertianReceiver(1.), location=N.r_[.2, -.1, .3], rotation=rot)
+		s = cut()
+		g = s.get_geometry_manager()
+		g._working_frame = s._temp_frame
+		rng = N.random.default_rng(5)
+		u = rng.normal(size=(3, 4000000))
+		u /= N.sqrt(N.sum(u**2, axis=0))
+		f = g._in_surface(u).mean()
+		A, dA = 4.*N.pi*f, 4.*N.pi*N.sqrt(f*(1. - f)/4e6)
+		def runs(trace, k=6):
+			v = N.array([trace() for _ in range(k)])
+			return v.mean(), v.std(ddof=1)/N.sqrt(k)
+		N.random.seed(7)
+		far = Surface(SphericalGM(.001), oc.Reflective(1.), location=N.r_[50., 0., 0.])
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[far])]))
+		m, e = runs(lambda: backward_trace(engine, SurfaceSensor(cut(), 50000), [EnvironmentEmitter(2.)]).flux[0]/(2.*N.pi))
+		self.assertLess(abs(m - A), 5.*N.hypot(e, dA))
+		for nee in (False, True):
+			lamp, recv = cut(), Surface(SphericalGM(4.), oc.LambertianReceiver(1.))
+			engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[lamp, recv])]))
+			em = SurfaceEmitter(lamp, exitance=3.)
+			m, e = runs(lambda: backward_trace(engine, SurfaceSensor(recv, 50000, side='back'), [em], nee=nee).flux[0]/3.)
+			self.assertLess(abs(m - A), 5.*N.hypot(e, dA), msg='nee=%s' % nee)
+
 	def test_surface_global(self):
 		s = Surface(RectPlateGM(1., 1.), oc.Reflective(0.), location=N.r_[0., 0., 2.], rotation=rotx(N.pi/2.)[:3,:3])
 		p, n, a = s.sample(100)
@@ -1351,6 +1519,26 @@ class TestMedia(unittest.TestCase):
 		self.assertGreater(f[0], 10.*cf[0])
 		agree(self, f, cf, b, cb)
 
+	def test_media_slab(self):
+		"""The scattering slab declared with media (Refractor), the rays started in air by medium=."""
+		from tracer.refraction import Refractor
+		from tracer.media import Medium, HenyeyGreenstein
+		air, fog_glass = Medium(1.), Medium(1.5, scattering=HenyeyGreenstein(5., .5))
+		engine, lamp, receiver = self.slab(lambda: Refractor((air, fog_glass)))
+		em = SurfaceEmitter(lamp, exitance=1000., side='back')
+		def fwd():
+			receiver.get_optics_manager().reset()
+			b = em.forward_bundle(100000)
+			b.set_medium(air)
+			engine.ray_tracer(b, reps=200, tree=False)
+			return N.r_[N.sum(receiver.get_optics_manager().get_all_hits()[0])], 100000
+		N.random.seed(13)
+		f, cf = batches(fwd, 8)
+		sensor = SurfaceSensor(receiver, 20000, medium=air)
+		b, cb = batches(lambda: (backward_trace(engine, sensor, [em], nee=True, reps=200).flux.ravel(), 20000), 8)
+		self.assertGreater(f[0], 10.*cf[0])
+		agree(self, f, cf, b, cb)
+
 	def test_dispersive_scattering_slab(self):
 		"""Scattering slab of dispersive glass: hyperspectral sensor vs monochromatic ones per node."""
 		engine, lamp, receiver = self.slab(lambda: oc.RefractiveScattering(self.Air(), self.Glass(), 0., 5., 0., .5))
@@ -1446,3 +1634,88 @@ class TestMedia(unittest.TestCase):
 
 if __name__ == '__main__':
 	unittest.main()
+
+class TestPassThroughNEE(unittest.TestCase):
+	"""Shadow rays through Transparent and Filter surfaces (tracer.backward.nee.NEE.visible)."""
+	def scene(self, pane_optics, floor=True):
+		"""Lamp above a pane above a diffuse floor; a receiver under the pane, facing up."""
+		lamp = Surface(RoundPlateGM(.2), oc.LambertianReceiver(1.), location=N.r_[0., 0., 2.])
+		pane = Surface(RectPlateGM(6., 6.), pane_optics, location=N.r_[0., 0., 1.])
+		recv = Surface(RectPlateGM(.4, .4), oc.LambertianReceiver(1.), location=N.r_[.3, 0., .4])
+		surfs = [lamp, pane, recv] + ([Surface(RectPlateGM(4., 4.), oc.Lambertian(.5))] if floor else [])
+		return TracerEngine(Assembly(objects=[AssembledObject(surfs=[s]) for s in surfs])), lamp, recv
+
+	def flux(self, engine, recv, emitters, nee, n_batches=12, n=20000, **sensor_kw):
+		return batches(lambda: (lambda b: (b.values.sum(), b.n))(backward_trace(engine, SurfaceSensor(recv, n, **sensor_kw),
+			emitters, nee=nee, reps=20)), n_batches)
+
+	def test_nee_and_paths_agree(self):
+		"""Through a pane, NEE (with MIS) and the paths alone estimate the same flux: area lamp and sun."""
+		N.random.seed(71)
+		for name, pane in (('transparent', oc.Transparent()), ('filter', oc.Filter(.3))):
+			engine, lamp, recv = self.scene(pane)
+			for light, ems in (('lamp', [SurfaceEmitter(lamp, exitance=1000., side='back')]),
+					('sun', [DirectionalEmitter((.2, 0., -1.), 1000., half_angle=.05)])):
+				with self.subTest(pane=name, light=light):
+					(a, ca), (b, cb) = self.flux(engine, recv, ems, True), self.flux(engine, recv, ems, False)
+					self.assertGreater(a, 0.)
+					agree(self, a, ca, b, cb)
+
+	def test_transmittance(self):
+		"""Direct sun through filters: the flux without the pane times the transmittance (grey and spectral)."""
+		N.random.seed(72)
+		sun = [DirectionalEmitter((.2, 0., -1.), 1000., half_angle=.01)]
+		# the panes draw no random numbers: the same draws with and without the filter, the same paths
+		engine, lamp, recv = self.scene(oc.Transparent(), floor=False)
+		(ref, _) = self.flux(engine, recv, sun, True, n_batches=2)
+		N.random.seed(72)
+		engine, lamp, recv = self.scene(oc.Filter(.3), floor=False)
+		(f, _) = self.flux(engine, recv, sun, True, n_batches=2)
+		self.assertAlmostEqual(float(f[0]/ref[0]), .7, places=12)
+		# spectral filter, hyperspectral sensor: transmittance per wavelength
+		from tracer import reflectance as rf
+		grid = N.linspace(400e-9, 700e-9, 7)
+		filt = rf.Spectral(N.r_[400e-9, 700e-9], N.r_[.9, .1]) # absorptance from 0.9 to 0.1
+		engine, lamp, recv = self.scene(oc.Filter(filt), floor=False)
+		N.random.seed(72)
+		b = backward_trace(engine, SurfaceSensor(recv, 20000, spectral_grid=grid), sun, nee=True, reps=5)
+		engine0, lamp, recv0 = self.scene(oc.Transparent(), floor=False)
+		N.random.seed(72)
+		b0 = backward_trace(engine0, SurfaceSensor(recv0, 20000, spectral_grid=grid), sun, nee=True, reps=5)
+		ratio = b.spectral.reshape(-1, len(grid)).sum(0)/b0.spectral.reshape(-1, len(grid)).sum(0)
+		N.testing.assert_allclose(ratio, 1. - N.interp(grid, filt.wavelengths, filt.absorptances), rtol=1e-12)
+
+	def test_batched_per_bounce(self):
+		"""
+		The hits of a bounce connected together (NEE.open_bounce/flush) or one surface at a time: with a
+		point light (no light draw) and a spectral filter pane, the same scores to rounding.
+		"""
+		from tracer import reflectance as rf
+		from tracer.backward.nee import NEE
+		from tracer.backward.emitters import PointEmitter
+		grid = N.linspace(400e-9, 700e-9, 7)
+		engine, lamp, recv = self.scene(oc.Filter(rf.Spectral(N.r_[400e-9, 700e-9], N.r_[.8, .2])))
+		ems = [PointEmitter(N.r_[.5, .2, 1.6], 100., spectrum=(grid, N.linspace(1., 2., 7)))]
+		def run():
+			N.random.seed(74)
+			return backward_trace(engine, SurfaceSensor(recv, 20000, spectral_grid=grid), ems, nee=True, reps=10).spectral
+		batched = run()
+		calls = []
+		orig, orig_open = NEE._connect, NEE.open_bounce
+		NEE.open_bounce = lambda self: None # pending stays None: each request connected at once
+		NEE._connect = lambda self, reqs: (calls.append(len(reqs)), orig(self, reqs))[1]
+		try:
+			each = run()
+		finally:
+			NEE.open_bounce, NEE._connect = orig_open, orig
+		self.assertEqual(max(calls), 1)
+		self.assertGreater(N.abs(batched).sum(), 0.)
+		N.testing.assert_allclose(batched, each, rtol=1e-12, atol=1e-12*N.abs(each).max())
+
+	def test_bifacial_blocks(self):
+		"""A BiFacial pane with a Transparent side blocks the shadow rays and is a delta event for the paths: consistent."""
+		N.random.seed(73)
+		engine, lamp, recv = self.scene(oc.BiFacial(oc.Transparent(), oc.Transparent()))
+		ems = [SurfaceEmitter(lamp, exitance=1000., side='back')]
+		(a, ca), (b, cb) = self.flux(engine, recv, ems, True), self.flux(engine, recv, ems, False)
+		agree(self, a, ca, b, cb)

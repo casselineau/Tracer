@@ -85,22 +85,26 @@ def single_ray_source(position, direction, flux=None):
 	singray.set_energy(flux*N.ones(1))
 	return singray
 
-def Lambertian_directions(num_rays, ang_range, normals=None):
+def Lambertian_directions(num_rays, ang_range, normals=None, xp=N):
 	# Diffuse divergence from +Z:
 	# development based on eq. 2.12  from [1]
-	xi1 = random.uniform(low=0., high=2.*N.pi, size=num_rays) # Phi
+	# xp: numpy, or cupy for directions drawn on the GPU (cupy's random generator)
+	from tracer import qmc
+	rnd = random if xp is N else xp.random
+	u = qmc.uniform2(num_rays, xp) if ang_range != 0. else None # rendering: quasi-random (see tracer.qmc)
+	xi1 = rnd.uniform(low=0., high=2.*N.pi, size=num_rays) if u is None else 2.*N.pi*u[0] # Phi
 	if ang_range == 0.:
-		dirs = N.zeros((3, num_rays))
+		dirs = xp.zeros((3, num_rays))
 		dirs[2] = 1.
 	else:
-		xi2 = random.uniform(size=num_rays) # Rtheta
-		sinsqrt = N.sin(ang_range)*N.sqrt(xi2)
-		dirs = N.vstack((N.cos(xi1)*sinsqrt, N.sin(xi1)*sinsqrt , N.sqrt(1.-sinsqrt**2.)))
+		xi2 = rnd.uniform(size=num_rays) if u is None else u[1] # Rtheta
+		sinsqrt = N.sin(ang_range)*xp.sqrt(xi2)
+		dirs = xp.vstack((xp.cos(xi1)*sinsqrt, xp.sin(xi1)*sinsqrt , xp.sqrt(1.-sinsqrt**2.)))
 	if normals is not None:
 		dirs = rotate_z_to_normal(dirs, normals)
 	return dirs
 
-def pillbox_sunshape_directions(num_rays, ang_range):
+def pillbox_sunshape_directions(num_rays, ang_range, xp=N):
 	"""	Calculates directions for a ray bundles with ``num_rays`` rays, distributed
 	as a pillbox sunshape shining toward the +Z axis, and deviating from it by
 	at most ang_range, such that if all rays have the same energy, the flux
@@ -114,7 +118,7 @@ def pillbox_sunshape_directions(num_rays, ang_range):
 	A (3, num_rays) array whose each column is a unit direction vector for one
 		ray, distributed to match a pillbox sunshape.
 	"""
-	return Lambertian_directions(num_rays, ang_range)
+	return Lambertian_directions(num_rays, ang_range, xp=xp)
 
 def bivariate_directions(num_rays, ang_range_hor, ang_range_vert):
 	"""
@@ -327,6 +331,16 @@ def edge_rays_bundle(num_rays,  center,  direction,  radius, ang_range, flux=Non
 		rayb.set_energy(N.pi*(radius**2.-radius_in**2.)/num_rays*flux*N.ones(num_rays))
 	return rayb
 
+def _cdf_intervals(CDF, R):
+	"""
+	For variates R and a non-decreasing CDF table, the interval i of each variate with
+	CDF[i] <= R < CDF[i+1], and the mask of the variates that fall in one.
+	Returns i (for the masked variates only) and the mask.
+	"""
+	i = N.searchsorted(CDF, R, side='right') - 1
+	sl = (i >= 0) & (i < len(CDF)-1)
+	return i[sl], sl
+
 def Buie_directions_sampling(num_rays, CSR, pre_process_CSR=True):
 	
 	# Angles of importance:
@@ -363,13 +377,13 @@ def Buie_directions_sampling(num_rays, CSR, pre_process_CSR=True):
 	# Step 3: polar angle determination: 
 	thetas = N.zeros(num_rays)
 	R_thetas = N.random.uniform(size=num_rays)
-	for i in range(len(CDF_DNI)-1):
-		slice_loc = N.logical_and((R_thetas >= CDF_DNI[i]), (R_thetas < CDF_DNI[i+1]))
-		A = phi_dni_int[i]*N.cos(theta_int[i])*N.sin(theta_int[i])
-		B = phi_dni_int[i+1]*N.cos(theta_int[i+1])*N.sin(theta_int[i+1])
-		C = 2.*N.sum(integ_phi_dni)*(R_thetas[slice_loc]-CDF_DNI[i])*(theta_int[i+1]-theta_int[i])
-		R = -(-A*theta_int[i+1]+B*theta_int[i]+N.sqrt(((theta_int[i]-theta_int[i+1])*A)**2.+C*(B-A)))/(A-B)
-		thetas[slice_loc] = R
+	# Interval i of each variate: CDF_DNI[i] <= R < CDF_DNI[i+1] (none: thetas left at 0 here).
+	i, sl = _cdf_intervals(CDF_DNI, R_thetas)
+	R_s = R_thetas[sl]
+	A = phi_dni_int[i]*N.cos(theta_int[i])*N.sin(theta_int[i])
+	B = phi_dni_int[i+1]*N.cos(theta_int[i+1])*N.sin(theta_int[i+1])
+	C = 2.*N.sum(integ_phi_dni)*(R_s-CDF_DNI[i])*(theta_int[i+1]-theta_int[i])
+	thetas[sl] = -(-A*theta_int[i+1]+B*theta_int[i]+N.sqrt(((theta_int[i]-theta_int[i+1])*A)**2.+C*(B-A)))/(A-B)
 
 	aureole = R_thetas >= CDF_DNI[-1]
 
@@ -378,7 +392,7 @@ def Buie_directions_sampling(num_rays, CSR, pre_process_CSR=True):
 
 	# Generate directions:
 	xi1 = random.uniform(high=2.*N.pi, size=num_rays)
-	sin_th = N.sin(N.hstack(thetas))
+	sin_th = N.sin(thetas)
 	directions = N.vstack((N.cos(xi1)*sin_th, N.sin(xi1)*sin_th , N.cos(thetas)))
 
 	return directions
@@ -393,19 +407,18 @@ def sunshape_to_ray_directions(angles, norm_intensity, num_rays):
 	PDF = integ_n_flux/N.sum(integ_n_flux)
 	CDF = N.add.accumulate(N.hstack(([0.],PDF)))
 	# theta angles within the intervals:	
-	for i in range(len(CDF)-1):
-		slice_loc = N.logical_and((R_thetas >= CDF[i]), (R_thetas < CDF[i+1]))
-		A = norm_intensity[i]*N.cos(angles[i])*N.sin(angles[i])
-		B = norm_intensity[i+1]*N.cos(angles[i+1])*N.sin(angles[i+1])
-		if A==B:
-			thetas[slice_loc] = angles[i]+N.sum(integ_n_flux)*(R_thetas[slice_loc]-CDF[i])/A
-		else:
-			C = 2.*N.sum(integ_n_flux)*(R_thetas[slice_loc]-CDF[i])*(angles[i+1]-angles[i])
-			R = -(-A*angles[i+1]+B*angles[i]+N.sqrt(((angles[i]-angles[i+1])*A)**2.+C*(B-A)))/(A-B)
-			thetas[slice_loc] = R
+	i, sl = _cdf_intervals(CDF, R_thetas)
+	R_s = R_thetas[sl]
+	A = norm_intensity[i]*N.cos(angles[i])*N.sin(angles[i])
+	B = norm_intensity[i+1]*N.cos(angles[i+1])*N.sin(angles[i+1])
+	C = 2.*N.sum(integ_n_flux)*(R_s-CDF[i])*(angles[i+1]-angles[i])
+	with N.errstate(divide='ignore', invalid='ignore'): # each branch is computed for all, one is kept
+		linear = angles[i]+N.sum(integ_n_flux)*(R_s-CDF[i])/A
+		quadratic = -(-A*angles[i+1]+B*angles[i]+N.sqrt(((angles[i]-angles[i+1])*A)**2.+C*(B-A)))/(A-B)
+	thetas[sl] = N.where(A == B, linear, quadratic)
 
 	phis = N.random.uniform(high=2.*N.pi, size=num_rays)
-	sin_th = N.sin(N.hstack(thetas))
+	sin_th = N.sin(thetas)
 	directions = N.vstack((N.cos(phis)*sin_th, N.sin(phis)*sin_th , N.cos(thetas)))
 	return directions
 
@@ -642,6 +655,11 @@ def trapezoid_bundle(num_rays, A, B, C, direction=None, ang_range=N.pi/2., flux=
 
 	return rayb
 
+def _rotate_about_z(angles, vecs):
+	"""Rotate each column of vecs (3, n) by its own angle (n) about z, as rotz(angle)[:3,:3] would."""
+	c, s = N.cos(angles), N.sin(angles)
+	return N.vstack((c*vecs[0] - s*vecs[1], s*vecs[0] + c*vecs[1], vecs[2]))
+
 def vf_frustum_bundle(num_rays, r0, r1, depth, center, direction, flux=None , rays_in=True, angular_span=[0.,2.*N.pi], angular_range=N.pi/2.):
 	'''
 	Generate a frustum shaped lambertian source with randomly situated rays to compute view factors. The overall energy of the bundle is 1.
@@ -689,11 +707,7 @@ def vf_frustum_bundle(num_rays, r0, r1, depth, center, direction, flux=None , ra
 	theta_s = N.arctan(c)
 	theta_rot = -N.pi/2.+theta_s
 	yrot = roty(theta_rot)[:3,:3]
-	local_unit = N.zeros((N.shape(dir_flat)))
-	for t in range(N.shape(dir_flat)[1]):
-		rotd = N.dot(yrot, dir_flat[:,t])
-		zrot = rotz(phi_s[t])[:3,:3]
-		local_unit[:,t] = N.dot(zrot, rotd)
+	local_unit = _rotate_about_z(phi_s, N.dot(yrot, dir_flat))
 
 	if rays_in == False:
 		local_unit = -1.*local_unit
@@ -745,11 +759,7 @@ def vf_cylinder_bundle(num_rays, rc, lc, center, direction, flux=None, rays_in=T
 	dir_flat = pillbox_sunshape_directions(num_rays, ang_range)
 
 	yrot = roty(-N.pi/2.)[:3,:3]
-	local_unit = N.zeros((N.shape(dir_flat)))
-	for t in range(N.shape(dir_flat)[1]):
-		zrot = rotz(phi_s[t])[:3,:3]
-		rot = N.dot(zrot, yrot)
-		local_unit[:,t] = N.dot(rot, dir_flat[:,t])
+	local_unit = _rotate_about_z(phi_s, N.dot(yrot, dir_flat))
 
 	if rays_in == False:
 		local_unit = -local_unit
@@ -831,12 +841,14 @@ def make_hyperspectral(bundle, grid, spectra, dtype=float):
 	Returns the bundle.
 	"""
 	from tracer import spectral
+	from tracer.array_module import xp_of
+	xp = xp_of(bundle.get_vertices()) # rays on the GPU: their spectra there (the grid on the host)
 	grid = N.asarray(grid, dtype=float)
-	spectra = N.asarray(spectra, dtype=float)
+	spectra = xp.asarray(spectra, dtype=float)
 	n = bundle.get_num_rays()
 	if spectra.ndim == 1:
 		shape = spectra/spectral.integrate(spectra, grid)
-		energy = bundle.get_energy() if bundle.has_property('energy') and bundle.get_energy() is not None else N.ones(n)
+		energy = bundle.get_energy() if bundle.has_property('energy') and bundle.get_energy() is not None else xp.ones(n)
 		spectra = shape[:, None]*energy[None, :]
 	if not bundle.has_property('spectra'):
 		bundle._create_property('spectra', None)

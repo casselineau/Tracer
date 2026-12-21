@@ -5,24 +5,43 @@
 # [1]http://www.siggraph.org/education/materials/HyperGraph/raytrace/rayplane_intersection.htm
 
 import numpy as N
+from tracer.array_module import xp_of
 from tracer.geometry_manager import GeometryManager, resolution_pair
+from tracer.clipping import Rectangle, Disc, Slab, Hole, inside_all
 
 class FlatGeometryManager(GeometryManager):
 	"""
-	Implements the geometry of an infinite flat surface, an the XY plane of its
-	local coordinates (so the local Z is the surface normal).
+	Implements the geometry of a flat surface, the XY plane of its local coordinates (so the local Z
+	is the surface normal): infinite, or clipped by its clips (tracer.clipping, see FiniteFlatGM).
 	"""
 	def _intersect_local(self, v, d):
 		"""
 		Parametric location of the intersections of local rays with the local XY
 		plane, algorithm taken from [1]. Parallel rays and intersections behind
-		the ray vertex (or at it) return +infinity.
+		the ray vertex (or at it) return +infinity, and so do hits outside the aperture
+		(_in_aperture()).
 		"""
-		params = N.full(v.shape[1], N.inf)
-		unparallel = N.abs(d[2]) > 1e-7
+		xp = xp_of(v, d)
+		params = xp.full(v.shape[1], N.inf)
+		unparallel = xp.abs(d[2]) > 1e-7
 		params[unparallel] = -v[2,unparallel]/d[2,unparallel]
 		params[params < 1e-7] = N.inf
+		if self._clipped():
+			# Clip only the rays that hit the infinite plane:
+			idx = xp.flatnonzero(params != N.inf)
+			if len(idx):
+				t = params[idx]
+				x = v[0,idx] + t*d[0,idx]
+				y = v[1,idx] + t*d[1,idx]
+				params[idx[~self._in_aperture(x, y)]] = N.inf
 		return params
+
+	def _clipped(self):
+		return type(self)._in_aperture is not FlatGeometryManager._in_aperture or bool(self.get_clips())
+
+	def _in_aperture(self, x, y):
+		"""Hits (local x, y on the plane) kept by the clips (tracer.clipping). May be redefined."""
+		return inside_all(self.get_clips(), x, y, 0., self)
 
 	def get_normals(self):
 		"""
@@ -30,7 +49,8 @@ class FlatGeometryManager(GeometryManager):
 		the working bundle, facing the incoming rays.
 		"""
 		z = self._working_frame[:3,2]
-		backside = N.dot(z, self._working_bundle.get_directions()[:,self._idxs]) > 0.
+		d = self._working_bundle.get_directions()[:,self._idxs]
+		backside = z[0]*d[0] + z[1]*d[1] + z[2]*d[2] > 0. # fixed order, see geometry_manager._mul
 		norms = N.repeat(z[:,None], len(backside), axis=1)
 		norms[:,backside] *= -1
 		return norms
@@ -54,34 +74,25 @@ class FlatGeometryManager(GeometryManager):
 
 class FiniteFlatGM(FlatGeometryManager):
 	"""
-	A flat surface clipped by an aperture in its local XY plane. Subclasses
-	implement _in_aperture(x, y), which receives the local coordinates of the
-	hits on the infinite plane and returns a boolean array marking the hits
+	A flat surface clipped by an aperture in its local XY plane: subclasses give their clips
+	(_clips(), see tracer.clipping), or redefine _in_aperture(x, y), which receives the local
+	coordinates of the hits on the infinite plane and returns a boolean array marking the hits
 	that are on the surface.
 	"""
-	def _intersect_local(self, v, d):
-		params = FlatGeometryManager._intersect_local(self, v, d)
-		# Clip only the rays that hit the infinite plane:
-		idx = N.flatnonzero(params != N.inf)
-		if len(idx):
-			t = params[idx]
-			x = v[0,idx] + t*d[0,idx]
-			y = v[1,idx] + t*d[1,idx]
-			params[idx[~self._in_aperture(x, y)]] = N.inf
-		return params
-
-	def _in_aperture(self, x, y):
-		return N.ones(x.shape, dtype=bool)
-
 	def _on_surface(self, points):
+		xp = xp_of(points)
+		return self._in_aperture(points[0], points[1])
+
+	def _in_surface(self, points):
 		return self._in_aperture(points[0], points[1])
 
 	def _outward_normals(self, points):
-		return self._flat_normals(points.shape[1])
+		xp = xp_of(points)
+		return self._flat_normals(points.shape[1], xp=xp)
 
 	@staticmethod
-	def _flat_normals(n):
-		normals = N.zeros((3, n))
+	def _flat_normals(n, xp=N):
+		normals = xp.zeros((3, n))
 		normals[2] = 1.
 		return normals
 
@@ -111,19 +122,24 @@ class RectPlateGM(FiniteFlatGM):
 
 		FiniteFlatGM.__init__(self)
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the centered rectangle."""
-		return (N.abs(x) <= self._half_dims[0,0]) & (N.abs(y) <= self._half_dims[1,0])
+	def _clips(self):
+		"""The centered rectangle."""
+		return (Rectangle(self._half_dims[0,0], self._half_dims[1,0]),)
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		hw, hh = self._half_dims[0,0], self._half_dims[1,0]
-		points = N.vstack((N.random.uniform(-hw, hw, n), N.random.uniform(-hh, hh, n), N.zeros(n)))
-		return points, self._flat_normals(n), 4.*hw*hh
+		points = xp.vstack((xp.random.uniform(-hw, hw, n), xp.random.uniform(-hh, hh, n), xp.zeros(n)))
+		return points, self._flat_normals(n, xp=xp), 4.*hw*hh
 
 	def area(self):
-		if type(self)._in_aperture is RectPlateGM._in_aperture:
+		if self._clipping_is(RectPlateGM):
 			return float(self.width*self.height)
 		return FiniteFlatGM.area(self)
+
+	def _covering(self):
+		from tracer.area_sampling import rectangle_map
+		w, h = self.width/2., self.height/2.
+		return rectangle_map(-w, w, -h, h)
 	
 	def mesh(self, resolution):
 		"""
@@ -176,12 +192,10 @@ class ExtrudedRectPlateGM(RectPlateGM):
 
 		assert(((extr_center+self.extr_half_dims)<self._half_dims).all()) 
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the plate and outside the rectangular extrusion."""
-		inside = RectPlateGM._in_aperture(self, x, y)
-		cx, cy = N.ravel(self.extr_center)[:2]
-		in_extr = (N.abs(x - cx) < self.extr_half_dims[0,0]) & (N.abs(y - cy) < self.extr_half_dims[1,0])
-		return inside & ~in_extr
+	def _clips(self):
+		"""The plate, without the rectangular extrusion (its boundary stays on the plate)."""
+		return RectPlateGM._clips(self) + (Hole(Rectangle(self.extr_half_dims[0,0], self.extr_half_dims[1,0],
+			N.ravel(self.extr_center)[:2], strict=True)),)
 
 	def mesh(self, resolution):
 		"""
@@ -286,12 +300,10 @@ class PerforatedRectPlateGM(RectPlateGM):
 		#if not ( ((self.extr_centers-self.extr_radii[:,None])>(-self._half_dims)).all() and ((self.extr_centers+self.extr_radii[:,None])<self._half_dims).all()):
 		#	raise 'Hole is across teh side of the plate'
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the plate and outside all circular perforations."""
-		inside = RectPlateGM._in_aperture(self, x, y)
-		for (cx, cy), r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)):
-			inside &= (x - cx)**2 + (y - cy)**2 >= r**2
-		return inside
+	def _clips(self):
+		"""The plate, without the circular perforations (their boundaries stay on the plate)."""
+		return RectPlateGM._clips(self) + tuple(Hole(Disc(r, c, strict=True))
+			for c, r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)))
 
 	def mesh(self, resolution):
 		"""
@@ -394,31 +406,32 @@ class RoundPlateGM(FiniteFlatGM):
 		self._Re = Re
 		FiniteFlatGM.__init__(self)
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the external radius and outside the internal one."""
-		r2 = x**2 + y**2
-		inside = r2 <= self._Re**2
-		if self._Ri is not None:
-			inside &= r2 >= self._Ri**2
-		return inside
+	def _clips(self):
+		"""Inside the external radius and outside the internal one (if any)."""
+		return (Disc(self._Re),) + (() if self._Ri is None else (Hole(Disc(self._Ri, strict=True)),))
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		Ri = 0. if self._Ri is None else self._Ri
-		rs = N.sqrt(Ri**2 + N.random.uniform(size=n)*(self._Re**2 - Ri**2))
-		phis = N.random.uniform(0., 2.*N.pi, n)
-		points = N.vstack((rs*N.cos(phis), rs*N.sin(phis), N.zeros(n)))
-		return points, self._flat_normals(n), N.pi*(self._Re**2 - Ri**2)
+		rs = xp.sqrt(Ri**2 + xp.random.uniform(size=n)*(self._Re**2 - Ri**2))
+		phis = xp.random.uniform(0., 2.*N.pi, n)
+		points = xp.vstack((rs*xp.cos(phis), rs*xp.sin(phis), xp.zeros(n)))
+		return points, self._flat_normals(n, xp=xp), N.pi*(self._Re**2 - Ri**2)
 
 	def _on_surface(self, points):
-		if type(self)._in_aperture is RoundPlateGM._in_aperture:
-			return N.ones(points.shape[1], dtype=bool) # the annulus sampled is the surface
+		xp = xp_of(points)
+		if self._clipping_is(RoundPlateGM):
+			return xp.ones(points.shape[1], dtype=bool) # the annulus sampled is the surface
 		return FiniteFlatGM._on_surface(self, points)
 
 	def area(self):
-		if type(self)._in_aperture is RoundPlateGM._in_aperture:
+		if self._clipping_is(RoundPlateGM):
 			Ri = 0. if self._Ri is None else self._Ri
 			return N.pi*(self._Re**2 - Ri**2)
 		return FiniteFlatGM.area(self)
+
+	def _covering(self):
+		from tracer.area_sampling import polar_map
+		return polar_map(0. if self._Ri is None else self._Ri, self._Re)
 	
 	def mesh(self, resolution=None):
 		"""
@@ -471,12 +484,9 @@ class StraightCutRoundPlateGM(RoundPlateGM):
 		RoundPlateGM.__init__(self, Re)
 		self.x_cut = x_cut
 
-	def _in_aperture(self, x, y):
-		"""Round plate hits on the negative side of the straight cut."""
-		inside = RoundPlateGM._in_aperture(self, x, y)
-		if self.x_cut is not None:
-			inside &= x <= self.x_cut
-		return inside
+	def _clips(self):
+		"""The round plate, on the negative side of the straight cut x = x_cut (if any)."""
+		return RoundPlateGM._clips(self) + (() if self.x_cut is None else (Slab(0, high=self.x_cut),))
 
 	def _strips(self, resolution):
 		"""

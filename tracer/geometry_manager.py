@@ -3,7 +3,10 @@
 # This is an abstract class defining the interface.
 # TODO: explore abstract meta-classes in Python.
 
+import copy
+import numbers
 import numpy as N
+from tracer.array_module import xp_of
 
 class Nodes(object):
 	"""
@@ -130,6 +133,110 @@ def resolution_pair(resolution, default=40, factors=(1, 1), minimum=1):
 			raise ValueError('a resolution is a number or a pair of numbers, not %r' % (resolution,))
 	return max(n[0], minimum), max(n[1], minimum)
 
+def _mul_transposed(R, x):
+	"""
+	R.T x for a 3 by 3 R and 3 by n x, each component summed left to right, element by element.
+	Not N.dot(): BLAS sums in an order (and with fused multiply-adds) that depends on n and on
+	the build, so a ray's local coordinates would depend on the other rays of its bundle. Compiled
+	kernels (tracer.warp_backend) use the same order.
+	"""
+	return N.stack([R[0,j]*x[0] + R[1,j]*x[1] + R[2,j]*x[2] for j in range(3)])
+
+def _mul(R, x):
+	"""R x for a 3 by 3 R and 3 by n x, summed in a fixed order (see _mul_transposed)."""
+	return N.stack([R[i,0]*x[0] + R[i,1]*x[1] + R[i,2]*x[2] for i in range(3)])
+
+class _EstimatedArea(Exception):
+	"""Raised by GeometryManager.area() when probed for exactness (_area_is_exact)."""
+
+_TRACE_STATE = ('_working_frame', '_working_bundle', '_idxs', '_prm', '_global')
+
+def _same(a, b):
+	if a is b:
+		return True
+	if isinstance(a, N.ndarray) or isinstance(b, N.ndarray):
+		return isinstance(a, N.ndarray) and isinstance(b, N.ndarray) and a.shape == b.shape and N.array_equal(a, b)
+	try:
+		return bool(a == b)
+	except Exception:
+		return False
+
+def _per_ray_proxy(geoms, counts):
+	"""
+	A copy of geoms[0] whose numeric attributes that differ between geoms (all of the same class)
+	are arrays with one value per ray (counts rays of each), so that the class's own methods
+	(e.g. _normals_local) evaluate the rays of all of them at once, with the same operations.
+	None if another attribute differs.
+	"""
+	proxy = copy.copy(geoms[0])
+	for attr, val in vars(geoms[0]).items():
+		if attr in _TRACE_STATE:
+			continue
+		vals = [vars(g).get(attr, None) for g in geoms]
+		if all(_same(val, v) for v in vals[1:]):
+			continue
+		if all(isinstance(v, numbers.Real) and not isinstance(v, bool) for v in vals):
+			setattr(proxy, attr, N.repeat(N.array(vals, dtype=float), counts))
+		else:
+			return None
+	return proxy
+
+def batch_normals(geoms, counts, v, d, prm):
+	"""
+	The unit normals, facing the incoming rays, at the hits of several geometry managers (each
+	with its working frame), as their get_normals() would return them, concatenated.
+	Flat surfaces, and surfaces of a class using GeometryManager.get_normals (quadrics), are
+	evaluated together, with the same operations; others call their get_normals().
+
+	Arguments:
+	geoms - the geometry managers, with their selected rays (select_rays()).
+	counts - number of selected rays of each.
+	v, d, prm - global vertices and directions (3 by n) and parametric distances (n) of all
+		these rays, in the same order.
+	"""
+	from tracer.flat_surface import FlatGeometryManager
+	n = sum(counts)
+	out = N.empty((3, n))
+	starts = N.concatenate(([0], N.cumsum(counts)))
+	kinds = {}
+	for k, g in enumerate(geoms):
+		if not counts[k]:
+			continue
+		method = type(g).get_normals
+		if method is FlatGeometryManager.get_normals:
+			key = 'flat'
+		elif method is GeometryManager.get_normals:
+			key = type(g)
+		else:
+			key = ('own', k)
+		kinds.setdefault(key, []).append(k)
+	for key, members in kinds.items():
+		rays = N.concatenate([N.arange(starts[k], starts[k+1]) for k in members])
+		c = [counts[k] for k in members]
+		F = N.repeat(N.array([geoms[k]._working_frame for k in members]), c, axis=0) # per ray
+		dd = d[:,rays]
+		if key == 'flat':
+			z = F[:,:3,2].T
+			norms = z.copy()
+			norms[:, z[0]*dd[0] + z[1]*dd[1] + z[2]*dd[2] > 0.] *= -1 # FlatGeometryManager.get_normals
+			out[:,rays] = norms
+			continue
+		proxy = None if isinstance(key, tuple) else _per_ray_proxy([geoms[k] for k in members], c)
+		if proxy is None:
+			for k in members:
+				out[:,starts[k]:starts[k+1]] = geoms[k].get_normals()
+			continue
+		# GeometryManager.get_normals, with the frame of each ray
+		R = F[:,:3,:3]
+		mul_t = lambda x: N.stack([R[:,0,j]*x[0] + R[:,1,j]*x[1] + R[:,2,j]*x[2] for j in range(3)])
+		vl = mul_t(v[:,rays] - F[:,:3,3].T)
+		dl = mul_t(dd)
+		normals = type(proxy)._normals_local(proxy, vl + prm[rays]*dl, dl)
+		normals = normals/N.sqrt(N.sum(normals**2, axis=0))
+		normals[:, N.sum(normals*dl, axis=0) > proxy._normal_flip_tol] *= -1.
+		out[:,rays] = N.stack([R[:,i,0]*normals[0] + R[:,i,1]*normals[1] + R[:,i,2]*normals[2] for i in range(3)])
+	return out
+
 class GeometryManager(object):
 	"""
 	Base class of all geometry managers. It owns the coordinate handling of the
@@ -151,10 +258,32 @@ class GeometryManager(object):
 	_normals_local(hits, d) -> normals
 		3 by k (not necessarily unit) normals at the local hit points. The
 		base class normalises them and orients them against the incoming ray.
+
+	Clipping (tracer.clipping): get_clips() lists the regions that keep the hits: those the class
+	builds from its parameters (_clips()) and those added by clipping.clipped() (added_clips).
 	"""
 	# A normal is flipped to face the incoming ray when its dot product with the
 	# ray direction exceeds this value.
 	_normal_flip_tol = 0.
+	added_clips = ()
+
+	def _clips(self):
+		"""The clips of this geometry, from its parameters (tracer.clipping). None by default."""
+		return ()
+
+	def get_clips(self):
+		"""Every clip of this geometry: its own (_clips()) and those added (clipping.clipped())."""
+		return tuple(self._clips()) + tuple(self.added_clips)
+
+	def _clipping_is(self, cls):
+		"""
+		True if this geometry is clipped exactly as the class cls defines it: no subclass redefines
+		its clips or clip test, and no clip was added (for the exact areas and sampling of cls).
+		"""
+		t = type(self)
+		return t._clips is cls._clips and not self.added_clips and \
+			getattr(t, '_in_aperture', None) is getattr(cls, '_in_aperture', None) and \
+			getattr(t, '_inside_local', None) is getattr(cls, '_inside_local', None)
 
 	def find_intersections(self, frame, ray_bundle):
 		"""
@@ -170,25 +299,32 @@ class GeometryManager(object):
 		"""
 		if type(self) is GeometryManager:
 			raise TypeError("Find intersections must be extended by a base class")
-		self._working_frame = frame
-		self._working_bundle = ray_bundle
+		self.set_working_bundle(frame, ray_bundle)
 		v, d = self._to_local(ray_bundle.get_vertices(), ray_bundle.get_directions())
 		return self._intersect_local(v, d)
+
+	def set_working_bundle(self, frame, ray_bundle):
+		"""
+		find_intersections() without computing the intersections, for hits found elsewhere
+		(e.g. by a compiled closest-hit kernel): select_rays() must then be given prm.
+		"""
+		self._working_frame = frame
+		self._working_bundle = ray_bundle
 
 	def _to_local(self, v, d):
 		"""
 		Transform global vertices and directions (3 by n) to the working frame.
 		"""
 		R = self._working_frame[:3,:3]
-		v_l = N.dot(R.T, v - self._working_frame[:3,3][:,None])
-		d_l = N.dot(R.T, d)
-		return v_l, d_l
+		return _mul_transposed(R, v - self._working_frame[:3,3][:,None]), _mul_transposed(R, d)
 
-	def _to_global(self, points):
+	def to_global(self, points):
 		"""
-		Transform local points (3 by n, or m by 3 by n) to global coordinates.
+		Transform local points (3 by n) to global coordinates, summed in a fixed order (see _mul).
 		"""
-		return N.matmul(self._working_frame[:3,:3], points) + self._working_frame[:3,3][:,None]
+		return _mul(self._working_frame[:3,:3], points) + self._working_frame[:3,3][:,None]
+
+	_to_global = to_global # former name
 
 	def _intersect_local(self, v, d):
 		raise NotImplementedError("Geometry managers must implement _intersect_local()")
@@ -238,7 +374,7 @@ class GeometryManager(object):
 		normals = self._normals_local(v + self._prm*d, d)
 		normals = normals/N.sqrt(N.sum(normals**2, axis=0))
 		normals[:, N.sum(normals*d, axis=0) > self._normal_flip_tol] *= -1.
-		return N.dot(self._working_frame[:3,:3], normals)
+		return _mul(self._working_frame[:3,:3], normals)
 
 	def done(self):
 		"""
@@ -258,9 +394,10 @@ class GeometryManager(object):
 	# if the dimensions change).
 	_area_estimate_samples = 1000000
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		"""
-		n uniform samples on a surface containing this one.
+		n uniform samples on a surface containing this one (xp: numpy, or cupy for samples drawn on
+		the GPU).
 
 		Returns points, normals (3 by n, local coordinates, unit normals pointing to the
 		local +z for flat surfaces and away from the axis or centre for quadrics) and the
@@ -278,17 +415,122 @@ class GeometryManager(object):
 
 	def _on_surface(self, points):
 		"""Which of the local points (3 by n) of the parent surface are on this surface."""
-		return N.ones(points.shape[1], dtype=bool)
+		xp = xp_of(points)
+		return xp.ones(points.shape[1], dtype=bool)
 
 	def area(self):
-		"""Area of the surface (estimated by rejection sampling if not known exactly)."""
-		if getattr(self, '_area_cache', None) is None:
+		"""
+		Area of the surface: exact where subclasses override this; otherwise estimated from
+		_area_estimate_samples weighted samples (see sample_weighted), cached per sampling state.
+		"""
+		if getattr(self, '_probe_area', False):
+			raise _EstimatedArea
+		key = self._sampling_key()
+		if getattr(self, '_area_cache', None) is None or getattr(self, '_area_key', None) != key:
 			n = self._area_estimate_samples
-			points, _, parent_area = self._sample_parent(n)
-			self._area_cache = parent_area*N.count_nonzero(self._on_surface(points))/float(n)
+			if self._covering() is not None:
+				gm, proposal = self._proposal()
+				u, v, density = proposal.sample(N, n, random=N.random.default_rng(1))
+				inside = gm._in_surface(proposal.param.point(u, v, N))
+				self._area_cache = float(N.sum(N.where(inside, 1./density, 0.))/n)
+			else:
+				points, _, parent_area = self._sample_parent(n)
+				self._area_cache = parent_area*N.count_nonzero(self._on_surface(points))/float(n)
+			self._area_key = key
 		return self._area_cache
 
-	def sample(self, n):
+	# Weighted area sampling: points with known densities on a covering surface, weighted by the
+	# inverse density on this surface and 0 off it. Unbiased without the area: used by the
+	# backward sensors and emitters. Geometries with an exact area are sampled uniformly (weights
+	# the area); the others through _covering(), a parametrisation of a covering surface sampled
+	# by importance (area_sampling.QuadTree).
+
+	def _area_is_exact(self):
+		"""True if area() is exact (not estimated)."""
+		self._probe_area = True
+		try:
+			self.area()
+			return True
+		except _EstimatedArea:
+			return False
+		finally:
+			del self._probe_area
+
+	def _covering(self):
+		"""
+		An area_sampling.Parametrisation of a surface covering this one, or None (then the parent
+		sampler, uniform, is used with its area).
+		"""
+		return None
+
+	def _in_surface(self, points):
+		"""Which local points of the covering surface are on this surface (all its clips)."""
+		return self._on_surface(points)
+
+	def _framed(self):
+		"""This geometry, or a copy with the identity frame if no frame was set (clips by volume)."""
+		if getattr(self, '_working_frame', None) is not None:
+			return self
+		import copy
+		gm = copy.copy(self)
+		gm._working_frame = N.eye(4)
+		return gm
+
+	def _sampling_key(self):
+		"""The state the samples depend on: the frame for clips by bounding volume, added clips."""
+		from tracer.clipping import Bounds
+		frame = b''
+		if any(isinstance(c, Bounds) for c in self.get_clips()):
+			frame = self._framed()._working_frame.tobytes()
+		cover = self._covering()
+		return frame, tuple(id(c) for c in self.added_clips), None if cover is None else cover.key
+
+	def _proposal(self):
+		"""(framed geometry, QuadTree), cached per sampling state."""
+		from tracer.area_sampling import QuadTree
+		key = self._sampling_key()
+		cache = getattr(self, '_proposal_cache', None)
+		gm = self._framed()
+		if cache is None or cache[0] != key:
+			cache = (key, QuadTree(self._covering(), gm._in_surface))
+			self._proposal_cache = cache
+		return gm, cache[1]
+
+	def sample_weighted(self, n, xp=N):
+		"""
+		n points on a surface covering this one, with known densities.
+
+		Returns points, normals (3 by n, local, see _sample_parent) and weights: the inverse area
+		density of each point, 0 for those off this surface. For a function f on the surface,
+		mean(f*weights) is an unbiased estimate of its integral; for geometries of exact area the
+		points are uniform on the surface and the weights its area.
+		"""
+		n = int(n)
+		if self._area_is_exact():
+			points, normals, area = self.sample(n, xp=xp)
+			return points, normals, xp.full(n, area)
+		if self._covering() is None:
+			points, normals, parent_area = self._sample_parent(n, xp=xp)
+			return points, normals, xp.where(self._framed()._on_surface(points), parent_area, 0.)
+		gm, proposal = self._proposal()
+		u, v, density = proposal.sample(xp, n)
+		points = proposal.param.point(u, v, xp)
+		inside = gm._in_surface(points)
+		return points, self._outward_normals(points), xp.where(inside, 1./density, 0.)
+
+	def density(self, points):
+		"""
+		Area density of sample_weighted() at local points of this surface (1/area for geometries
+		of exact area).
+		"""
+		xp = xp_of(points)
+		if self._area_is_exact():
+			return xp.full(points.shape[1], 1./self.area())
+		if self._covering() is None:
+			return xp.full(points.shape[1], 1./self._sample_parent(1)[2])
+		return self._proposal()[1].density(xp, points)
+
+	def sample(self, n, xp=N):
 		"""
 		n points uniformly distributed on the surface.
 
@@ -300,15 +542,15 @@ class GeometryManager(object):
 		points, normals = [], []
 		got, tries = 0, 0
 		while got < n:
-			p, q, _ = self._sample_parent(max(2*(n - got), 64))
+			p, q, _ = self._sample_parent(max(2*(n - got), 64), xp=xp)
 			keep = self._on_surface(p)
 			points.append(p[:,keep])
 			normals.append(q[:,keep])
-			got += N.count_nonzero(keep)
+			got += int(xp.count_nonzero(keep))
 			tries += 1
 			if got == 0 and tries > 20:
 				raise ValueError("%s: no sample falls on the surface" % type(self).__name__)
-		return N.hstack(points)[:,:n], N.hstack(normals)[:,:n], self.area()
+		return xp.hstack(points)[:,:n], xp.hstack(normals)[:,:n], self.area()
 
 	def get_scene_graph(self, resolution=None, frame=None):
 		"""

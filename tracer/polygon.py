@@ -1,13 +1,15 @@
 import numpy as N
 from tracer.geometry_manager import GeometryManager
 from tracer.flat_surface import FiniteFlatGM
+from tracer.clipping import Polygon, Disc, Hole, in_polygon # in_polygon: former location
 import shapely as S
 
 
 class FlatSimplePolygonGM(FiniteFlatGM):
 	"""
 	Finds if the intersections lie in a polygon. The polygon is defined using the sequential x and y coordinates of its vertices.
-	The point-in-polygon test of the intersections uses shapely (contains_xy).
+	Points on the boundary are inside, as for the other flat apertures (no leak between polygons
+	sharing an edge). Shapely is used for the area, bounds and meshing, not per ray.
 	"""
 	def __init__(self, profile):
 		'''
@@ -17,19 +19,24 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 		self.profile = profile
 		FiniteFlatGM.__init__(self)
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the polygon (vectorised point-in-polygon test of shapely)."""
-		return S.contains_xy(self._polygon(), x, y)
+	def _clips(self):
+		"""The polygon, boundary included (see clipping.in_polygon())."""
+		return (Polygon(self.profile),)
 
-	def _sample_parent(self, n):
+	def _sample_parent(self, n, xp=N):
 		xmin, ymin, xmax, ymax = self._polygon().bounds
-		points = N.vstack((N.random.uniform(xmin, xmax, n), N.random.uniform(ymin, ymax, n), N.zeros(n)))
-		return points, self._flat_normals(n), (xmax - xmin)*(ymax - ymin)
+		points = xp.vstack((xp.random.uniform(xmin, xmax, n), xp.random.uniform(ymin, ymax, n), xp.zeros(n)))
+		return points, self._flat_normals(n, xp=xp), (xmax - xmin)*(ymax - ymin)
 
 	def area(self):
-		if type(self)._in_aperture is FlatSimplePolygonGM._in_aperture:
+		if self._clipping_is(FlatSimplePolygonGM):
 			return self._polygon().area
 		return FiniteFlatGM.area(self)
+
+	def _covering(self):
+		from tracer.area_sampling import rectangle_map
+		xmin, ymin, xmax, ymax = self._polygon().bounds
+		return rectangle_map(xmin, xmax, ymin, ymax)
 
 	def _polygon(self):
 		"""Shapely polygon of the profile, rebuilt only if the profile changes."""
@@ -41,89 +48,7 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 			cache = self._poly_cache = (profile.copy(), poly)
 		return cache[1]
 
-	def in_poly(self, points, profile):
-		# Trim obvious cases: 
-		# check local_coords against profile nodes
-
-		x_pos = (points[0] <= profile[0,:,None]).T #(profile[0]-self._local[0])>=0.
-		y_pos = (points[1] <= profile[1,:,None]).T #(profile[1]-self._local[1])>=0.
-
-		# For segments fully beyond the point, just check the y coordinates of the segment: it is an intersection if y is in between the y coords of the segment.
-		beyond_x = N.logical_and(x_pos[:,:-1], x_pos[:,1:])
-		across_y = N.logical_xor(y_pos[:,:-1], y_pos[:,1:])
-		inters = N.logical_and(beyond_x, across_y)
-
-		# For segments with x on both sides of the point:
-		# find where the intersection parameter and the positive params are valid
-		across_x = N.logical_xor(x_pos[:,:-1], x_pos[:,1:])
-		doubt = N.nonzero(N.logical_and(across_x, across_y))
-
-		# If there is a doubt for an intersection
-		for i in range(len(doubt[0])):
-			inters[doubt[0][i],doubt[1][i]] = self.intersect(points[:2,doubt[0][i]], profile[:,doubt[1][i]:doubt[1][i]+2])
-
-		inside = N.array(N.sum(inters, axis=1)%2, dtype=bool)
-
-		return inside
-
-	def intersect(self, xy, segment):
-		x0, y0 = segment[:,0]
-		x1, y1 = segment[:,1]
-		a = (y1-y0)/(x1-x0)
-		#b = y0-a*x0
-		y0 -= a*x0
-		x_inter = (xy[1]-y0)/a
-		inter = x_inter>=xy[0]
-		return inter
-
 	def mesh(self, resolution):
-		'''if resolution==None:
-			resolution=2
-		alpha, beta = N.meshgrid(
-			N.linspace(0, 1, resolution), # parameter along two edges
-			N.linspace(0, 1, resolution)) # parameter between points on edges
-		# Mesh using ear clipping
-		mesh = []
-
-		if (N.round(abs(self.profile[:,0]-self.profile[:,-1]))>0.).any():
-			profile = N.concatenate((self.profile, self.profile[:,0,None]), axis=1)
-		else:
-			profile = self.profile
-
-		while (profile.shape[1]-1)>3:
-			for i in range(profile.shape[1]-1):
-				triangle = profile[:,i:i+3]
-				# profile defined clockwise rotation so we can find reflex angles:
-				reflex = N.linalg.det([profile[:,i+1]-profile[:,i], profile[:,i+2]-profile[:,i+1]])>0
-				if ~reflex:
-					rest = N.concatenate((profile[:,:i], profile[:,i+3:]), axis=1)
-					inside = self.in_poly(points=rest, profile=triangle)
-					if inside.any():
-						# Not an ear
-						break
-					xs = profile[0,i:i+3]
-					ys = profile[1,i:i+3]
-					verts = N.array([xs[1:]-xs[0], ys[1:]-ys[0], N.zeros(2)])
-
-					x, y, z = alpha*verts[:,1,None,None]*(1 - beta) + \
-						alpha*verts[:,0,None,None]*beta
-					mesh.append(x+xs[0])
-					mesh.append(y+ys[0])
-					mesh.append(z)
-					profile = N.delete(profile, i+1, axis=1)
-					break
-
-		xs = profile[0,:-1]
-		ys = profile[1,:-1]
-		verts = N.array([xs[1:]-xs[0], ys[1:]-ys[0], N.zeros(2)])
-
-		x, y, z = alpha*verts[:,1,None,None]*(1 - beta) + \
-			alpha*verts[:,0,None,None]*beta
-
-		mesh.append(x+xs[0])
-		mesh.append(y+ys[0])
-		mesh.append(z)
-		return mesh'''
 		tri_resolution = 2
 		if resolution is None:
 			resolution = 41
@@ -150,6 +75,7 @@ class FlatSimplePolygonGM(FiniteFlatGM):
 
 		return mesh
 
+
 class PerforatedPolygonGM(FlatSimplePolygonGM):
 
 	def __init__(self, profile, extr_centers, extr_radii):
@@ -161,12 +87,10 @@ class PerforatedPolygonGM(FlatSimplePolygonGM):
 		self.extr_radii = extr_radii
 		FlatSimplePolygonGM.__init__(self, profile)
 
-	def _in_aperture(self, x, y):
-		"""Hits inside the polygon and outside all circular perforations."""
-		inside = FlatSimplePolygonGM._in_aperture(self, x, y)
-		for (cx, cy), r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)):
-			inside &= (x - cx)**2 + (y - cy)**2 >= r**2
-		return inside
+	def _clips(self):
+		"""The polygon, without the circular perforations (their boundaries stay on the surface)."""
+		return FlatSimplePolygonGM._clips(self) + tuple(Hole(Disc(r, c, strict=True))
+			for c, r in zip(N.asarray(self.extr_centers)[:,:2], N.ravel(self.extr_radii)))
 
 	def mesh(self, resolution=None):
 		tri_resolution = 2

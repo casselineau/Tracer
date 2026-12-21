@@ -4,6 +4,16 @@ from tracer.object import AssembledObject
 from ray_trace_utils.vector_manipulations import AABB
 import logging
 
+def _overlaps(minpoints, maxpoints, lo, hi):
+	"""
+	Boundaries (3 by n boxes) in the node [lo, hi]: overlapping it with a non-zero extent along each
+	axis, or flat along an axis and within the node's range there. A boundary touching a split plane
+	from one side is in that child only (no duplicate in the other): the traversal visits both
+	children of a ray reaching the plane within the node, so that a hit on the plane is still found.
+	"""
+	flat = minpoints == maxpoints
+	return (((maxpoints > lo) & (minpoints < hi)) | (flat & (minpoints >= lo) & (maxpoints <= hi))).all(axis=0)
+
 class Kdtodo(object):
 	'''
 	A class to keep track of the node traversal. Used by the traversal method of the tree.
@@ -116,7 +126,7 @@ class KdTree(object):
 				
 			# find boundaries in this node, among those of the parent node only
 			parent_idx = nodes_info[node_idx].bound_idx
-			in_node = N.logical_and((maxpoints[:,parent_idx]>=minpoint).all(axis=0), (minpoints[:,parent_idx]<=maxpoint).all(axis=0))
+			in_node = _overlaps(minpoints[:,parent_idx], maxpoints[:,parent_idx], minpoint, maxpoint)
 			node_bounds = parent_idx[in_node]
 			in_node_count = len(node_bounds)
 			nodes_info[node_idx].bound_idx = None # release memory, not needed anymore
@@ -250,8 +260,11 @@ class KdTree(object):
 			if n_bounds is not None and n_bounds < len(cands):
 				cands = cands[N.round(N.linspace(0, len(cands) - 1, n_bounds)).astype(int)]
 
-			N_A = Ns - N.searchsorted(N.sort(maxpoints[a]), cands, side='left') # maxpoint >= b: above
-			N_B = N.searchsorted(N.sort(minpoints[a]), cands, side='right') # minpoint <= b: below
+			# As _overlaps(): a boundary touching the plane goes to its own side only, a flat one in it to both
+			flat = N.sort(minpoints[a][minpoints[a] == maxpoints[a]])
+			in_plane = N.searchsorted(flat, cands, side='right') - N.searchsorted(flat, cands, side='left')
+			N_A = Ns - N.searchsorted(N.sort(maxpoints[a]), cands, side='right') + in_plane # maxpoint > b: above
+			N_B = N.searchsorted(N.sort(minpoints[a]), cands, side='left') + in_plane # minpoint < b: below
 			d0, d1 = diag[(a+1)%3], diag[(a+2)%3]
 			p_A = S_inv*(d0*d1 + (hi-cands)*(d0+d1))
 			p_B = S_inv*(d0*d1 + (cands-lo)*(d0+d1))

@@ -8,6 +8,8 @@ References:
 from .quadric import QuadricGM
 from .geometry_manager import resolution_pair
 import numpy as N
+from tracer.array_module import xp_of
+from tracer.clipping import Slab, Rectangle, Sector
 import logging
 
 class InfiniteCylinder(QuadricGM):
@@ -57,31 +59,31 @@ class FiniteCylinder(InfiniteCylinder):
 		self._ang_range = ang_range
 		InfiniteCylinder.__init__(self, diameter)
 	
-	def _inside_local(self, coords):
-		"""
-		Only intersections within half the cylinder height of the local XY plane,
-		and within the angular range.
-		"""
-		inside = N.abs(coords[:,2]) <= self._half_h
-		if self._ang_range[0] > 0. or self._ang_range[1] < 2.*N.pi:
-			angs = N.arctan2(coords[:,1], coords[:,0])
-			angs[angs < 0] += 2.*N.pi
-			inside &= (angs >= self._ang_range[0]) & (angs <= self._ang_range[1])
-		return inside
+	def _clips(self):
+		"""Within half the height of the local XY plane, and within the angular range (if any)."""
+		sector = self._ang_range[0] > 0. or self._ang_range[1] < 2.*N.pi
+		return (Slab(2, -self._half_h, self._half_h),) + ((Sector(*self._ang_range),) if sector else ())
 
-	def _sample_parent(self, n):
-		phis = N.random.uniform(self._ang_range[0], self._ang_range[1], n)
-		points = N.vstack((self._R*N.cos(phis), self._R*N.sin(phis), N.random.uniform(-self._half_h, self._half_h, n)))
+	def _sample_parent(self, n, xp=N):
+		phis = xp.random.uniform(self._ang_range[0], self._ang_range[1], n)
+		points = xp.vstack((self._R*xp.cos(phis), self._R*xp.sin(phis), xp.random.uniform(-self._half_h, self._half_h, n)))
 		area = self._R*(self._ang_range[1] - self._ang_range[0])*2.*self._half_h
 		return points, self._unit_normals(points), area
 
+	def _covering(self):
+		from tracer.area_sampling import axial_map
+		R = self._R
+		return axial_map(-self._half_h, self._half_h, lambda z, xp: xp.full(z.shape, R), lambda z, xp: xp.zeros(z.shape),
+			self._ang_range[0], self._ang_range[1], key=(R,))
+
 	def _on_surface(self, points):
-		if type(self)._inside_local is FiniteCylinder._inside_local:
-			return N.ones(points.shape[1], dtype=bool) # the parent is the surface
+		xp = xp_of(points)
+		if self._clipping_is(FiniteCylinder):
+			return xp.ones(points.shape[1], dtype=bool) # the parent is the surface
 		return InfiniteCylinder._on_surface(self, points)
 
 	def area(self):
-		if type(self)._inside_local is FiniteCylinder._inside_local:
+		if self._clipping_is(FiniteCylinder):
 			return self._R*(self._ang_range[1] - self._ang_range[0])*2.*self._half_h
 		return InfiniteCylinder.area(self)
 	
@@ -141,10 +143,9 @@ class RectCutCylinder(FiniteCylinder):
 			logging.error('Bad rectangular cut cylindershape, width and height too small')
 			stop
 
-	def _inside_local(self, coords):
-		"""Only intersections within the cylinder height and the w by h rectangle."""
-		return (N.abs(coords[:,2]) <= self._half_h) & (N.abs(coords[:,0]) <= self.half_dims[0]) \
-			& (N.abs(coords[:,1]) <= self.half_dims[1])
+	def _clips(self):
+		"""Within the cylinder height and the w by h rectangle."""
+		return (Slab(2, -self._half_h, self._half_h), Rectangle(self.half_dims[0], self.half_dims[1]))
 
 	def _arcs(self):
 		"""

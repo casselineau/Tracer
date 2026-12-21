@@ -330,5 +330,56 @@ class TestAllRaysMiss(unittest.TestCase):
 		self.assertEqual(engine.tree.num_bunds(), 1)  # only the source bundle
 
 
+class TestKdTreeCache(unittest.TestCase):
+	"""The engine keeps its Kd tree while the scene's boundaries are unchanged."""
+	def test_reused_until_the_scene_changes(self):
+		assembly = make_scene()
+		engine = TracerEngine(assembly)
+		tree = engine.build_kd_tree()
+		self.assertIs(engine.build_kd_tree(), tree)
+		self.assertIsNot(engine.build_kd_tree('fast'), tree) # other options: another tree
+		tree = engine.build_kd_tree()
+		self.assertIsNot(engine.build_kd_tree(force=True), tree)
+		tree = engine.Kd_Tree
+		obj = assembly.get_objects()[0]
+		obj.set_transform(translate(5., 0., 0.))
+		moved = engine.build_kd_tree()
+		self.assertIsNot(moved, tree)
+		self.assertIs(engine.build_kd_tree(), moved)
+
+	def test_user_tree_is_not_cached(self):
+		assembly = make_scene()
+		engine = TracerEngine(assembly)
+		own = KdTree(assembly, 10)
+		engine.ray_tracer(RayBundle(N.c_[[0., 0., 10.]], N.c_[[0., 0., -1.]], energy=N.ones(1)), reps=2, accel=True, Kd_Tree=own)
+		self.assertIsNot(engine.build_kd_tree(), own)
+
 if __name__ == '__main__':
 	unittest.main()
+
+class TestNoDuplicates(unittest.TestCase):
+	def test_touching_boxes(self):
+		"""
+		Spheres in a row of boxes touching face to face: a box touching a split plane goes to its own side
+		only (before: to both, each split at a shared face doubling a box), and every hit is still found.
+		"""
+		objs = []
+		for k in range(64):
+			x = float(k)
+			objs.append(AssembledObject(surfs=[Surface(SphericalGM(.5), opt.Reflective(0.), location=N.r_[x + .5, .5, .5])],
+				bounds=[BoundaryBox(N.array([[x, 0., 0.], [x + 1., 1., 1.]]))]))
+		asm = Assembly(objects=objs)
+		kd = KdTree(asm, 30)
+		self.assertEqual(N.diff(kd.leaf_ptr).sum(), 64)
+		# rays along the row and across it, some exactly in the shared faces: the hits of the full search
+		rng = N.random.default_rng(5)
+		n = 4000
+		v = N.vstack((rng.uniform(-1., 65., n), rng.uniform(-.5, 1.5, n), rng.uniform(-.5, 1.5, n)))
+		v[0,:1000] = N.round(v[0,:1000]) # in the planes x = k
+		d = rng.normal(size=(3, n)); d[0,:500] = 0.; d /= N.linalg.norm(d, axis=0)
+		b = RayBundle(vertices=v, directions=d, energy=N.ones(n))
+		engine = TracerEngine(asm)
+		ref = engine._intersect_ray(b, asm.get_surfaces(), [None]*64)[0]
+		engine.Kd_Tree = kd
+		any_inter, rel = kd.traversal(b)
+		N.testing.assert_array_equal(engine._intersect_ray(b, asm.get_surfaces(), rel)[0], ref)

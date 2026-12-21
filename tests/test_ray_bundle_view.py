@@ -41,5 +41,20 @@ class TestRayBundleView(unittest.TestCase):
 		v.set_energy(7., N.array([1]))
 		N.testing.assert_array_equal(v.get_energy(), [1., 7.])
 
+	def test_hyperspectral(self):
+		"""A view of hyperspectral rays is hyperspectral, and so are the bundles it gives."""
+		from tracer import spectral
+		from tracer.sources import make_hyperspectral
+		r = N.random.RandomState(2)
+		b = make_hyperspectral(RayBundle(r.rand(3, 7), r.rand(3, 7), energy=r.rand(7)), N.linspace(400e-9, 700e-9, 4),
+			N.r_[1., 2., 1.5, .5])
+		v = RayBundleView(RayBundleView(b, self.rel), N.array([2, 0]))
+		self.assertTrue(spectral.is_hyperspectral(v))
+		N.testing.assert_array_equal(v.spectral_grid, b.spectral_grid)
+		for out in (v.inherit(), v.inherit(N.array([1]))):
+			self.assertTrue(spectral.is_hyperspectral(out))
+			N.testing.assert_array_equal(out.spectral_grid, b.spectral_grid)
+		N.testing.assert_array_equal(v.inherit().get_spectra(), b.get_spectra()[:, self.rel[[2, 0]]])
+
 if __name__ == '__main__':
 	unittest.main()
