@@ -298,3 +298,45 @@ class TestQuasi(unittest.TestCase):
 		if HAVE_CUPY:
 			import cupy
 			N.testing.assert_array_equal(s.points(cupy.arange(16*500), 7, cupy).get(), u)
+
+class TestAdaptive(unittest.TestCase):
+	"""Adaptive samples per pixel (render(adaptive=True), PinholeCamera.spp_map): unbiased."""
+	def test_spp_map(self):
+		"""Each pixel's samples, as many as its count, weighted 1/count; quasi draws a net per pixel."""
+		from tracer import qmc
+		cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(5, 4), spp=4, ref_index=1.)
+		cam.spp_map = 2**(N.arange(20).reshape(4, 5) % 5)
+		start = cam.generate()
+		pix = start.tally.bin_of_sample
+		N.testing.assert_array_equal(N.bincount(pix, minlength=20), cam.spp_map.ravel())
+		N.testing.assert_allclose(N.bincount(pix, weights=start.bundle.get_energy(), minlength=20), 1.)
+		s = qmc.Sampler(16, 5)
+		k = N.arange(len(pix)) - N.searchsorted(pix, pix)
+		qmc.samples.__globals__['_sampler'] = s
+		try:
+			qmc.samples(pix, k)
+		finally:
+			qmc.samples.__globals__['_sampler'] = None
+		u = s.points(N.arange(len(pix)), 3, N)
+		for p, c in enumerate(cam.spp_map.ravel()):
+			b, m = u[:, pix == p], int(N.log2(c))
+			for a in range(m + 1):
+				self.assertEqual(len(set(N.floor(b[0]*2**a)*2**(m - a) + N.floor(b[1]*2**(m - a)))), c)
+
+	def test_against_uniform(self):
+		from tracer.backward.render import render
+		engine, ems = TestQuasi.scene(None)
+		res = []
+		for adaptive in (False, True):
+			cam = PinholeCamera(N.r_[0., -2.5, 1.6], N.r_[0., 0., .5], up=(0., 0., 1.), resolution=(16, 12), spp=8, ref_index=1.)
+			r = render(engine, cam, ems, 16, seed=11, nee=True, reps=30, roulette=.05, accel=True, mode='render', adaptive=adaptive)
+			res.append((r.radiance, r.radiance_se, r.spp))
+		(a, sa, _), (b, sb, spp) = res
+		self.assertAlmostEqual(spp.mean(), 8.*14/16 + 8.*2/16, delta=1.5) # the budget kept (within the rounding)
+		self.assertGreater(spp.max(), 2.*spp.min()) # samples moved
+		ok = (sa > 0.) | (sb > 0.)
+		z = (b - a)[ok]/N.hypot(sa, sb)[ok]
+		self.assertLess(N.mean(N.abs(z) > 3.5), .03)
+		self.assertAlmostEqual(b.sum()/a.sum(), 1., delta=4.*N.sqrt((sa**2 + sb**2).sum())/a.sum())
+		with self.assertRaises(ValueError):
+			render(engine, cam, ems, 3, nee=True, reps=3, mode='render', adaptive=True, processes=2)

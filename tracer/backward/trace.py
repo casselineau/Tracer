@@ -112,6 +112,10 @@ def _quasi_sampler(sensor, mode, quasi):
 	"""The quasi-Monte Carlo sampler of a trace (tracer.qmc), or None."""
 	from tracer.backward.sensors import PinholeCamera
 	spp = getattr(sensor, 'spp', 0)
+	counts = getattr(sensor, 'spp_map', None)
+	if counts is not None: # adaptive sampling: powers of two per pixel, the net of the largest
+		counts = N.asarray(counts, dtype=int)
+		spp = int(counts.max()) if counts.size and (counts > 0).all() and not (counts & (counts - 1)).any() else 0
 	possible = mode == 'render' and isinstance(sensor, PinholeCamera) and spp > 0 and not spp & (spp - 1)
 	if quasi and not possible:
 		raise ValueError("quasi=True needs mode='render' and a camera with a power of two samples per pixel")

@@ -58,14 +58,24 @@ class Sampler(object):
 		self.m = spp.bit_length() - 1
 		self.seed = int(seed) & _M64
 		self.bounce = 0
+		self.pixel = self.rank = None # per sample_id, when the pixels have different sample counts (samples())
+		self._tables = {}
 
 	def points(self, sample_ids, key, xp):
 		"""(2, n) uniform draws of the rays sample_ids for dimension key."""
-		ids = xp.asarray(sample_ids).astype(xp.uint64)
 		base = N.uint64((self.seed ^ (int(key)*0xd1b54a32d192ed03)) & _M64)
+		if self.pixel is None: # spp samples per pixel, numbered in order
+			ids = xp.asarray(sample_ids).astype(xp.uint64)
+			pixel, k = ids >> xp.uint64(self.m), ids & xp.uint64(self.spp - 1)
+		else:
+			if xp not in self._tables:
+				self._tables[xp] = (xp.asarray(self.pixel), xp.asarray(self.rank))
+			tp, tk = self._tables[xp]
+			ids = xp.asarray(sample_ids)
+			pixel, k = tp[ids], tk[ids]
 		f = _fused(self.m) if xp is not N else _draw(self.m)
 		with N.errstate(over='ignore'):
-			x, y = f(ids, base)
+			x, y = f(pixel, k, base)
 		return xp.vstack((x, y))
 
 _FUSED = {}
@@ -87,13 +97,12 @@ def _draw(m):
 	C1, C2, C3, C4 = U(0x9e3779b97f4a7c15), U(0x632be59bd9b4e019), U(0x2545f4914f6cdd1d), U(0xffffffff)
 	S30, S27, S31, S32 = U(30), U(27), U(31), U(32)
 	M1, M2 = U(0xbf58476d1ce4e5b9), U(0x94d049bb133111eb)
-	ONE, ZERO, MASK = U(1), U(0), U((1 << m) - 1)
+	ONE, ZERO = U(1), U(0)
 	def mix(h):
 		h = (h ^ (h >> S30))*M1
 		h = (h ^ (h >> S27))*M2
 		return h ^ (h >> S31)
-	def draw(ids, base):
-		pixel, k = ids >> U(m), ids & MASK
+	def draw(pixel, k, base):
 		h = mix(pixel*C1 ^ base)
 		# a random permutation of the samples of the pixel: nested scrambling of the index bits (each
 		# flipped by a hash of the higher ones; an XOR of the index would, with the linear net, only
@@ -129,6 +138,18 @@ def active(sampler):
 		yield sampler
 	finally:
 		_sampler, _context = saved
+
+def samples(pixel, rank):
+	"""
+	The pixel and rank in it of each sample (by sample_id), for pixels with different sample counts
+	(powers of two, at most the sampler's spp): a pixel with 2**j samples takes an aligned block of
+	its scrambled sequence, itself a net.
+	"""
+	if _sampler is not None:
+		if len(rank) and int(N.max(rank)) >= _sampler.spp:
+			raise ValueError('More samples in a pixel than the sampler\'s spp')
+		_sampler.pixel, _sampler.rank = N.asarray(pixel, dtype=N.uint64), N.asarray(rank, dtype=N.uint64)
+		_sampler._tables = {}
 
 def next_bounce():
 	"""The next draws are those of the next bounce."""

@@ -252,6 +252,9 @@ class PinholeCamera(object):
 	rows - None (all pixels), or (r0, r1): trace only the pixel rows r0 to r1 - 1 (from the top), the
 		others getting 0, so that a large image can be rendered in bands of bounded memory (see
 		tracer.backward.render.render, which sets it).
+	spp_map - None, or the samples of each pixel, an integer array (height, width) of at least 1
+		(adaptive sampling, see tracer.backward.render.render(adaptive=True)): then each pixel's
+		samples are weighted 1/spp_map and spp is not used to generate rays. Settable attribute.
 	stratified - with spectral_grid: stratified wavelength collapse. At smooth dispersive interfaces
 		(see tracer.dispersion) the spp rays of a pixel collapse in different parts of their spectrum:
 		ray k of the pixel draws its node from the k-th of spp equal shares of its energy. Each pixel
@@ -281,6 +284,21 @@ class PinholeCamera(object):
 		self.color_only = _color_option(color_only, self.spectral_grid)
 		self.spectra_dtype = spectra_dtype
 		self.rows = rows
+		self.spp_map = None
+
+	def _samples(self, r0, r1):
+		"""Pixel of each sample of rows r0 to r1 - 1, its index in the pixel, and the pixel's sample count."""
+		W, H = self.resolution
+		pix = N.arange(r0*W, r1*W)
+		if self.spp_map is None:
+			counts = N.full(len(pix), self.spp)
+		else:
+			counts = N.asarray(self.spp_map, dtype=int).reshape(H, W)[r0:r1].ravel()
+			if (counts < 1).any():
+				raise ValueError('spp_map: at least one sample per pixel')
+		pixel = N.repeat(pix, counts)
+		k = N.arange(len(pixel)) - N.repeat(N.cumsum(counts) - counts, counts)
+		return pixel, k, N.repeat(counts, counts)
 
 	def _frame(self):
 		f = self.target - self.position
@@ -308,22 +326,24 @@ class PinholeCamera(object):
 		W, H = self.resolution
 		n_pix = W*H
 		r0, r1 = (0, H) if self.rows is None else (max(0, int(self.rows[0])), min(H, int(self.rows[1])))
-		pixel = N.repeat(N.arange(r0*W, r1*W), self.spp) # pixel index i*W + j, row i from the top
+		pixel, k, count = self._samples(r0, r1) # pixel index i*W + j, row i from the top
 		n = len(pixel)
 		i, j = N.divmod(pixel, W)
 		from tracer import qmc
-		with qmc.rays(N.arange(n), qmc.CAMERA): # rendering: quasi-random positions in the pixels (sample_id below)
+		if self.spp_map is not None:
+			qmc.samples(pixel, k) # rendering: the pixel and rank of each sample (sample_id below)
+		with qmc.rays(N.arange(n), qmc.CAMERA): # rendering: quasi-random positions in the pixels
 			uv = qmc.uniform2(n)
 		x = (j + (N.random.uniform(size=n) if uv is None else uv[0]))/W*2. - 1.
 		y = 1. - (i + (N.random.uniform(size=n) if uv is None else uv[1]))/H*2.
 		f, r, u = self._frame()
 		vertices, dirs = self._rays(x, y, f, r, u)
-		bundle = RayBundle(vertices=vertices, directions=dirs, energy=N.full(n, 1./self.spp), sample_id=N.arange(n))
+		bundle = RayBundle(vertices=vertices, directions=dirs, energy=1./count, sample_id=N.arange(n))
 		_finish(bundle, n, self.ref_index, self.spectral_grid, nee, N.full(n, N.inf), self.wavelength, self.spectra_dtype, self.scat_coeff, self.medium)
 		if self.stratified:
 			# rank of each ray within its pixel: the strata of the wavelength collapse (dispersion.collapse)
-			bundle._create_property('stratum', N.arange(n) % self.spp)
-			bundle._create_property('n_strata', N.full(n, self.spp))
+			bundle._create_property('stratum', k)
+			bundle._create_property('n_strata', count)
 		tally = Tally(pixel, n_pix, self.spectral_grid, self.ref_index, self.wavelength is not None, self.color_only)
 		return Start(bundle, tally, N.ones(n_pix), (H, W))
 
