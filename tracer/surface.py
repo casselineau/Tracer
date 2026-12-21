@@ -327,7 +327,16 @@ class Surface(HasFrame):
 			ifs = coin.SoIndexedFaceSet()
 			idx = quads.ravel().tolist()
 			ifs.coordIndex.setValues(0, len(idx), idx)
-			n.addChild(ifs)
+			lod_bind = None
+			if registry is not None: # explorer: coarser meshes from afar (see CoIn_rendering.lod)
+				from tracer.CoIn_rendering.lod import build_lod, coarse_binding
+				nodes, lod_bind, _ = build_lod(ifs, X, Y, Z, valid, face_ok)
+				if lod_bind is not None:
+					lod_bind.value = coarse_binding(bind.value.getValue())
+			else:
+				nodes = [ifs]
+			for node in nodes:
+				n.addChild(node)
 			n0.addChild(n)
 			pts = N.stack((X[valid], Y[valid], Z[valid]), axis=-1)
 			centers = N.stack([.25*(A[:-1, :-1] + A[:-1, 1:] + A[1:, :-1] + A[1:, 1:]).ravel()[face_ok]
@@ -335,7 +344,7 @@ class Surface(HasFrame):
 			from tracer.CoIn_rendering.spectral import quad_areas
 			entry_meshes.append(MeshEntry(n, mat, bind, idx, face_flux, base, plain_rgb, plain_alpha, shape=(nr, nc),
 				bounds=(pts.min(axis=0), pts.max(axis=0)), mesh_index=m, cells=N.flatnonzero(face_ok),
-				centers=centers))
+				centers=centers, lod_binding=lod_bind, shape_node=ifs))
 			entry_meshes[-1].face_areas = quad_areas(X, Y, Z)[face_ok] # drawn (flat) faces, approximate
 
 		if registry is not None and entry_meshes:
@@ -353,17 +362,32 @@ class MeshEntry(object):
 	(rows, columns) of points, i.e. its cells plus one along each direction. bounds: (min, max)
 	corners of its points in the surface's local coordinates. mesh_index: its index among the
 	surface's meshes (and fluxmaps); cells: the fluxmap cell of each drawn face (faces on holes
-	are not drawn); centers: the local centre of each drawn face (n, 3).
+	are not drawn); centers: the local centre of each drawn face (n, 3). lod_binding: the
+	material binding of its coarse levels (CoIn_rendering.lod), or None; shape_node: its
+	full SoIndexedFaceSet (picks), which may sit below sep rather than in it.
+	Change the material binding with set_binding(), which keeps the coarse levels in step.
 	"""
 	def __init__(self, sep, material, binding, coord_index, flux, base, plain_rgb=None, plain_alpha=None,
-			shape=None, bounds=None, mesh_index=0, cells=None, centers=None):
+			shape=None, bounds=None, mesh_index=0, cells=None, centers=None, lod_binding=None, shape_node=None):
 		self.sep, self.material, self.binding = sep, material, binding
+		self.lod_binding, self.shape_node = lod_binding, shape_node
 		self.shape = shape
 		self.bounds = bounds
 		self.mesh_index, self.cells, self.centers = mesh_index, cells, centers
 		self.coord_index = coord_index
 		self.flux = flux
 		self.base, self.plain_rgb, self.plain_alpha = base, plain_rgb, plain_alpha
+
+	def set_binding(self, value):
+		"""Material binding of the mesh (coin.SoMaterialBinding value), coarse levels included."""
+		self.binding.value = value
+		if self.lod_binding is not None:
+			from tracer.CoIn_rendering.lod import coarse_binding
+			self.lod_binding.value = coarse_binding(value)
+
+	def owns(self, node):
+		"""True if node is one of the mesh's own children or its full shape."""
+		return node is not None and (self.sep.findChild(node) >= 0 or node == self.shape_node)
 
 class SurfaceEntry(object):
 	"""

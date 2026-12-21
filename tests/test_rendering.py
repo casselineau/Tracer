@@ -156,6 +156,72 @@ class TestSceneGraph(unittest.TestCase):
 		with self.assertRaises(ValueError):
 			Renderer(self.engine, axes=False).rays(color='bogus')
 
+class TestLevelOfDetail(unittest.TestCase):
+	"""Coarse meshes from afar (tracer.CoIn_rendering.lod)."""
+	def ring(self, rows=41, cols=41, height=1e-3, radius=.3):
+		# a short cylinder wall, closed: like the walls of Fresnel lens teeth
+		t = N.linspace(0., 2.*N.pi, cols)
+		z = N.linspace(0., height, rows)
+		T, Z = N.meshgrid(t, z)
+		return radius*N.cos(T), radius*N.sin(T), Z
+
+	def test_levels(self):
+		from tracer.CoIn_rendering import lod
+		X, Y, Z = self.ring()
+		valid = N.ones(X.shape, dtype=bool)
+		face_ok = N.ones(40*40, dtype=bool)
+		center, ranges, levels = lod.lod_levels(X, Y, Z, valid, face_ok)
+		N.testing.assert_allclose(center, [0., 0., .5e-3], atol=1e-9)
+		self.assertTrue(len(levels) >= 2)
+		self.assertTrue(N.all(N.diff(ranges) > 0))
+		nfaces = [len(idx)//5 for Q, idx, mi in levels]
+		self.assertTrue(all(a > b for a, b in zip(nfaces, nfaces[1:]))) # coarser and coarser
+		# the 1 mm high wall is coarsened along its height first: the ring keeps its 40 sides
+		Q, idx, mi = levels[0]
+		rows = len(N.unique(N.round(Q[:, 2], 9)))
+		self.assertLess(rows, 41)
+		self.assertEqual(len(Q), 41*rows)
+		# however far, a closed ring keeps at least 3 sides
+		Q, idx, mi = levels[-1]
+		self.assertGreaterEqual(len(N.unique(N.round(Q[:, :2], 9), axis=0)), 3)
+		# material indices: drawn faces of the full mesh
+		for Q, idx, mi in levels:
+			self.assertTrue(N.all((mi >= 0) & (mi < face_ok.sum())))
+			self.assertEqual(len(mi), len(idx)//5)
+		# small meshes are drawn as they are
+		self.assertEqual(lod.lod_levels(*self.ring(3, 3), N.ones((3, 3), bool), N.ones(4, bool))[2], [])
+
+	def test_scene(self):
+		from tracer.CoIn_rendering import lod
+		s = Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(.9))
+		engine = TracerEngine(Assembly(objects=[AssembledObject(surfs=[s])]))
+		r = Renderer(engine, axes=False)
+		ex = r.explorer(resolution=20)
+		m = ex.registry[0].meshes[0]
+		self.assertIsNotNone(m.lod_binding)
+		B = coin.SoMaterialBinding
+		m.set_binding(B.PER_FACE)
+		self.assertEqual(m.lod_binding.value.getValue(), B.PER_FACE_INDEXED)
+		m.set_binding(B.OVERALL)
+		self.assertEqual(m.lod_binding.value.getValue(), B.OVERALL)
+		# picks hit the full mesh: a face of the full grid
+		vp = coin.SbViewportRegion(200, 200)
+		r.set_camera((0., 0., 50.), (0., 0., 0.), up=(0., 1., 0.)) # far: the coarsest level is drawn
+		pa = coin.SoRayPickAction(vp)
+		pa.setPoint(coin.SbVec2s(100, 100))
+		pa.apply(r._view_root(vp))
+		pp = pa.getPickedPoint()
+		self.assertIsNotNone(pp)
+		self.assertTrue(m.owns(pp.getPath().getTail()))
+		mesh, face = ex.cell_at(ex.registry[0], pp)
+		self.assertIs(mesh, m)
+		self.assertTrue(0 <= face < len(m.coord_index)//5)
+		# the scene graph of geom() (screenshots) is drawn at full detail
+		self.assertEqual(lod.lod_enabled(), True)
+		lod.set_lod_enabled(False)
+		self.assertEqual(lod.master_switch().whichChild.getValue(), 0)
+		lod.set_lod_enabled(True)
+
 class TestExplorer(unittest.TestCase):
 	"""Interactive viewer state (tracer.CoIn_rendering.interactive), without a window."""
 	def setUp(self):
@@ -288,6 +354,33 @@ class TestExplorer(unittest.TestCase):
 		self.assertEqual(ex.group, [])
 		self.assertEqual(m.binding.value.getValue(), coin.SoMaterialBinding.OVERALL)
 
+	def test_view_selection(self):
+		ex = self.ex
+		calls = []
+		class Viewer(object):
+			def __init__(self): self.cam = coin.SoPerspectiveCamera()
+			def getCamera(self): return self.cam
+			def viewAll(self): calls.append('all')
+			def isViewing(self): return True
+		ex.viewer = Viewer()
+		ex.size = (800, 800)
+		self.assertTrue(ex.key('z')) # nothing selected
+		self.assertIn('select surfaces first', ex.message)
+		lo, hi = ex.bounds_of([self.entry(self.side)])
+		N.testing.assert_allclose(lo[:2], [1.75, -.25], atol=1e-9)
+		N.testing.assert_allclose(hi[:2], [2.25, .25], atol=1e-9)
+		ex.click(self.entry(self.side))
+		self.assertTrue(ex.key('z'))
+		cam = ex.viewer.cam
+		N.testing.assert_allclose(cam.position.getValue().getValue()[:2], [2., 0.], atol=1e-6) # looks at its centre along -z
+		d_side = cam.position.getValue().getValue()[2]
+		ex.click(self.entry(self.plate))
+		ex.view_selection()
+		self.assertGreater(cam.position.getValue().getValue()[2], d_side) # the larger plate: further away
+		self.assertIn('view: 1 surface', ex.message)
+		self.assertTrue(ex.key('Z'))
+		self.assertEqual(calls, ['all'])
+
 	def test_limit_keys(self):
 		ex = self.ex
 		ex.key('[')
@@ -315,7 +408,7 @@ class TestExplorer(unittest.TestCase):
 		self.assertIsNone(ex.typing)
 		ex.key('r')
 		self.assertEqual((ex.vmin, ex.vmax), (lo, hi))
-		self.assertFalse(ex.key('z'))
+		self.assertFalse(ex.key('k'))
 		# Colour bar labels follow the limits.
 		labels = [t.string[0] for t in ex.bar_labels]
 		self.assertEqual(labels[0], '%.4g' % lo)
@@ -973,7 +1066,9 @@ class TestSpectral(unittest.TestCase):
 		N.testing.assert_allclose(ex.selection_spectrum()['average'], flux[5])
 		ex.key('Escape')
 		self.assertEqual((ex.cells, ex._cell_marks), ({}, {}))
-		self.assertEqual(m.sep.getNumChildren(), 6) # the outline is gone (shader switch, coordinates, hints, material, binding, faces)
+		# the outline is gone: shader switch, coordinates, hints, material, binding, and the faces, or
+		# with level of detail their pick copy and detail switch
+		self.assertEqual(m.sep.getNumChildren(), 6 + (m.lod_binding is not None))
 		# Cells in a box: the four centre cells, seen from above.
 		ex.camera = self.r.set_camera(position=(0., 0., 10.), target=(0., 0., 0.), up=(0., 1., 0.))
 		xy = ex.project_many(N.array([[0., 0., 0.], [.5, .5, 0.]]))
@@ -1072,6 +1167,53 @@ class TestSpectral(unittest.TestCase):
 		N.testing.assert_allclose(P[:, 1], [3.*50./350., 3.*300./350.])
 		# Accountant data of a surface: no record without spectral accountants.
 		self.assertIsNone(spectral.spectral_hits(Surface(RectPlateGM(1., 1.), oc.LambertianReceiver(.5))))
+
+	def test_panel_in_slices(self):
+		# Work longer than a time slice: done from the event loop, a progress bar over the plot meanwhile.
+		import os
+		from PySide2 import QtWidgets
+		if QtWidgets.QApplication.instance() is None:
+			os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+			TestSpectral.app = QtWidgets.QApplication([])
+		from tracer.CoIn_rendering.qt_panel import SpectrumPanel, SlicedWork
+		ex = self.ex
+		p = SpectrumPanel(ex)
+		p.resize(400, 500)
+		p.show()
+		p.work.SLICE = 0. # one surface per slice
+		p.refresh(force=True)
+		ex.click(self.e)
+		ex._spec_cells.clear()
+		p.refresh()
+		self.assertTrue(p.work.running)
+		overlay = p.work.overlays[0]
+		self.assertTrue(overlay.isVisible())
+		self.assertIn('Spectra:', overlay.label.text())
+		self.assertNotIn('16 cells', p.info.text()) # not drawn yet
+		before = p.figure
+		app = QtWidgets.QApplication.instance()
+		for k in range(500):
+			if not p.work.running:
+				break
+			app.processEvents()
+		self.assertFalse(p.work.running)
+		self.assertFalse(overlay.isVisible())
+		self.assertIn('16 cells on 1 surface', p.info.text())
+		# A new selection while computing replaces the work; a refresh with the same one does not restart it.
+		ex._spec_cells.clear()
+		ex.click(None)
+		p.refresh()
+		ex.click(self.e)
+		p.refresh()
+		gen = p.work.gen
+		p.refresh()
+		self.assertIs(p.work.gen, gen)
+		for k in range(500):
+			if not p.work.running:
+				break
+			app.processEvents()
+		self.assertIn('16 cells on 1 surface', p.info.text())
+		p.close()
 
 	def test_csv_and_panel(self):
 		import os, tempfile
@@ -2133,7 +2275,7 @@ class TestQtPanel(unittest.TestCase):
 		self.assertTrue(ex._on_qt_event(None, key(QtCore.Qt.Key_Tab)))
 		self.assertFalse(ex.viewing)
 		self.assertTrue(ex._on_qt_event(None, key(QtCore.Qt.Key_Escape)))
-		self.assertFalse(ex._on_qt_event(None, key(QtCore.Qt.Key_Z, 'z')))
+		self.assertFalse(ex._on_qt_event(None, key(QtCore.Qt.Key_K, 'k')))
 		mouse = lambda t, x, y, b: QtGui.QMouseEvent(t, QtCore.QPointF(x, y), b, b, QtCore.Qt.NoModifier)
 		menus = []
 		ex.hooks['menu'] = menus.append
